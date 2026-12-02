@@ -573,7 +573,7 @@ class VehicleDetector:
             img = cv2.copyMakeBorder(img, top, bottom, left, right, cv2.BORDER_CONSTANT, value=color)
         return img, r, dw, dh
 
-    def detect(self, frame, conf_thresh=0.25):
+    def detect(self, frame, conf_thresh=0.25, ambient_p75=None):
         if frame is None or frame.size == 0:
             return []
         h, w = frame.shape[:2]
@@ -668,7 +668,8 @@ class VehicleDetector:
                 body = frame[ry1:ry2, rx1:rx2]
                 if body.size > 0:
                     v_chan = cv2.cvtColor(body, cv2.COLOR_BGR2HSV)[:, :, 2]
-                    if float(np.percentile(v_chan, 75)) < 130.0:
+                    body_bright_min = min(130.0, max(58.0, float(ambient_p75) * 0.88)) if (ambient_p75 is not None and ambient_p75 < 125.0) else 130.0
+                    if float(np.percentile(v_chan, 75)) < body_bright_min:
                         cid = 0
                         if cls_scores_val is not None:
                             cls_scores_val = dict(cls_scores_val)
@@ -767,6 +768,119 @@ class Detector:
         crnn_path = MODELS / 'text_recognition_CRNN_EN_2023feb_fp16.onnx'
         self.recognizer_crnn = cv2.dnn.readNet(str(crnn_path)) if crnn_path.is_file() else None
 
+        # Precomputed night/glare recovery lookup tables & CLAHE (zero per-frame alloc cost)
+        self._lut_dark = np.array([min(255, int(((i / 255.0) ** 1.75) * 255.0)) for i in range(256)], dtype=np.uint8)
+        self._lut_lift = np.array([min(255, int(((i / 255.0) ** 0.62) * 255.0)) for i in range(256)], dtype=np.uint8)
+        self._clahe_tile = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        self._clahe_frame = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+
+    @staticmethod
+    def _scene_lighting_stats(frame):
+        """Inspect downsampled luminance to detect evening/night darkness or bright headlight glare."""
+        if frame is None or frame.size == 0:
+            return False, 128.0, 128.0, 0.0
+        small = frame[::8, ::8] if (frame.shape[0] >= 64 and frame.shape[1] >= 64) else frame
+        v_ch = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[:, :, 2]
+        max_v = int(np.max(v_ch))
+        if max_v < 8:
+            return False, 0.0, 0.0, 0.0
+        mean_v = float(np.mean(v_ch))
+        p75_v = float(np.percentile(v_ch, 75))
+        glare_pct = float(np.mean(v_ch >= 242) * 100.0)
+        is_night_glare = (mean_v < 94.0) or (p75_v < 118.0) or (glare_pct >= 2.2 and mean_v < 145.0)
+        return is_night_glare, mean_v, p75_v, glare_pct
+
+    def _enhance_night_glare(self, img, suppress_glare=True):
+        """Suppress headlight/taillight saturation and lift shadowed vehicle & plate features."""
+        if img is None or img.size == 0:
+            return img
+        work = img
+        if suppress_glare:
+            # Soft highlight shoulder compression above 215 so glowing halos don't wash nearby edges
+            work_f = work.astype(np.float32)
+            over = np.maximum(0.0, work_f - 215.0)
+            work = np.clip(work_f - over * 0.45, 0, 255).astype(np.uint8)
+        lab = cv2.cvtColor(work, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        l_enh = self._clahe_frame.apply(l_ch)
+        return cv2.cvtColor(cv2.merge([l_enh, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+
+    @staticmethod
+    def _merge_vehicle_boxes(primary, secondary):
+        """Append secondary detections whose boxes don't overlap primary boxes (IoU < 0.45)."""
+        merged = list(primary)
+        for cand in secondary:
+            cx1, cy1, cx2, cy2 = cand['bbox']
+            c_area = max(1, (cx2 - cx1) * (cy2 - cy1))
+            dup = False
+            for ex in merged:
+                ex1, ey1, ex2, ey2 = ex['bbox']
+                ix1, iy1 = max(cx1, ex1), max(cy1, ey1)
+                ix2, iy2 = min(cx2, ex2), min(cy2, ey2)
+                if ix2 > ix1 and iy2 > iy1:
+                    inter = (ix2 - ix1) * (iy2 - iy1)
+                    e_area = max(1, (ex2 - ex1) * (ey2 - ey1))
+                    if inter / float(c_area + e_area - inter) >= 0.45:
+                        dup = True
+                        break
+            if not dup:
+                merged.append(cand)
+        return merged
+
+    @staticmethod
+    def _headlight_glare_rois(frame, existing_vehicles, mask):
+        """Find pairs of intense headlight blobs not covered by any vehicle box for plate fallback."""
+        if frame is None or frame.size == 0:
+            return []
+        fh, fw = frame.shape[:2]
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if mask is not None and mask.shape[:2] == gray.shape:
+            gray = cv2.bitwise_and(gray, mask)
+        _, bright = cv2.threshold(gray, 244, 255, cv2.THRESH_BINARY)
+        kernel = np.ones((5, 9), dtype=np.uint8)
+        bright = cv2.dilate(bright, kernel, iterations=1)
+        num_lbl, _, stats, centroids = cv2.connectedComponentsWithStats(bright, connectivity=8)
+        blobs = []
+        for idx in range(1, num_lbl):
+            x, y, bw, bh, area = [int(v) for v in stats[idx]]
+            cx, cy = float(centroids[idx][0]), float(centroids[idx][1])
+            if cy < fh * 0.12 or area < 90 or bw > fw * 0.35 or bh > fh * 0.35:
+                continue
+            blobs.append((cx, cy, x, y, bw, bh))
+        if len(blobs) < 2 or len(blobs) > 18:
+            return []
+        rois = []
+        blobs.sort(key=lambda b: b[0])
+        for i in range(len(blobs)):
+            cx1, cy1, x1, y1, bw1, bh1 = blobs[i]
+            for j in range(i + 1, len(blobs)):
+                cx2, cy2, x2, y2, bw2, bh2 = blobs[j]
+                dx = cx2 - cx1
+                dy = abs(cy2 - cy1)
+                if dx < max(55.0, fw * 0.04) or dx > min(480.0, fw * 0.45):
+                    continue
+                if dy > max(42.0, dx * 0.25):
+                    continue
+                mid_x, mid_y = (cx1 + cx2) * 0.5, (cy1 + cy2) * 0.5
+                # Skip pairs already enclosed inside a detected vehicle box
+                covered = False
+                for v in existing_vehicles:
+                    vx1, vy1, vx2, vy2 = v['bbox']
+                    if vx1 <= mid_x <= vx2 and vy1 <= mid_y <= vy2:
+                        covered = True
+                        break
+                if covered:
+                    continue
+                rx0 = max(0, int(min(x1, cx1) - dx * 0.15))
+                rx1 = min(fw, int(max(x2 + bw2, cx2) + dx * 0.15))
+                ry0 = max(0, int(min(y1, y2) - dx * 0.35))
+                ry1 = min(fh, int(max(y1 + bh1, y2 + bh2) + dx * 0.55))
+                if (rx1 - rx0) >= 80 and (ry1 - ry0) >= 50:
+                    rois.append([rx0, ry0, rx1, ry1])
+                    if len(rois) >= 3:
+                        return rois
+        return rois
+
     @staticmethod
     def timestamp_mask(frame):
         mask = np.zeros(frame.shape[:2], dtype=np.uint8) + 255
@@ -810,7 +924,7 @@ class Detector:
         row_energy = gx[lo:hi, :].sum(axis=1)
         return lo + int(np.argmin(row_energy))
 
-    def _ocr_detail(self, image, quad):
+    def _warp_plate_crop(self, image, quad):
         ordered = _order_quad(quad)
         w1 = np.linalg.norm(ordered[1] - ordered[0])
         w2 = np.linalg.norm(ordered[2] - ordered[3])
@@ -819,14 +933,16 @@ class Detector:
         pw = int(max(w1, w2))
         ph = int(max(h1, h2))
         if pw < 12 or ph < 6:
-            return "", 0.0
-
+            return None
         dst = np.array([[0, 0], [pw - 1, 0], [pw - 1, ph - 1], [0, ph - 1]], dtype=np.float32)
         matrix = cv2.getPerspectiveTransform(ordered, dst)
         crop = cv2.warpPerspective(image, matrix, (pw, ph))
+        return crop if (crop is not None and crop.size > 0) else None
+
+    def _ocr_crop_detail(self, crop):
         if crop is None or crop.size == 0:
             return "", 0.0
-
+        ph, pw = crop.shape[:2]
         if self.use_ppocrv4:
             aspect = pw / max(ph, 1)
             # 2-line stacked plate handling (auto, bike, or square car plates)
@@ -857,6 +973,26 @@ class Detector:
             return cleaned, (0.75 if cleaned else 0.0)
         return "", 0.0
 
+    def _ocr_detail(self, image, quad):
+        crop = self._warp_plate_crop(image, quad)
+        return self._ocr_crop_detail(crop)
+
+    def _ocr_multi_exposure_variants(self, crop):
+        """Yield enhanced plate crop variants targeting headlight white-out, red taillight bloom, and shadows."""
+        # 1. Darken overexposed white HSRP plates near headlights / plate LEDs
+        yield cv2.LUT(crop, self._lut_dark)
+        # 2. CLAHE on LAB L-channel for contrast recovery under glare veil or haze
+        lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        yield cv2.cvtColor(cv2.merge([self._clahe_tile.apply(l_ch), a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+        # 3. Red-tailgate bloom filter: suppress saturated red brake glow using green/blue + CLAHE
+        b_ch, g_ch, r_ch = cv2.split(crop)
+        if float(np.mean(r_ch)) > float(np.mean(g_ch)) + 18.0:
+            de_red = self._clahe_tile.apply(cv2.min(g_ch, np.maximum(b_ch, (g_ch.astype(np.uint16) * 3 // 4).astype(np.uint8))))
+            yield cv2.cvtColor(de_red, cv2.COLOR_GRAY2BGR)
+        # 4. Lift dim/underexposed shadow crops
+        yield cv2.LUT(crop, self._lut_lift)
+
     def ocr(self, image, quad):
         return self._ocr_detail(image, quad)[0]
 
@@ -883,7 +1019,7 @@ class Detector:
                 break
         return best_idx, best_v
 
-    def _try_record_plate(self, frame, quad, det_score, fallback_vehicle, vehicles, seen_quads, detections):
+    def _try_record_plate(self, frame, quad, det_score, fallback_vehicle, vehicles, seen_quads, detections, night_mode=False):
         h, w = frame.shape[:2]
         ordered = _order_quad(quad).astype(np.float64)
         center = ordered.mean(axis=0)
@@ -893,12 +1029,37 @@ class Detector:
         if any(np.hypot(center[0] - sc[0], center[1] - sc[1]) < 25 for sc in seen_quads):
             return False, None
 
-        raw_text, ocr_conf = self._ocr_detail(frame, ordered)
-        if not raw_text or len(raw_text) < 4 or is_garbage_text(raw_text) or ocr_conf < 0.45:
+        crop = self._warp_plate_crop(frame, ordered)
+        if crop is None:
             return False, None
-        normalized = fix_plate(raw_text, ocr_conf=ocr_conf)
-        if not normalized:
+
+        raw_text, ocr_conf = self._ocr_crop_detail(crop)
+        normalized = fix_plate(raw_text, ocr_conf=ocr_conf) if (raw_text and len(raw_text) >= 4 and not is_garbage_text(raw_text)) else None
+        best_norm = normalized if (normalized and ocr_conf >= 0.45) else None
+        best_conf = ocr_conf if best_norm else 0.0
+
+        # Multi-exposure recovery only on weak/failed crops during night, glare, or extreme contrast
+        if best_norm is None or best_conf < 0.55:
+            need_retry = night_mode
+            if not need_retry:
+                gray_c = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+                mean_c = float(np.mean(gray_c))
+                clip_hi = float(np.mean(gray_c >= 242) * 100.0)
+                need_retry = (clip_hi >= 4.0) or (mean_c < 90.0) or (mean_c > 205.0)
+            if need_retry:
+                for variant in self._ocr_multi_exposure_variants(crop):
+                    v_txt, v_conf = self._ocr_crop_detail(variant)
+                    if not v_txt or len(v_txt) < 4 or is_garbage_text(v_txt) or v_conf < 0.45:
+                        continue
+                    v_norm = fix_plate(v_txt, ocr_conf=v_conf)
+                    if v_norm and (best_norm is None or v_conf > best_conf):
+                        best_norm, best_conf = v_norm, v_conf
+                        if best_conf >= 0.72:
+                            break
+
+        if not best_norm:
             return False, None
+        normalized, ocr_conf = best_norm, best_conf
 
         m_idx, matched_v = self._match_vehicle(cx, cy, vehicles)
         v_used = matched_v
@@ -939,22 +1100,61 @@ class Detector:
                     return True
         return False
 
+    def _run_yunet_on_roi(self, tile, x0, y0, crop_w, crop_h, raw_frame, fallback_v, vehicles, seen_quads, detections, matched_v_indices, target_v_idx=None, night_mode=False):
+        """Run YuNet plate localization on an arbitrary crop ROI and record any readable plates."""
+        if self.plate_detector is None or tile is None or tile.size == 0 or crop_w < 32 or crop_h < 24:
+            return False
+        found_for_target = False
+        try:
+            self.plate_detector.setInputSize([320, 240])
+            res_yunet = self.plate_detector.infer(cv2.resize(tile, (320, 240)))
+            for yr in res_yunet:
+                pts_tile = yr[:8].reshape(4, 2).copy()
+                pts_tile[:, 0] = pts_tile[:, 0] * (crop_w / 320.0) + x0
+                pts_tile[:, 1] = pts_tile[:, 1] * (crop_h / 240.0) + y0
+                ok_rec, m_idx = self._try_record_plate(raw_frame, pts_tile, float(yr[8]), fallback_v, vehicles, seen_quads, detections, night_mode=night_mode)
+                if ok_rec:
+                    if target_v_idx is None or m_idx is None or m_idx == target_v_idx:
+                        found_for_target = True
+                    if m_idx is not None:
+                        matched_v_indices.add(m_idx)
+        except Exception:
+            pass
+        return found_for_target
+
     def scan(self, frame, skip_bboxes=None):
         h, w = frame.shape[:2]
+        is_night_glare, mean_v, p75_v, glare_pct = self._scene_lighting_stats(frame)
+        self.last_scan_night = is_night_glare
+
         # ── STAGE 1: Detect All Vehicles & Direct Plates ───────────────────
-        raw_detections = self.vehicle_detector.detect(frame, conf_thresh=0.18)
-        if not raw_detections:
-            return [], []
+        raw_detections = self.vehicle_detector.detect(frame, conf_thresh=0.18, ambient_p75=p75_v)
+        night_frame = None
+        if is_night_glare:
+            night_frame = self._enhance_night_glare(frame, suppress_glare=(glare_pct >= 1.5))
+            enh_detections = self.vehicle_detector.detect(night_frame, conf_thresh=0.16, ambient_p75=p75_v)
+            if enh_detections:
+                raw_detections = self._merge_vehicle_boxes(raw_detections, enh_detections)
 
         vehicles = [d for d in raw_detections if d['name'] != 'no_plate']
         direct_plates = [d for d in raw_detections if d['name'] == 'no_plate']
-        if not vehicles and not direct_plates:
-            return [], []
-
         mask = self.timestamp_mask(frame)
         detections = []
         seen_quads = []
         matched_v_indices = set()
+
+        if not vehicles and not direct_plates:
+            # Even when YOLO misses dark glare-blinded cars, check headlight pairs for plates
+            if is_night_glare and glare_pct >= 1.5 and self.plate_detector is not None and night_frame is not None:
+                glare_rois = self._headlight_glare_rois(frame, vehicles, mask)
+                for rx0, ry0, rx1, ry1 in glare_rois:
+                    roi_enh = night_frame[ry0:ry1, rx0:rx1].copy()
+                    roi_mask = mask[ry0:ry1, rx0:rx1]
+                    roi_enh[roi_mask == 0] = 128
+                    synth_v = {'bbox': [rx0, ry0, rx1, ry1], 'score': 0.35, 'cls': 0, 'name': 'car'}
+                    if self._run_yunet_on_roi(roi_enh, rx0, ry0, rx1 - rx0, ry1 - ry0, frame, synth_v, vehicles, seen_quads, detections, matched_v_indices, night_mode=True):
+                        vehicles.append(synth_v)
+            return detections, vehicles
 
         # Skip OCR for vehicles whose plate is already locked cleanly
         if skip_bboxes:
@@ -975,13 +1175,13 @@ class Detector:
                 if self._box_is_locked(vehicles[m_pre]['bbox'], skip_bboxes):
                     continue
             quad = np.array([[px1, py1], [px2, py1], [px2, py2], [px1, py2]], dtype=np.float64)
-            ok_rec, m_idx = self._try_record_plate(frame, quad, p['score'], None, vehicles, seen_quads, detections)
+            ok_rec, m_idx = self._try_record_plate(frame, quad, p['score'], None, vehicles, seen_quads, detections, night_mode=is_night_glare)
             if not ok_rec:
                 # Tight YOLO box fallback retry with slight padding for outer characters
                 qx1, qy1 = max(0, px1 - 3), max(0, py1 - 2)
                 qx2, qy2 = min(w, px2 + 3), min(h, py2 + 2)
                 quad_pad = np.array([[qx1, qy1], [qx2, qy1], [qx2, qy2], [qx1, qy2]], dtype=np.float64)
-                ok_rec, m_idx = self._try_record_plate(frame, quad_pad, p['score'], None, vehicles, seen_quads, detections)
+                ok_rec, m_idx = self._try_record_plate(frame, quad_pad, p['score'], None, vehicles, seen_quads, detections, night_mode=is_night_glare)
             if ok_rec and m_idx is not None:
                 matched_v_indices.add(m_idx)
 
@@ -994,6 +1194,7 @@ class Detector:
         unmatched = [(i, v) for i, v in enumerate(vehicles) if i not in matched_v_indices]
         sorted_vehicles = sorted(unmatched, key=vehicle_area, reverse=True)[:8]
         dbnet_runs = 0
+        dbnet_limit = 6 if is_night_glare else 3
 
         for v_idx, v in sorted_vehicles:
             vx1, vy1, vx2, vy2 = v['bbox']
@@ -1017,31 +1218,38 @@ class Detector:
             tile_mask = mask[y0:y1, x0:x1]
             tile[tile_mask == 0] = 128
 
-            vehicle_plate_found = False
+            # Step 2A: Dedicated YuNet License Plate Detector (raw + night glare retry)
+            vehicle_plate_found = self._run_yunet_on_roi(
+                tile, x0, y0, crop_w, crop_h, frame, v, vehicles, seen_quads, detections, matched_v_indices,
+                target_v_idx=v_idx, night_mode=is_night_glare
+            )
 
-            # Step 2A: Dedicated YuNet License Plate Detector (fixed NMS + ordered corners)
-            if self.plate_detector is not None:
-                try:
-                    self.plate_detector.setInputSize([320, 240])
-                    res_yunet = self.plate_detector.infer(cv2.resize(tile, (320, 240)))
-                    for yr in res_yunet:
-                        pts_tile = yr[:8].reshape(4, 2).copy()
-                        pts_tile[:, 0] = pts_tile[:, 0] * (crop_w / 320.0) + x0
-                        pts_tile[:, 1] = pts_tile[:, 1] * (crop_h / 240.0) + y0
-                        ok_rec, m_idx = self._try_record_plate(frame, pts_tile, float(yr[8]), v, vehicles, seen_quads, detections)
-                        if ok_rec:
-                            if m_idx is None or m_idx == v_idx:
-                                vehicle_plate_found = True
-                            if m_idx is not None:
-                                matched_v_indices.add(m_idx)
-                except Exception:
-                    pass
+            enh_tile = None
+            if not vehicle_plate_found and is_night_glare:
+                if night_frame is not None:
+                    enh_tile = night_frame[y0:y1, x0:x1].copy()
+                    enh_tile[tile_mask == 0] = 128
+                else:
+                    enh_tile = self._enhance_night_glare(tile, suppress_glare=True)
+                # Focus lower 72% bumper band on tall vehicles to give YuNet sharper plate resolution
+                if crop_h >= 120:
+                    b_off = int(crop_h * 0.28)
+                    vehicle_plate_found = self._run_yunet_on_roi(
+                        enh_tile[b_off:, :], x0, y0 + b_off, crop_w, crop_h - b_off, frame, v, vehicles, seen_quads,
+                        detections, matched_v_indices, target_v_idx=v_idx, night_mode=True
+                    )
+                if not vehicle_plate_found:
+                    vehicle_plate_found = self._run_yunet_on_roi(
+                        enh_tile, x0, y0, crop_w, crop_h, frame, v, vehicles, seen_quads, detections,
+                        matched_v_indices, target_v_idx=v_idx, night_mode=True
+                    )
 
             # Step 2B: Fallback to DBNet only if YuNet didn't read this vehicle's plate
-            if not vehicle_plate_found and dbnet_runs < 3 and vw >= 90 and vh >= 70:
+            if not vehicle_plate_found and dbnet_runs < dbnet_limit and vw >= 90 and vh >= 70:
                 dbnet_runs += 1
+                db_src = enh_tile if (is_night_glare and enh_tile is not None) else tile
                 try:
-                    boxes, scores = self.detector.detect(cv2.resize(tile, (self.db_input_size, self.db_input_size)))
+                    boxes, scores = self.detector.detect(cv2.resize(db_src, (self.db_input_size, self.db_input_size)))
                 except Exception:
                     continue
                 if boxes is None:
@@ -1063,7 +1271,18 @@ class Detector:
                         continue
                     if cy < mask.shape[0] and cx < mask.shape[1] and mask[cy, cx] == 0:
                         continue
-                    self._try_record_plate(frame, quad, float(score), v, vehicles, seen_quads, detections)
+                    self._try_record_plate(frame, quad, float(score), v, vehicles, seen_quads, detections, night_mode=is_night_glare)
+
+        # Stage 2C: Check any unpaired glaring headlight clusters missed by Stage 1
+        if is_night_glare and glare_pct >= 1.5 and self.plate_detector is not None and night_frame is not None:
+            for rx0, ry0, rx1, ry1 in self._headlight_glare_rois(frame, vehicles, mask):
+                roi_enh = night_frame[ry0:ry1, rx0:rx1].copy()
+                roi_mask = mask[ry0:ry1, rx0:rx1]
+                roi_enh[roi_mask == 0] = 128
+                synth_v = {'bbox': [rx0, ry0, rx1, ry1], 'score': 0.35, 'cls': 0, 'name': 'car'}
+                if self._run_yunet_on_roi(roi_enh, rx0, ry0, rx1 - rx0, ry1 - ry0, frame, synth_v, vehicles, seen_quads, detections, matched_v_indices, night_mode=True):
+                    vehicles.append(synth_v)
+
         return detections, vehicles
 class Store:
     def __init__(self, path):
@@ -2678,14 +2897,15 @@ class Engine:
             tr['plate_locked'] = True
         return tr.get('plate')
 
-    def _update_tracks_and_collect_ops(self, worker, stream, role, count_enabled, vehicles, detections, frame_shape, now_mono, now_ms):
+    def _update_tracks_and_collect_ops(self, worker, stream, role, count_enabled, vehicles, detections, frame_shape, now_mono, now_ms, night_mode=False):
         """Match detected vehicles to persistent per-camera tracks with motion prediction, stitching, and multi-frame voting."""
         fh, fw = frame_shape[:2]
+        min_v_score = 0.20 if night_mode else 0.24
         valid_vehicles = []
         for v in vehicles:
             vx1, vy1, vx2, vy2 = v['bbox']
             vw, vh = vx2 - vx1, vy2 - vy1
-            if v.get('score', 0) < 0.24 or vw < 34 or vh < 34 or (vw * vh) < 1600:
+            if v.get('score', 0) < min_v_score or vw < 34 or vh < 34 or (vw * vh) < 1600:
                 continue
             cx, cy = (vx1 + vx2) / 2.0, (vy1 + vy2) / 2.0
             if is_watermark_zone(int(cx), int(cy), fw, fh):
@@ -2867,12 +3087,13 @@ class Engine:
             if tr.get('plate') and tr.get('misses', 0) == 0
         }
 
+        min_2hit_avg = 0.36 if night_mode else 0.45
         if direction in GATE_DIRECTIONS:
             for tid, tr in tracks.items():
                 avg_score = tr.get('score_sum', tr['best_score']) / max(1, tr['hits'])
                 is_confirmed = (
                     tr['hits'] >= 3
-                    or (tr['hits'] >= 2 and not tr.get('last_edge_clipped', False) and avg_score >= 0.45)
+                    or (tr['hits'] >= 2 and not tr.get('last_edge_clipped', False) and avg_score >= min_2hit_avg)
                     or (tr['hits'] >= 2 and (tr.get('plate_confirmed') or tr['best_score'] >= 0.55))
                 )
                 if not is_confirmed:
@@ -3082,7 +3303,8 @@ class Engine:
                         dev_gate_group = dev_cfg.get('gate_group', '')
                         track_db_ops = self._update_tracks_and_collect_ops(
                             worker, stream, dev_role, dev_count_enabled,
-                            vehicles, detections, frame.shape, now, now_ms
+                            vehicles, detections, frame.shape, now, now_ms,
+                            night_mode=bool(getattr(detector, 'last_scan_night', False))
                         )
                         tracks = worker.get('tracks', {})
                         visible_plates = {
