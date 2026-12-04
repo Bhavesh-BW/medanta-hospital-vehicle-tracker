@@ -521,29 +521,7 @@ class VehicleDetector:
         if not model_path:
             raise FileNotFoundError("No vehicle model found (checked vehicle.onnx and yolov8n.onnx)")
         self.model_path = model_path
-        self.use_ort = False
-        self.sess = None
-        self.net = None
-
-        if ort is not None:
-            try:
-                opts = ort.SessionOptions()
-                opts.log_severity_level = 3
-                avail = ort.get_available_providers()
-                providers = [p for p in ["CUDAExecutionProvider", "CPUExecutionProvider"] if p in avail]
-                self.sess = ort.InferenceSession(str(model_path), opts, providers=providers)
-                self.input_name = self.sess.get_inputs()[0].name
-                self.output_name = self.sess.get_outputs()[0].name
-                dummy = np.zeros((1, 3, 640, 640), dtype=np.float32)
-                for _ in range(2):
-                    self.sess.run([self.output_name], {self.input_name: dummy})
-                self.use_ort = True
-            except Exception:
-                self.use_ort = False
-
-        if not self.use_ort:
-            self.net = cv2.dnn.readNet(str(model_path))
-            self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+        self.use_ort, self.sess, self.input_name, self.output_name, self.net = self._load_onnx_model(model_path)
 
         # Detect model type:
         # Custom 5-class model: 0: car, 1: no_plate, 2: auto, 3: bike, 4: ambulance
@@ -557,6 +535,42 @@ class VehicleDetector:
             self.v_cls = [2, 3, 5, 7]
 
         print(f"[VehicleDetector] Successfully loaded: {model_path.name} (Engine: {'ONNXRuntime' if self.use_ort else 'OpenCV-DNN'})")
+
+    @staticmethod
+    def _load_onnx_model(model_path):
+        use_ort, sess, input_name, output_name, net = False, None, None, None, None
+        if ort is not None:
+            try:
+                opts = ort.SessionOptions()
+                opts.log_severity_level = 3
+                avail = ort.get_available_providers()
+                providers = [p for p in ["CUDAExecutionProvider", "CPUExecutionProvider"] if p in avail]
+                sess = ort.InferenceSession(str(model_path), opts, providers=providers)
+                input_name = sess.get_inputs()[0].name
+                output_name = sess.get_outputs()[0].name
+                dummy = np.zeros((1, 3, 640, 640), dtype=np.float32)
+                for _ in range(2):
+                    sess.run([output_name], {input_name: dummy})
+                use_ort = True
+            except Exception:
+                use_ort = False
+        if not use_ort:
+            net = cv2.dnn.readNet(str(model_path))
+            net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+        return use_ort, sess, input_name, output_name, net
+
+    @staticmethod
+    def _run_yolo_forward(frame, use_ort, sess, input_name, output_name, net):
+        lb_img, r, dw, dh = VehicleDetector._letterbox(frame, (640, 640))
+        if use_ort:
+            rgb = cv2.cvtColor(lb_img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+            inp = np.transpose(rgb, (2, 0, 1))[None, ...]
+            preds = sess.run([output_name], {input_name: inp})[0]
+        else:
+            blob = cv2.dnn.blobFromImage(lb_img, 1/255.0, (640, 640), swapRB=True, crop=False)
+            net.setInput(blob)
+            preds = net.forward()
+        return preds[0].T, r, dw, dh
 
     @staticmethod
     def _letterbox(frame, new_shape=(640, 640), color=(114, 114, 114)):
@@ -577,17 +591,9 @@ class VehicleDetector:
         if frame is None or frame.size == 0:
             return []
         h, w = frame.shape[:2]
-        lb_img, r, dw, dh = self._letterbox(frame, (640, 640))
-        if self.use_ort:
-            rgb = cv2.cvtColor(lb_img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-            inp = np.transpose(rgb, (2, 0, 1))[None, ...]
-            preds = self.sess.run([self.output_name], {self.input_name: inp})[0]
-            out = preds[0].T
-        else:
-            blob = cv2.dnn.blobFromImage(lb_img, 1/255.0, (640, 640), swapRB=True, crop=False)
-            self.net.setInput(blob)
-            preds = self.net.forward()
-            out = preds[0].T
+        out, r, dw, dh = self._run_yolo_forward(
+            frame, self.use_ort, self.sess, self.input_name, self.output_name, self.net
+        )
 
         boxes = out[:, :4]
         scores = out[:, 4:]
@@ -717,6 +723,158 @@ def _order_quad(pts):
     bot = bot[np.argsort(bot[:, 0], kind='mergesort')]
     return np.array([top[0], top[1], bot[1], bot[0]], dtype=np.float32)
 
+class CocoPersonGuard:
+    """Auxiliary COCO YOLOv8n pass to filter person-as-car false positives
+    and recover distant/wide-angle vehicles missed by custom ANPR weights."""
+    _PERSON_CLS = 0
+    _VEH_CLS = (2, 3, 5, 7)
+    _VEH_NAMES = {2: 'car', 3: 'bike', 5: 'car', 7: 'car'}
+
+    def __init__(self):
+        paths = [
+            ROOT / 'yolov8n.onnx',
+            MODELS / 'yolov8n.onnx',
+            pathlib.Path('/app/yolov8n.onnx'),
+            pathlib.Path('/app/.vision-models/yolov8n.onnx'),
+        ]
+        model_path = next((p for p in paths if p.is_file()), None)
+        self.enabled = False
+        if not model_path:
+            return
+        self.use_ort, self.sess, self.input_name, self.output_name, self.net = VehicleDetector._load_onnx_model(model_path)
+        self.enabled = True
+        print(f"[CocoPersonGuard] Loaded {model_path.name} for person/vehicle cross-check")
+
+    @staticmethod
+    def _box_metrics(a, b):
+        ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+        ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+        if ix2 <= ix1 or iy2 <= iy1:
+            return 0.0, 0.0, 0.0
+        inter = float((ix2 - ix1) * (iy2 - iy1))
+        aa = max(1.0, float((a[2] - a[0]) * (a[3] - a[1])))
+        ab = max(1.0, float((b[2] - b[0]) * (b[3] - b[1])))
+        return inter / max(1.0, aa + ab - inter), inter / aa, inter / min(aa, ab)
+
+    @staticmethod
+    def _decode_nms(boxes, scores, cls_ids, conf_thresh, r, dw, dh, w, h, name_map):
+        cls_list = list(cls_ids)
+        max_s = np.max(scores[:, cls_list], axis=1)
+        mask = max_s >= conf_thresh
+        if not np.any(mask):
+            return []
+        cand, sc, chosen = [], [], []
+        for b, row in zip(boxes[mask], scores[mask]):
+            sub_idx = int(np.argmax(row[cls_list]))
+            cid = cls_list[sub_idx]
+            cx, cy, bw, bh = b
+            x1 = max(0, int(((cx - bw / 2.0) - dw) / r))
+            y1 = max(0, int(((cy - bh / 2.0) - dh) / r))
+            x2 = min(w, int(((cx + bw / 2.0) - dw) / r))
+            y2 = min(h, int(((cy + bh / 2.0) - dh) / r))
+            cand.append([x1, y1, max(1, x2 - x1), max(1, y2 - y1)])
+            sc.append(float(row[cid]))
+            chosen.append(cid)
+        idx = cv2.dnn.NMSBoxes(cand, sc, conf_thresh, 0.45)
+        out = []
+        for i in idx:
+            j = i[0] if isinstance(i, (list, tuple, np.ndarray)) else i
+            x, y, bw, bh = cand[j]
+            cid = chosen[j]
+            out.append({
+                'bbox': [x, y, x + bw, y + bh],
+                'score': round(sc[j], 3),
+                'cls': 3 if cid == 3 else 0,
+                'name': name_map[cid],
+            })
+        return out
+
+    def _scan_coco(self, frame):
+        h, w = frame.shape[:2]
+        out, r, dw, dh = VehicleDetector._run_yolo_forward(
+            frame, self.use_ort, self.sess, self.input_name, self.output_name, self.net
+        )
+        boxes = out[:, :4]
+        scores = out[:, 4:]
+        if scores.shape[1] < 10:
+            return [], [], []
+        persons = self._decode_nms(boxes, scores, (self._PERSON_CLS,), 0.25, r, dw, dh, w, h, {0: 'person'})
+        coco_v = self._decode_nms(boxes, scores, self._VEH_CLS, 0.25, r, dw, dh, w, h, self._VEH_NAMES)
+
+        p_scores = scores[:, self._PERSON_CLS]
+        cv_scores = np.max(scores[:, list(self._VEH_CLS)], axis=1)
+        raw_mask = np.maximum(p_scores, cv_scores) >= 0.08
+        raw_pairs = []
+        for b, ps, cvs in zip(boxes[raw_mask], p_scores[raw_mask], cv_scores[raw_mask]):
+            cx, cy, bw, bh = b
+            x1 = max(0, int(((cx - bw / 2.0) - dw) / r))
+            y1 = max(0, int(((cy - bh / 2.0) - dh) / r))
+            x2 = min(w, int(((cx + bw / 2.0) - dw) / r))
+            y2 = min(h, int(((cy + bh / 2.0) - dh) / r))
+            raw_pairs.append(([x1, y1, x2, y2], float(ps), float(cvs)))
+        return persons, coco_v, raw_pairs
+
+    def _is_person_false_positive(self, v, persons, coco_v, raw_pairs):
+        vb = v['bbox']
+        max_cv = 0.0
+        for cv_det in coco_v:
+            iv, cov_v, _ = self._box_metrics(vb, cv_det['bbox'])
+            if iv >= 0.30 or cov_v >= 0.50:
+                max_cv = max(max_cv, cv_det['score'])
+        if max_cv >= 0.30:
+            return False
+
+        max_p_iou, total_p_cov, max_p_score = 0.0, 0.0, 0.0
+        for p in persons:
+            ip, cov_v, _ = self._box_metrics(vb, p['bbox'])
+            if ip > 0 or cov_v > 0:
+                total_p_cov = min(1.0, total_p_cov + cov_v)
+                max_p_iou = max(max_p_iou, ip)
+                if cov_v >= 0.35 or ip >= 0.25:
+                    max_p_score = max(max_p_score, p['score'])
+
+        if v.get('name') == 'bike' and max_cv >= 0.18:
+            return False
+        if max_p_score >= 0.28 and (max_p_iou >= 0.30 or total_p_cov >= 0.45):
+            return True
+
+        # Catch pedestrians and seated wheelchair occupants misclassified as car/bike when COCO sees no vehicle
+        raw_p, raw_cv, raw_p_cov = 0.0, 0.0, 0.0
+        for rb, ps, cvs in raw_pairs:
+            iv, cov_v, _ = self._box_metrics(vb, rb)
+            if iv >= 0.25 or cov_v >= 0.40:
+                raw_p = max(raw_p, ps)
+                raw_cv = max(raw_cv, cvs)
+                if ps >= 0.08 and cvs < 0.08:
+                    raw_p_cov = max(raw_p_cov, cov_v)
+
+        if v.get('score', 0.0) < 0.70 and raw_p >= 0.10 and raw_cv < 0.10 and raw_p >= raw_cv * 2.0:
+            return True
+        if v.get('name') == 'bike' and max_cv == 0.0 and raw_cv < 0.08:
+            if (raw_p >= 0.08 and raw_p >= raw_cv * 2.0) or (total_p_cov + raw_p_cov) >= 0.45:
+                return True
+        return False
+
+    def filter_and_merge(self, vehicles, frame, include_coco_vehicles=False):
+        if not self.enabled or frame is None or frame.size == 0:
+            return vehicles
+        if not vehicles and not include_coco_vehicles:
+            return vehicles
+        persons, coco_v, raw_pairs = self._scan_coco(frame)
+        kept = [v for v in vehicles if not self._is_person_false_positive(v, persons, coco_v, raw_pairs)]
+        if not include_coco_vehicles:
+            return kept
+        for cv_det in coco_v:
+            if cv_det['score'] < 0.26:
+                continue
+            if self._is_person_false_positive(cv_det, persons, coco_v, raw_pairs):
+                continue
+            if any((lambda m: m[0] >= 0.30 or m[2] >= 0.60)(self._box_metrics(cv_det['bbox'], kv['bbox'])) for kv in kept):
+                continue
+            kept.append(cv_det)
+        return kept
+
+
 class Detector:
     """Multi-stage Hybrid ANPR Pipeline:
        Stage 1: YOLOv8 detects vehicles and direct plates across the full frame.
@@ -726,6 +884,7 @@ class Detector:
        Stage 3: High-resolution PP-OCRv4 recognition with corner ordering & 2-line support."""
     def __init__(self):
         self.vehicle_detector = VehicleDetector()
+        self.coco_guard = CocoPersonGuard() if self.vehicle_detector.is_custom else None
         self.db_input_size = 480
 
         # 1. DBNet text detector (fallback)
@@ -1122,7 +1281,7 @@ class Detector:
             pass
         return found_for_target
 
-    def scan(self, frame, skip_bboxes=None, run_anpr=True):
+    def scan(self, frame, skip_bboxes=None, run_anpr=True, include_coco_vehicles=False):
         h, w = frame.shape[:2]
         is_night_glare, mean_v, p75_v, glare_pct = self._scene_lighting_stats(frame)
         self.last_scan_night = is_night_glare
@@ -1137,6 +1296,8 @@ class Detector:
                 raw_detections = self._merge_vehicle_boxes(raw_detections, enh_detections)
 
         vehicles = [d for d in raw_detections if d['name'] != 'no_plate']
+        if self.coco_guard is not None:
+            vehicles = self.coco_guard.filter_and_merge(vehicles, frame, include_coco_vehicles=include_coco_vehicles)
         if not run_anpr:
             return [], vehicles
         direct_plates = [d for d in raw_detections if d['name'] == 'no_plate']
@@ -1327,6 +1488,9 @@ class Store:
                 CREATE TABLE IF NOT EXISTS ambulance_dispatches(id TEXT PRIMARY KEY, ref_id TEXT, plate TEXT, recipients TEXT NOT NULL, subject TEXT NOT NULL, note TEXT DEFAULT '', message_id TEXT DEFAULT '', ts INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS amb_disp_ts ON ambulance_dispatches(ts);
                 CREATE INDEX IF NOT EXISTS amb_disp_ref ON ambulance_dispatches(ref_id, ts);
+                CREATE TABLE IF NOT EXISTS crowd_dispatches(id TEXT PRIMARY KEY, ref_id TEXT, stream TEXT, recipients TEXT NOT NULL, subject TEXT NOT NULL, note TEXT DEFAULT '', message_id TEXT DEFAULT '', ts INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS crowd_disp_ts ON crowd_dispatches(ts);
+                CREATE INDEX IF NOT EXISTS crowd_disp_ref ON crowd_dispatches(ref_id, ts);
                 CREATE TABLE IF NOT EXISTS overcrowding_events(
                     id TEXT PRIMARY KEY,
                     stream TEXT NOT NULL,
@@ -1761,6 +1925,17 @@ class Store:
         params.append(int(limit))
         with self.lock:
             rows = self.db.execute(query, params).fetchall()
+            disp_rows = self.db.execute(
+                'SELECT id, ref_id, stream, recipients, subject, note, message_id, ts FROM crowd_dispatches WHERE ts>=? ORDER BY ts DESC LIMIT 500',
+                (int(since),)
+            ).fetchall()
+        by_ref = {}
+        for dr in disp_rows:
+            if dr[1] and dr[1] not in by_ref:
+                by_ref[dr[1]] = {
+                    'id': dr[0], 'ref_id': dr[1], 'stream': dr[2], 'recipients': dr[3],
+                    'subject': dr[4], 'note': dr[5], 'message_id': dr[6], 'ts': dr[7]
+                }
         events = []
         for r in rows:
             try:
@@ -1781,6 +1956,7 @@ class Store:
                 'resolved_ts': r[10],
                 'has_snapshot': bool(r[11]),
                 'photo_url': f'/overcrowding/{r[0]}/photo' if r[11] else None,
+                'last_dispatch': by_ref.get(r[0]),
             })
         return events
     def overcrowding_photo(self, eid):
@@ -2450,30 +2626,51 @@ def _serialize_json_bundle(data, heavy=False):
     gz = gzip.compress(raw, compresslevel=5) if len(raw) >= 512 else None
     return {'raw': raw, 'gz': gz, '_heavy': bool(heavy or len(raw) >= 200000)}
 
-def record_ambulance_dispatch(store, ref_id, plate, recipients, subject, note='', message_id='', ts=None):
+def _record_dispatch(store, table, secondary_col, cache_key, ref_id, secondary_val, recipients, subject, note='', message_id='', ts=None):
+    """Persist an outbound alert email audit record and bump the matching UI cache version."""
     did = uuid.uuid4().hex
     ts_val = int(ts if ts is not None else time.time() * 1000)
-    clean_plate = plate.upper() if plate else ''
     recips_str = ', '.join(recipients) if isinstance(recipients, (list, tuple)) else str(recipients or '')
     with store.lock:
         store.db.execute(
-            'INSERT INTO ambulance_dispatches(id, ref_id, plate, recipients, subject, note, message_id, ts) VALUES(?,?,?,?,?,?,?,?)',
-            (did, ref_id or '', clean_plate, recips_str, subject, note or '', message_id or '', ts_val)
+            f'INSERT INTO {table}(id, ref_id, {secondary_col}, recipients, subject, note, message_id, ts) VALUES(?,?,?,?,?,?,?,?)',
+            (did, ref_id or '', secondary_val or '', recips_str, subject, note or '', message_id or '', ts_val)
         )
         store.db.commit()
-    store._bump_version('amb')
-    return {'id': did, 'ref_id': ref_id or '', 'plate': clean_plate, 'recipients': recips_str, 'subject': subject, 'note': note or '', 'message_id': message_id or '', 'ts': ts_val}
+    store._bump_version(cache_key)
+    return {'id': did, 'ref_id': ref_id or '', secondary_col: secondary_val or '', 'recipients': recips_str, 'subject': subject, 'note': note or '', 'message_id': message_id or '', 'ts': ts_val}
 
-def list_ambulance_dispatches(store, since_ms=0, limit=500):
+
+def _list_dispatches(store, table, secondary_col, since_ms=0, limit=500):
+    """Query persisted outbound alert email records ordered newest first."""
     with store.lock:
         rows = store.db.execute(
-            'SELECT id, ref_id, plate, recipients, subject, note, message_id, ts FROM ambulance_dispatches WHERE ts>=? ORDER BY ts DESC LIMIT ?',
+            f'SELECT id, ref_id, {secondary_col}, recipients, subject, note, message_id, ts FROM {table} WHERE ts>=? ORDER BY ts DESC LIMIT ?',
             (max(0, int(since_ms or 0)), max(1, int(limit)))
         ).fetchall()
     return [
-        {'id': r[0], 'ref_id': r[1], 'plate': r[2], 'recipients': r[3], 'subject': r[4], 'note': r[5], 'message_id': r[6], 'ts': r[7]}
+        {'id': r[0], 'ref_id': r[1], secondary_col: r[2], 'recipients': r[3], 'subject': r[4], 'note': r[5], 'message_id': r[6], 'ts': r[7]}
         for r in rows
     ]
+
+
+def record_ambulance_dispatch(store, ref_id, plate, recipients, subject, note='', message_id='', ts=None):
+    clean_plate = plate.upper() if plate else ''
+    return _record_dispatch(store, 'ambulance_dispatches', 'plate', 'amb', ref_id, clean_plate, recipients, subject, note=note, message_id=message_id, ts=ts)
+
+
+def list_ambulance_dispatches(store, since_ms=0, limit=500):
+    return _list_dispatches(store, 'ambulance_dispatches', 'plate', since_ms=since_ms, limit=limit)
+
+
+def record_crowd_dispatch(store, ref_id, stream, recipients, subject, note='', message_id='', ts=None):
+    """Persist an overcrowding alert email dispatch record in crowd_dispatches."""
+    return _record_dispatch(store, 'crowd_dispatches', 'stream', 'crowd', ref_id, stream or '', recipients, subject, note=note, message_id=message_id, ts=ts)
+
+
+def list_crowd_dispatches(store, since_ms=0, limit=500):
+    """List overcrowding alert email dispatch records since a timestamp."""
+    return _list_dispatches(store, 'crowd_dispatches', 'stream', since_ms=since_ms, limit=limit)
 
 def build_ambulance_list(store, hours=24, limit=200, win_spec=None, fresh=False):
     """Build unified Ambulance Registry combining plated ambulance journeys and unplated gate counts."""
@@ -2582,17 +2779,34 @@ def build_ambulance_list(store, hours=24, limit=200, win_spec=None, fresh=False)
         }
     }
 
-def build_ambulance_email_html(subject, title=None, summary=None, metadata=None, status_tag='on_site', has_plate_crop=False, has_vehicle_photo=False):
-    """Build custom Medanta Ambulance Alert HTML compatible with 31040 inline CID attachments."""
-    is_active = (str(status_tag or '').lower() in ('on_site', 'incoming', 'arrival'))
+def build_alert_email_html(
+    subject, title=None, summary=None, metadata=None, status_tag='on_site',
+    has_plate_crop=False, has_vehicle_photo=False,
+    header_subtitle='Ambulance & Emergency Gate Tracker',
+    meta_heading='Ambulance Movement Details',
+    evidence_heading='📷 Ambulance Visual Evidence',
+    primary_photo_label='🚑 Ambulance Vehicle Snapshot',
+    primary_photo_caption='Gate Camera Capture',
+    active_badge_text='AMBULANCE ON PREMISES',
+    inactive_badge_text='AMBULANCE EXITED',
+    active_statuses=('on_site', 'incoming', 'arrival', 'active', 'overcrowded'),
+    footer_app_label='Ambulance &amp; Vehicle Tracker.',
+):
+    """Build styled Medanta operational alert HTML compatible with 31040 inline CID attachments."""
+    is_active = (str(status_tag or '').lower() in active_statuses)
     badge_bg = '#fee2e2' if is_active else '#e0f2fe'
     badge_color = '#b91c1c' if is_active else '#0369a1'
     badge_border = '#fca5a5' if is_active else '#7dd3fc'
-    badge_text = 'AMBULANCE ON PREMISES' if is_active else 'AMBULANCE EXITED'
+    badge_text = active_badge_text if is_active else inactive_badge_text
     accent_color = '#dc2626' if is_active else '#0284c7'
 
-    safe_subject = html.escape(str(subject or 'Medanta Ambulance Alert'))
-    safe_title = html.escape(str(title or '🚑 Ambulance Gate Movement Advisory'))
+    safe_subject = html.escape(str(subject or 'Medanta Operations Alert'))
+    safe_title = html.escape(str(title or '🏥 Operational Gate Advisory'))
+    safe_subtitle = html.escape(str(header_subtitle))
+    safe_meta_heading = html.escape(str(meta_heading))
+    safe_evidence_heading = html.escape(str(evidence_heading))
+    safe_primary_label = html.escape(str(primary_photo_label))
+    safe_primary_caption = html.escape(str(primary_photo_caption))
     summary_html = ''
     if summary:
         summary_html = (
@@ -2609,9 +2823,9 @@ def build_ambulance_email_html(subject, title=None, summary=None, metadata=None,
         v_str = str(v)
         v_esc = html.escape(v_str)
         v_low = v_str.lower()
-        if any(w in v_low for w in ('on premises', 'still on premises', 'emergency', 'urgent', 'priority')):
+        if any(w in v_low for w in ('on premises', 'still on premises', 'emergency', 'urgent', 'priority', 'overcrowded', 'active', 'exceeded')):
             val_style = 'color:#b91c1c;font-weight:700;background-color:#fee2e2;padding:2px 6px;border-radius:4px;display:inline-block;'
-        elif any(w in v_low for w in ('exited', 'departed', 'cleared')):
+        elif any(w in v_low for w in ('exited', 'departed', 'cleared', 'resolved')):
             val_style = 'color:#0369a1;font-weight:700;background-color:#e0f2fe;padding:2px 6px;border-radius:4px;display:inline-block;'
         else:
             val_style = 'color:#0f172a;font-weight:600;'
@@ -2635,14 +2849,14 @@ def build_ambulance_email_html(subject, title=None, summary=None, metadata=None,
         if has_vehicle_photo:
             cols.append(
                 '<td align="center" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px;vertical-align:top;">'
-                '<div style="font-size:11px;font-weight:700;color:#475569;text-transform:uppercase;margin-bottom:8px;">🚑 Ambulance Vehicle Snapshot</div>'
-                '<img src="cid:body_crop" alt="Ambulance Snapshot" style="max-height:200px;max-width:100%;object-fit:contain;border-radius:6px;border:2px solid #cbd5e1;display:block;margin:0 auto;" />'
-                '<div style="font-size:10px;color:#94a3b8;margin-top:6px;">Gate Camera Capture</div></td>'
+                f'<div style="font-size:11px;font-weight:700;color:#475569;text-transform:uppercase;margin-bottom:8px;">{safe_primary_label}</div>'
+                f'<img src="cid:body_crop" alt="{safe_primary_label}" style="max-height:240px;max-width:100%;object-fit:contain;border-radius:6px;border:2px solid #cbd5e1;display:block;margin:0 auto;" />'
+                f'<div style="font-size:10px;color:#94a3b8;margin-top:6px;">{safe_primary_caption}</div></td>'
             )
         evidence_section = (
             '<div style="margin-top:24px;padding-top:20px;border-top:1px solid #e2e8f0;">'
             '<div style="font-size:13px;font-weight:800;color:#1e293b;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:14px;">'
-            '📷 Ambulance Visual Evidence</div>'
+            f'{safe_evidence_heading}</div>'
             f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:separate;border-spacing:10px 0;"><tr>{"".join(cols)}</tr></table>'
             '</div>'
         )
@@ -2657,22 +2871,56 @@ def build_ambulance_email_html(subject, title=None, summary=None, metadata=None,
 <tr><td style="background-color:#0f172a;padding:16px 24px;color:#ffffff;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
 <td><div style="font-size:11px;text-transform:uppercase;letter-spacing:1.2px;color:#38bdf8;font-weight:700;">🏥 MEDANTA HOSPITAL OPERATIONS</div>
-<div style="font-size:16px;font-weight:800;color:#ffffff;margin-top:2px;">Ambulance &amp; Emergency Gate Tracker</div></td>
+<div style="font-size:16px;font-weight:800;color:#ffffff;margin-top:2px;">{safe_subtitle}</div></td>
 <td align="right" style="vertical-align:middle;"><span style="display:inline-block;padding:4px 10px;border-radius:9999px;font-size:10px;font-weight:800;background-color:{badge_bg};color:{badge_color};border:1px solid {badge_border};text-transform:uppercase;">{badge_text}</span></td>
 </tr></table></td></tr>
 <tr><td style="padding:24px 24px 20px 24px;">
 <div style="font-size:18px;font-weight:800;color:#0f172a;margin-bottom:12px;">{safe_title}</div>
 {summary_html}
 <div style="border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;margin-top:14px;">
-<div style="background-color:#f8fafc;padding:8px 12px;font-size:11px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;border-bottom:1px solid #e2e8f0;">Ambulance Movement Details</div>
+<div style="background-color:#f8fafc;padding:8px 12px;font-size:11px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;border-bottom:1px solid #e2e8f0;">{safe_meta_heading}</div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">{meta_rows}</table>
 </div>
 {evidence_section}
 </td></tr>
 <tr><td style="background-color:#f8fafc;padding:16px 24px;border-top:1px solid #e2e8f0;text-align:center;">
-<div style="font-size:11px;color:#64748b;line-height:1.4;">Dispatched via <strong>Medanta Hospital AI Ops Suite</strong> • Ambulance &amp; Vehicle Tracker.</div>
+<div style="font-size:11px;color:#64748b;line-height:1.4;">Dispatched via <strong>Medanta Hospital AI Ops Suite</strong> • {footer_app_label}</div>
 <div style="font-size:10px;color:#94a3b8;margin-top:4px;">GoDezk AI Vision Fleet • Powered by AWS SES</div>
 </td></tr></table></td></tr></table></body></html>'''
+
+
+def build_ambulance_email_html(subject, title=None, summary=None, metadata=None, status_tag='on_site', has_plate_crop=False, has_vehicle_photo=False):
+    """Build custom Medanta Ambulance Alert HTML compatible with 31040 inline CID attachments."""
+    return build_alert_email_html(
+        subject=subject,
+        title=title or '🚑 Ambulance Gate Movement Advisory',
+        summary=summary,
+        metadata=metadata,
+        status_tag=status_tag,
+        has_plate_crop=has_plate_crop,
+        has_vehicle_photo=has_vehicle_photo,
+    )
+
+
+def build_overcrowding_email_html(subject, title=None, summary=None, metadata=None, status_tag='active', has_vehicle_photo=False):
+    """Build custom Medanta Vehicle Overcrowding Alert HTML compatible with 31040 inline CID attachments."""
+    return build_alert_email_html(
+        subject=subject,
+        title=title or '🚨 Vehicle Overcrowding Advisory',
+        summary=summary,
+        metadata=metadata,
+        status_tag=status_tag,
+        has_plate_crop=False,
+        has_vehicle_photo=has_vehicle_photo,
+        header_subtitle='Overcrowding & Gate Traffic Monitor',
+        meta_heading='Overcrowding Trigger Details',
+        evidence_heading='📷 Overcrowding Visual Evidence',
+        primary_photo_label='🚨 Overcrowding Camera Snapshot',
+        primary_photo_caption='Annotated Peak Frame Capture',
+        active_badge_text='OVERCROWDING ACTIVE',
+        inactive_badge_text='OVERCROWDING CLEARED',
+        footer_app_label='Vehicle Overcrowding &amp; Gate Monitor.',
+    )
 
 def relay_email_dispatch(payload):
     """Send email dispatch JSON payload to centralized 31040 AWS SES microservice."""
@@ -3100,15 +3348,18 @@ class Engine:
             tr['plate_locked'] = True
         return tr.get('plate')
 
-    def _update_tracks_and_collect_ops(self, worker, stream, role, count_enabled, vehicles, detections, frame_shape, now_mono, now_ms, night_mode=False):
+    def _update_tracks_and_collect_ops(self, worker, stream, role, count_enabled, vehicles, detections, frame_shape, now_mono, now_ms, night_mode=False, crowd_enabled=False):
         """Match detected vehicles to persistent per-camera tracks with motion prediction, stitching, and multi-frame voting."""
         fh, fw = frame_shape[:2]
         min_v_score = 0.20 if night_mode else 0.24
+        min_w = 24 if crowd_enabled else 34
+        min_h = 22 if crowd_enabled else 34
+        min_area = 650 if crowd_enabled else 1600
         valid_vehicles = []
         for v in vehicles:
             vx1, vy1, vx2, vy2 = v['bbox']
             vw, vh = vx2 - vx1, vy2 - vy1
-            if v.get('score', 0) < min_v_score or vw < 34 or vh < 34 or (vw * vh) < 1600:
+            if v.get('score', 0) < min_v_score or vw < min_w or vh < min_h or (vw * vh) < min_area:
                 continue
             cx, cy = (vx1 + vx2) / 2.0, (vy1 + vy2) / 2.0
             if is_watermark_zone(int(cx), int(cy), fw, fh):
@@ -3565,7 +3816,12 @@ class Engine:
                         ] if dev_anpr else None
                     with self.model_lock:
                         scan_start = time.monotonic()
-                        detections, vehicles = detector.scan(frame, skip_bboxes=skip_bboxes, run_anpr=dev_anpr)
+                        detections, vehicles = detector.scan(
+                            frame,
+                            skip_bboxes=skip_bboxes,
+                            run_anpr=dev_anpr,
+                            include_coco_vehicles=dev_crowd
+                        )
                         scan_ms = (time.monotonic() - scan_start) * 1000
 
                     now = time.monotonic()
@@ -3585,7 +3841,8 @@ class Engine:
                         track_db_ops, in_frame = self._update_tracks_and_collect_ops(
                             worker, stream, dev_role, dev_count_enabled,
                             vehicles, detections, frame.shape, now, now_ms,
-                            night_mode=bool(getattr(detector, 'last_scan_night', False))
+                            night_mode=bool(getattr(detector, 'last_scan_night', False)),
+                            crowd_enabled=dev_crowd
                         )
                         crowd_op, crowd_active = self._evaluate_overcrowding(
                             worker, in_frame, dev_crowd, crowd_max_vehicles, crowd_min_seconds, now, now_ms
@@ -4286,26 +4543,6 @@ class Handler(BaseHTTPRequestHandler):
                 sid = self.store.save_sighting(stream, plate, data.get('confidence'), int(data.get('ts') or time.time() * 1000), photo, plate_photo)
                 return self.send_json(200, {'id': sid})
             if path_str == '/ambulances/dispatch-email':
-                raw_to = data.get('to') or []
-                if isinstance(raw_to, str):
-                    raw_to = [x.strip() for x in raw_to.split(',')]
-                to_list = [str(x).strip() for x in raw_to if x and '@' in str(x)]
-                if not to_list:
-                    return self.send_json(400, {'error': "At least one valid recipient email ('to') is required."})
-                raw_cc = data.get('cc') or []
-                if isinstance(raw_cc, str):
-                    raw_cc = [x.strip() for x in raw_cc.split(',')]
-                cc_list = [str(x).strip() for x in raw_cc if x and '@' in str(x)]
-                subject = str(data.get('subject') or 'Medanta Ambulance Alert').strip()
-                title = str(data.get('title') or '🚑 Ambulance Movement Advisory').strip()
-                summary = str(data.get('summary') or '').strip()
-                status_tag = str(data.get('status') or 'on_site').strip()
-                metadata = dict(data.get('metadata') or {})
-                note = str(data.get('note') or '').strip()
-                if note:
-                    metadata['Dispatcher Note'] = note
-
-                # Attach JPEG snapshots from sightings DB (fallback to inline base64 if supplied)
                 sids = [s for s in (data.get('exit_sighting_id'), data.get('entry_sighting_id'), data.get('sighting_id')) if s]
                 veh_b64 = data.get('photo_b64') or data.get('body_crop_base64') or None
                 plate_b64 = data.get('plate_b64') or data.get('face_crop_base64') or None
@@ -4318,52 +4555,105 @@ class Handler(BaseHTTPRequestHandler):
                         pblob = self.store.sighting_photo(sid, 'plate')
                         if pblob:
                             plate_b64 = base64.b64encode(pblob).decode('ascii')
-
-                custom_html = build_ambulance_email_html(
-                    subject=subject,
-                    title=title,
-                    summary=summary,
-                    metadata=metadata,
-                    status_tag=status_tag,
-                    has_plate_crop=bool(plate_b64),
-                    has_vehicle_photo=bool(veh_b64),
+                return self._dispatch_alert_email(
+                    data=data,
+                    default_subject='Medanta Ambulance Alert',
+                    default_title='🚑 Ambulance Movement Advisory',
+                    default_status='on_site',
+                    veh_b64=veh_b64,
+                    plate_b64=plate_b64,
+                    html_builder=lambda subject, title, summary, metadata, status_tag, has_plate, has_veh: build_ambulance_email_html(
+                        subject=subject, title=title, summary=summary, metadata=metadata,
+                        status_tag=status_tag, has_plate_crop=has_plate, has_vehicle_photo=has_veh,
+                    ),
+                    save_dispatch=lambda to_list, subject, note, message_id: record_ambulance_dispatch(
+                        self.store,
+                        ref_id=str(data.get('ref_id') or ''),
+                        plate=str(data.get('plate') or ''),
+                        recipients=to_list,
+                        subject=subject,
+                        note=note,
+                        message_id=message_id,
+                    ),
                 )
-                dispatch_payload = {
-                    'to': to_list,
-                    'cc': cc_list,
-                    'subject': subject,
-                    'alert_type': 'general_alert',
-                    'title': title,
-                    'summary': summary,
-                    'metadata': metadata,
-                    'face_crop_base64': plate_b64,
-                    'body_crop_base64': veh_b64,
-                    'custom_html': custom_html,
-                }
-                try:
-                    resp = relay_email_dispatch(dispatch_payload)
-                except RuntimeError as err:
-                    return self.send_json(502, {'error': str(err)[:300]})
-                saved = record_ambulance_dispatch(
-                    self.store,
-                    ref_id=str(data.get('ref_id') or ''),
-                    plate=str(data.get('plate') or ''),
-                    recipients=to_list,
-                    subject=subject,
-                    note=note,
-                    message_id=str(resp.get('message_id') or ''),
+            if path_str == '/overcrowding/dispatch-email':
+                eid = str(data.get('event_id') or data.get('ref_id') or '').strip()
+                veh_b64 = data.get('photo_b64') or data.get('body_crop_base64') or None
+                if not veh_b64 and eid:
+                    blob = self.store.overcrowding_photo(eid)
+                    if blob:
+                        veh_b64 = base64.b64encode(blob).decode('ascii')
+                return self._dispatch_alert_email(
+                    data=data,
+                    default_subject='Medanta Overcrowding Alert',
+                    default_title='🚨 Vehicle Overcrowding Advisory',
+                    default_status='active',
+                    veh_b64=veh_b64,
+                    plate_b64=None,
+                    html_builder=lambda subject, title, summary, metadata, status_tag, has_plate, has_veh: build_overcrowding_email_html(
+                        subject=subject, title=title, summary=summary, metadata=metadata,
+                        status_tag=status_tag, has_vehicle_photo=has_veh,
+                    ),
+                    save_dispatch=lambda to_list, subject, note, message_id: record_crowd_dispatch(
+                        self.store,
+                        ref_id=eid,
+                        stream=str(data.get('stream') or ''),
+                        recipients=to_list,
+                        subject=subject,
+                        note=note,
+                        message_id=message_id,
+                    ),
                 )
-                return self.send_json(200, {
-                    'success': True,
-                    'message_id': resp.get('message_id'),
-                    'to': to_list,
-                    'cc': cc_list,
-                    'images_attached': {'plate_crop': bool(plate_b64), 'vehicle_photo': bool(veh_b64)},
-                    'dispatch': saved,
-                })
             return self.send_json(404, {'error': 'Not found'})
         except Exception as error:
             return self.send_json(400, {'error': str(error)[:200]})
+    def _dispatch_alert_email(self, data, default_subject, default_title, default_status, veh_b64, plate_b64, html_builder, save_dispatch):
+        """Validate recipients, render alert HTML, relay to port 31040, and record audit log."""
+        raw_to = data.get('to') or []
+        if isinstance(raw_to, str):
+            raw_to = [x.strip() for x in raw_to.split(',')]
+        to_list = [str(x).strip() for x in raw_to if x and '@' in str(x)]
+        if not to_list:
+            return self.send_json(400, {'error': "At least one valid recipient email ('to') is required."})
+        raw_cc = data.get('cc') or []
+        if isinstance(raw_cc, str):
+            raw_cc = [x.strip() for x in raw_cc.split(',')]
+        cc_list = [str(x).strip() for x in raw_cc if x and '@' in str(x)]
+        subject = str(data.get('subject') or default_subject).strip()
+        title = str(data.get('title') or default_title).strip()
+        summary = str(data.get('summary') or '').strip()
+        status_tag = str(data.get('status') or default_status).strip()
+        metadata = dict(data.get('metadata') or {})
+        note = str(data.get('note') or '').strip()
+        if note:
+            metadata['Dispatcher Note'] = note
+
+        custom_html = html_builder(subject, title, summary, metadata, status_tag, bool(plate_b64), bool(veh_b64))
+        dispatch_payload = {
+            'to': to_list,
+            'cc': cc_list,
+            'subject': subject,
+            'alert_type': 'general_alert',
+            'title': title,
+            'summary': summary,
+            'metadata': metadata,
+            'face_crop_base64': plate_b64,
+            'body_crop_base64': veh_b64,
+            'custom_html': custom_html,
+        }
+        try:
+            resp = relay_email_dispatch(dispatch_payload)
+        except RuntimeError as err:
+            return self.send_json(502, {'error': str(err)[:300]})
+        saved = save_dispatch(to_list, subject, note, str(resp.get('message_id') or ''))
+        return self.send_json(200, {
+            'success': True,
+            'message_id': resp.get('message_id'),
+            'to': to_list,
+            'cc': cc_list,
+            'images_attached': {'plate_crop': bool(plate_b64), 'vehicle_photo': bool(veh_b64)},
+            'dispatch': saved,
+        })
 def _start_cache_warmer():
     """Keep heavy 7d/24h analytics, journey, and gate-count caches hot in RAM without delaying requests."""
     def _loop():

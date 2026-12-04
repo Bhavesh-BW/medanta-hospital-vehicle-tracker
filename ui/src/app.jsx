@@ -2242,9 +2242,9 @@ function VehicleHistoryModal({ open, scope = 'main', onClose, initialData }) {
   );
 }
 
-/* ── Ambulance Email Dispatch Modal (matches 31030/31040 flow) ── */
+/* ── Alert Email Dispatch Modal (shared by Ambulance & Overcrowding, Port 31040 flow) ── */
 
-function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
+function AlertEmailDispatchModal({ alertData, onClose, onDispatched }) {
   const [toInput, setToInput] = useState('');
   const [subject, setSubject] = useState('');
   const [note, setNote] = useState('');
@@ -2276,6 +2276,14 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
 
   if (!alertData) return null;
 
+  const endpoint = alertData.endpoint || '/ambulances/dispatch-email';
+  const modalTitle = alertData.modal_title || 'Dispatch Ambulance Alert Email';
+  const modalSubtitle = alertData.modal_subtitle || 'Sends formal ambulance movement advisory via AWS SES (Port 31040) with vehicle & plate capture';
+  const photoLabel = alertData.photo_label || '🚑 AMBULANCE SNAPSHOT';
+  const metaHeading = alertData.meta_heading || '📋 Ambulance Movement Metadata';
+  const notePlaceholder = alertData.note_placeholder || 'e.g. Ambulance arrived at Main Gate; please clear Emergency Bay & notify ER triage desk.';
+  const successLabel = alertData.success_label || 'Ambulance dispatch';
+
   const addPresetEmail = (email) => {
     const existing = toInput.split(',').map(x => x.trim()).filter(Boolean);
     if (!existing.includes(email)) {
@@ -2294,9 +2302,8 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
     setSending(true);
     setFeedback(null);
     try {
-      const res = await api('/ambulances/dispatch-email', {
+      const payload = {
         ref_id: alertData.ref_id || '',
-        plate: alertData.plate || '',
         to: recipients,
         subject: subject.trim(),
         title: alertData.title,
@@ -2304,15 +2311,22 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
         status: alertData.status,
         metadata: alertData.metadata || {},
         note: note.trim(),
-        entry_sighting_id: alertData.entry_sighting_id || null,
-        exit_sighting_id: alertData.exit_sighting_id || null,
-      });
+      };
+      if (endpoint === '/overcrowding/dispatch-email') {
+        payload.event_id = alertData.event_id || alertData.ref_id || '';
+        payload.stream = alertData.stream || '';
+      } else {
+        payload.plate = alertData.plate || '';
+        payload.entry_sighting_id = alertData.entry_sighting_id || null;
+        payload.exit_sighting_id = alertData.exit_sighting_id || null;
+      }
+      const res = await api(endpoint, payload);
       if (!res || res.error || !res.success) {
-        throw new Error(res?.error || res?.detail || 'Failed to dispatch ambulance alert email.');
+        throw new Error(res?.error || res?.detail || `Failed to dispatch ${successLabel.toLowerCase()} email.`);
       }
       setFeedback({
         type: 'success',
-        message: `Ambulance dispatch email sent to ${recipients.length} recipient(s)!`,
+        message: `${successLabel} email sent to ${recipients.length} recipient(s)!`,
         messageId: res.message_id || ''
       });
       if (onDispatched) onDispatched(res);
@@ -2356,10 +2370,10 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
             <span style={{ fontSize: 20 }}>✉️</span>
             <div>
               <div style={{ fontSize: 15, fontWeight: 800, color: '#0f172a' }}>
-                Dispatch Ambulance Alert Email
+                {modalTitle}
               </div>
               <div style={{ fontSize: 11, color: '#64748b' }}>
-                Sends formal ambulance movement advisory via AWS SES (Port 31040) with vehicle &amp; plate capture
+                {modalSubtitle}
               </div>
             </div>
           </div>
@@ -2462,11 +2476,11 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
                 )}
                 {hasPhotoImg && (
                   <div style={{ textAlign: 'center', backgroundColor: '#fff', padding: 8, borderRadius: 8, border: '1px solid #e2e8f0' }}>
-                    <div style={{ fontSize: 10, fontWeight: 700, color: '#64748b', marginBottom: 6 }}>🚑 AMBULANCE SNAPSHOT</div>
+                    <div style={{ fontSize: 10, fontWeight: 700, color: '#64748b', marginBottom: 6 }}>{photoLabel}</div>
                     <img
                       src={`${API}${alertData.photo_url}`}
-                      alt="Ambulance Vehicle"
-                      style={{ height: 110, maxWidth: '100%', objectFit: 'contain', borderRadius: 6, border: '1px solid #cbd5e1', display: 'inline-block' }}
+                      alt="Alert Snapshot"
+                      style={{ height: hasPlateImg ? 110 : 180, maxWidth: '100%', objectFit: 'contain', borderRadius: 6, border: '1px solid #cbd5e1', display: 'inline-block' }}
                     />
                   </div>
                 )}
@@ -2478,7 +2492,7 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
           {alertData.metadata && Object.keys(alertData.metadata).length > 0 && (
             <div style={{ backgroundColor: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '10px 14px' }}>
               <div style={{ fontSize: 11, fontWeight: 800, color: '#475569', textTransform: 'uppercase', marginBottom: 6 }}>
-                📋 Ambulance Movement Metadata
+                {metaHeading}
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
                 {Object.entries(alertData.metadata).map(([k, v]) => (
@@ -2498,7 +2512,7 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
             </label>
             <textarea
               rows={2}
-              placeholder="e.g. Ambulance arrived at Main Gate; please clear Emergency Bay & notify ER triage desk."
+              placeholder={notePlaceholder}
               value={note}
               onChange={e => setNote(e.target.value)}
               disabled={sending}
@@ -3002,7 +3016,48 @@ function RulesPanel({ rules, onUpdate }) {
 
 /* ── Overcrowding Snapshot Lightbox & Dashboard Card ──────── */
 
-function CrowdSnapshotModal({ event, onClose }) {
+function buildCrowdDispatchPayload(ev) {
+  const isActive = ev.status === 'active';
+  const camName = ev.camera_name || ev.stream;
+  const bd = ev.breakdown || {};
+  const shownCount = Math.max(ev.peak_count || 0, ev.vehicle_count || 0);
+  const triggeredStr = tsDate(ev.ts);
+  const clearedStr = ev.resolved_ts ? tsDate(ev.resolved_ts) : (isActive ? 'Ongoing (Not cleared yet)' : 'Resolved');
+  const durStr = ev.duration_sec > 0 ? `${ev.duration_sec}s` : (isActive ? 'Active' : '—');
+  const breakdownStr = `Cars: ${bd.car || 0}, Bikes: ${bd.bike || 0}, Autos: ${bd.auto || 0}, Ambulances: ${bd.ambulance || 0}`;
+
+  return {
+    endpoint: '/overcrowding/dispatch-email',
+    modal_title: 'Dispatch Overcrowding Alert Email',
+    modal_subtitle: 'Sends formal vehicle overcrowding advisory via AWS SES (Port 31040) with snapshot capture',
+    photo_label: '🚨 OVERCROWDING SNAPSHOT',
+    meta_heading: '📋 Overcrowding Trigger Metadata',
+    note_placeholder: 'e.g. Main porch congested above limit; please dispatch traffic marshals to clear the lane.',
+    success_label: 'Overcrowding alert',
+    ref_id: ev.id,
+    event_id: ev.id,
+    stream: ev.stream,
+    status: ev.status,
+    photo_url: ev.photo_url || null,
+    plate_url: null,
+    subject: `🚨 Medanta Overcrowding Alert: ${shownCount} Vehicles — ${camName} (Limit > ${ev.threshold})`,
+    title: `Vehicle Overcrowding ${isActive ? 'Alert' : 'Cleared Summary'} — ${camName}`,
+    summary: isActive
+      ? `${camName} detected ${shownCount} vehicles (exceeding limit > ${ev.threshold}) starting at ${triggeredStr} and is currently overcrowded.`
+      : `${camName} peaked at ${shownCount} vehicles (limit > ${ev.threshold}) at ${triggeredStr} and cleared at ${clearedStr}.`,
+    metadata: {
+      'Camera': `${camName} (${ev.stream})`,
+      'Peak Vehicles': `${shownCount} (Limit > ${ev.threshold})`,
+      'Vehicle Breakdown': breakdownStr,
+      'Current Status': isActive ? 'Overcrowded (Active)' : 'Cleared (Resolved)',
+      'Triggered At': triggeredStr,
+      'Cleared / Status': clearedStr,
+      'Duration': durStr,
+    }
+  };
+}
+
+function CrowdSnapshotModal({ event, onClose, onOpenDispatch }) {
   useEffect(() => {
     if (!event) return;
     const handleKey = (e) => { if (e.key === 'Escape') onClose(); };
@@ -3076,7 +3131,25 @@ function CrowdSnapshotModal({ event, onClose }) {
           </div>
         </div>
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', padding: '12px 20px', borderTop: '1px solid #eef2f7', background: '#fafbfc' }}>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, padding: '12px 20px', borderTop: '1px solid #eef2f7', background: '#fafbfc' }}>
+          {onOpenDispatch && (
+            <button
+              type="button"
+              onClick={() => {
+                const payload = buildCrowdDispatchPayload(event);
+                onClose();
+                onOpenDispatch(payload);
+              }}
+              style={{
+                padding: '6px 14px', borderRadius: 8, backgroundColor: '#fff7ed',
+                border: '1px solid #fdba74', fontSize: 12, cursor: 'pointer',
+                color: '#c2410c', fontWeight: 800, display: 'inline-flex',
+                alignItems: 'center', gap: 5
+              }}
+            >
+              ✉ Dispatch Email
+            </button>
+          )}
           <button className="btn primary" onClick={onClose}>Close</button>
         </div>
       </div>
@@ -3094,7 +3167,8 @@ function OvercrowdingEventsCard({
   loading,
   onRefresh,
   onClear,
-  onOpenSnapshot
+  onOpenSnapshot,
+  onOpenDispatch
 }) {
   const events = data?.events || [];
   const activeCount = data?.active_count ?? events.filter(e => e.status === 'active').length;
@@ -3208,7 +3282,8 @@ function OvercrowdingEventsCard({
                 <th>Timestamp (IST)</th>
                 <th>Camera</th>
                 <th>Vehicles Detected</th>
-                <th>Status</th>
+                <th>Status &amp; Dispatch</th>
+                <th style={{ textAlign: 'right' }}>Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -3269,16 +3344,63 @@ function OvercrowdingEventsCard({
                     </td>
 
                     <td style={{ whiteSpace: 'nowrap' }}>
-                      <span className={`badge ${isActive ? 'err' : 'on_site'}`} style={{ fontSize: 10, fontWeight: 800 }}>
-                        {isActive ? '🔴 OVERCROWDED' : '✓ CLEARED'}
-                      </span>
+                      <div>
+                        <span className={`badge ${isActive ? 'err' : 'on_site'}`} style={{ fontSize: 10, fontWeight: 800 }}>
+                          {isActive ? '🔴 OVERCROWDED' : '✓ CLEARED'}
+                        </span>
+                      </div>
+                      {ev.last_dispatch ? (
+                        <div
+                          style={{
+                            display: 'inline-flex', alignItems: 'center', gap: 4, marginTop: 4,
+                            padding: '1px 6px', borderRadius: 4, background: '#dcfce7', color: '#166534',
+                            border: '1px solid #86efac', fontSize: 9, fontWeight: 800
+                          }}
+                          title={`Last emailed to ${ev.last_dispatch.recipients} at ${tsDate(ev.last_dispatch.ts)}`}
+                        >
+                          ✓ Emailed • {ts(ev.last_dispatch.ts)}
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 3 }}>No alert email sent yet</div>
+                      )}
+                    </td>
+
+                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        {ev.photo_url && (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => onOpenSnapshot(ev)}
+                            style={{ fontSize: 11, padding: '4px 9px' }}
+                            title="Inspect captured overcrowding snapshot"
+                          >
+                            📷 Photo
+                          </button>
+                        )}
+                        {onOpenDispatch && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenDispatch(buildCrowdDispatchPayload(ev))}
+                            style={{
+                              padding: '4px 11px', borderRadius: 6, backgroundColor: '#fff7ed',
+                              border: '1px solid #fdba74', fontSize: 11, cursor: 'pointer',
+                              color: '#c2410c', fontWeight: 800, display: 'inline-flex',
+                              alignItems: 'center', gap: 4
+                            }}
+                            title="Dispatch AWS SES email alert for this overcrowding trigger"
+                          >
+                            ✉ Dispatch Email
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 );
               })}
               {events.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="empty" style={{ padding: 24 }}>
+                  <td colSpan={6} className="empty" style={{ padding: 24 }}>
                     {crowdCameras.length === 0
                       ? 'No cameras have Crowd detection enabled. Edit a camera and check "Crowd detection" to start monitoring.'
                       : 'No vehicle overcrowding triggers recorded for the selected window.'}
@@ -3455,7 +3577,7 @@ function App() {
   const [historyScope, setHistoryScope] = useState(null);
   const [ambulanceData, setAmbulanceData] = useState(null);
   const [ambHours, setAmbHours] = useState('24');
-  const [dispatchAmbulance, setDispatchAmbulance] = useState(null);
+  const [dispatchAlert, setDispatchAlert] = useState(null);
   const [overcrowdingData, setOvercrowdingData] = useState(null);
   const [crowdRange, setCrowdRange] = useState('today');
   const [crowdStreamFilter, setCrowdStreamFilter] = useState('all');
@@ -4421,6 +4543,7 @@ function App() {
         onRefresh={() => fetchOvercrowding(true)}
         onClear={handleClearOvercrowding}
         onOpenSnapshot={(ev) => setSelectedCrowdModal(ev)}
+        onOpenDispatch={(payload) => setDispatchAlert(payload)}
       />
 
       {/* ── Bottom Full-Width Ambulance Registry & Email Dispatch ── */}
@@ -4431,17 +4554,18 @@ function App() {
         loading={ambLoading}
         onRefresh={() => fetchAmbulances(true)}
         onOpenSightingPhoto={(info) => setSelectedSightingModal(info)}
-        onOpenDispatch={(payload) => setDispatchAmbulance(payload)}
+        onOpenDispatch={(payload) => setDispatchAlert(payload)}
       />
 
       {/* ── Lightbox & Modals ── */}
       <CrowdSnapshotModal
         event={selectedCrowdModal}
         onClose={() => setSelectedCrowdModal(null)}
+        onOpenDispatch={(payload) => setDispatchAlert(payload)}
       />
-      <AmbulanceEmailDispatchModal
-        alertData={dispatchAmbulance}
-        onClose={() => setDispatchAmbulance(null)}
+      <AlertEmailDispatchModal
+        alertData={dispatchAlert}
+        onClose={() => setDispatchAlert(null)}
         onDispatched={() => loadState()}
       />
       <VehicleHistoryModal
