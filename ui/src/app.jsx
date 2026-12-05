@@ -36,7 +36,106 @@ function dwell(ms) {
   const m = Math.floor(s / 60);
   if (m < 60) return `${m}m ${s % 60}s`;
   const h = Math.floor(m / 60);
-  return `${h}h ${m % 60}m`;
+  if (h < 24) return `${h}h ${m % 60}m`;
+  const d = Math.floor(h / 24);
+  return `${d}d ${h % 24}h ${m % 60}m`;
+}
+
+function formatMinsLabel(mins) {
+  const m = Number(mins || 0);
+  if (!Number.isFinite(m) || m <= 0) return '—';
+  if (m < 60) return `${Math.round(m)}m`;
+  if (m < 1440) {
+    const h = Math.floor(m / 60);
+    const rem = Math.round(m % 60);
+    return rem ? `${h}h ${rem}m` : `${h}h`;
+  }
+  const d = Math.floor(m / 1440);
+  const remH = Math.floor((m % 1440) / 60);
+  return remH ? `${d}d ${remH}h` : `${d}d`;
+}
+
+const DEFAULT_SPEED_CALIB = {
+  points: [[0.22, 0.52], [0.78, 0.52], [0.90, 0.92], [0.10, 0.92]],
+  length_m: 10,
+  width_m: 4,
+};
+
+function parseSpeedCalibSafe(raw) {
+  if (!raw) return null;
+  try {
+    const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (obj && Array.isArray(obj.points) && obj.points.length === 4) {
+      return {
+        points: obj.points.map(p => [Number(p[0]) || 0, Number(p[1]) || 0]),
+        length_m: Number(obj.length_m) || 10,
+        width_m: Number(obj.width_m) || 4,
+      };
+    }
+  } catch { }
+  return null;
+}
+
+function parseZoneRectSafe(raw) {
+  if (!raw) return null;
+  try {
+    const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (Array.isArray(arr) && arr.length === 4) {
+      return arr.map(v => Math.max(0, Math.min(1, Number(v) || 0)));
+    }
+  } catch { }
+  return null;
+}
+
+const ZONE_VEHICLE_CHOICES = [
+  { key: 'ambulance', icon: '🚑', label: 'Ambulance' },
+  { key: 'car', icon: '🚗', label: 'Car' },
+  { key: 'bike', icon: '🏍️', label: 'Bike / 2W' },
+  { key: 'auto', icon: '🛺', label: 'Auto' },
+];
+
+const ZONE_COLORS = ['#10b981', '#0284c7', '#8b5cf6', '#f59e0b', '#ec4899', '#14b8a6'];
+
+function parseReservedZonesSafe(raw) {
+  if (!raw) return [];
+  try {
+    const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!Array.isArray(arr)) return [];
+    const validKeys = new Set(ZONE_VEHICLE_CHOICES.map(v => v.key));
+    return arr
+      .filter(it => it && typeof it === 'object' && Array.isArray(it.rect) && it.rect.length === 4)
+      .slice(0, 12)
+      .map((it, idx) => {
+        const rawAllowed = Array.isArray(it.allowed_types)
+          ? it.allowed_types
+          : (it.allowed_type ? [it.allowed_type] : ['ambulance']);
+        const allowed = [...new Set(rawAllowed.map(v => String(v || '').toLowerCase()).filter(v => validKeys.has(v)))];
+        if (allowed.length === 0) allowed.push('ambulance');
+        const gSec = Number(it.grace_sec);
+        return {
+          id: String(it.id || `rz_${idx + 1}`).replace(/[^A-Za-z0-9_-]/g, '') || `rz_${idx + 1}`,
+          name: String(it.name || `Zone ${idx + 1}`).trim().slice(0, 48) || `Zone ${idx + 1}`,
+          rect: it.rect.map(n => Math.max(0, Math.min(1, Number(n) || 0))),
+          allowed_types: allowed,
+          grace_sec: Number.isFinite(gSec) ? Math.max(3, Math.min(600, Math.round(gSec))) : 15,
+          enabled: it.enabled !== false,
+          email_to: String(it.email_to || '').trim().slice(0, 240),
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+function formatDurationSecs(secVal, minsFallback = 0) {
+  const s = Math.max(0, Math.round(secVal != null ? Number(secVal) : (Number(minsFallback || 0) * 60)));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const remS = s % 60;
+  if (m < 60) return remS ? `${m}m ${remS}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM ? `${h}h ${remM}m` : `${h}h`;
 }
 
 function roleColor(role) {
@@ -102,10 +201,749 @@ function GateCountingFields({ role, gateGroup, setGateGroup, countEnabled, setCo
   );
 }
 
-async function api(path, body) {
-  const options = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {};
-  const res = await fetch(`${API}${path}`, options);
-  return res.json();
+function CameraCalibrationModal({ open, mode, stream, initialSpeedCalib, initialZoneRect, onSave, onClose }) {
+  const [pts, setPts] = useState(() => (parseSpeedCalibSafe(initialSpeedCalib) || DEFAULT_SPEED_CALIB).points);
+  const [lengthM, setLengthM] = useState(() => (parseSpeedCalibSafe(initialSpeedCalib) || DEFAULT_SPEED_CALIB).length_m);
+  const [widthM, setWidthM] = useState(() => (parseSpeedCalibSafe(initialSpeedCalib) || DEFAULT_SPEED_CALIB).width_m);
+  const [zoneRect, setZoneRect] = useState(() => parseZoneRectSafe(initialZoneRect) || [0.15, 0.35, 0.85, 0.92]);
+  const [activePtIdx, setActivePtIdx] = useState(0);
+  const [zoneDragStart, setZoneDragStart] = useState(null);
+  const [snapVer, setSnapVer] = useState(() => Date.now());
+  const imgBoxRef = useRef(null);
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    const sc = parseSpeedCalibSafe(initialSpeedCalib) || DEFAULT_SPEED_CALIB;
+    setPts(sc.points);
+    setLengthM(sc.length_m);
+    setWidthM(sc.width_m);
+    setZoneRect(parseZoneRectSafe(initialZoneRect) || [0.15, 0.35, 0.85, 0.92]);
+    setActivePtIdx(0);
+    setSnapVer(Date.now());
+  }, [open, initialSpeedCalib, initialZoneRect]);
+
+  if (!open) return null;
+  const isSpeed = mode === 'speed';
+
+  const getRel = (e) => {
+    const rect = imgBoxRef.current?.getBoundingClientRect();
+    if (!rect || !rect.width || !rect.height) return [0.5, 0.5];
+    const x = Math.max(0.01, Math.min(0.99, (e.clientX - rect.left) / rect.width));
+    const y = Math.max(0.01, Math.min(0.99, (e.clientY - rect.top) / rect.height));
+    return [Number(x.toFixed(4)), Number(y.toFixed(4))];
+  };
+
+  const handleBoxClick = (e) => {
+    if (!isSpeed) return;
+    const [nx, ny] = getRel(e);
+    setPts(prev => prev.map((p, i) => (i === activePtIdx ? [nx, ny] : p)));
+    setActivePtIdx(i => (i + 1) % 4);
+  };
+
+  const handleZoneMouseDown = (e) => {
+    if (isSpeed) return;
+    const [nx, ny] = getRel(e);
+    setZoneDragStart([nx, ny]);
+    setZoneRect([nx, ny, Math.min(0.99, nx + 0.03), Math.min(0.99, ny + 0.03)]);
+  };
+
+  const handleZoneMouseMove = (e) => {
+    if (isSpeed || !zoneDragStart) return;
+    const [nx, ny] = getRel(e);
+    setZoneRect([
+      Math.min(zoneDragStart[0], nx),
+      Math.min(zoneDragStart[1], ny),
+      Math.max(zoneDragStart[0], nx),
+      Math.max(zoneDragStart[1], ny),
+    ]);
+  };
+
+  const handleZoneMouseUp = () => {
+    if (!isSpeed) setZoneDragStart(null);
+  };
+
+  const polyStr = pts.map(p => `${(p[0] * 100).toFixed(2)},${(p[1] * 100).toFixed(2)}`).join(' ');
+  const snapUrl = stream ? `${API}/devices/${stream}/frame.jpg?t=${snapVer}` : null;
+
+  return (
+    <div className="modal-overlay" style={{ zIndex: 10020 }} onClick={onClose}>
+      <div className="card modal-box" style={{ width: 680, maxWidth: '94vw' }} onClick={e => e.stopPropagation()}>
+        <div className="head">
+          <div>
+            <h3>{isSpeed ? '🎯 Calibrate Speed Road Zone (4 Points)' : '📦 Configure Standing Detection Zone'}</h3>
+            <small>
+              {isSpeed
+                ? 'Click corners in order: Top-Left → Top-Right → Bottom-Right → Bottom-Left, and enter real road meters.'
+                : 'Drag a box over the lane/bay to monitor, or clear to monitor the full frame.'}
+            </small>
+          </div>
+          <button type="button" className="btn sm" onClick={onClose}>✕</button>
+        </div>
+        <div className="body" style={{ display: 'grid', gap: 12 }}>
+          <div
+            ref={imgBoxRef}
+            onClick={handleBoxClick}
+            onMouseDown={handleZoneMouseDown}
+            onMouseMove={handleZoneMouseMove}
+            onMouseUp={handleZoneMouseUp}
+            style={{
+              position: 'relative', width: '100%', aspectRatio: '16 / 9',
+              background: '#0b1220', borderRadius: 10, overflow: 'hidden',
+              cursor: 'crosshair', userSelect: 'none', border: '1px solid #cbd5e1'
+            }}
+          >
+            {snapUrl ? (
+              <img
+                src={snapUrl}
+                alt="Camera snapshot"
+                style={{ width: '100%', height: '100%', objectFit: 'fill', display: 'block', pointerEvents: 'none' }}
+                onError={(e) => { e.target.style.opacity = '0.2'; }}
+              />
+            ) : (
+              <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: '#94a3b8', fontSize: 12 }}>
+                Live snapshot available after camera starts streaming — adjust default normalized box below.
+              </div>
+            )}
+            <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}>
+              {isSpeed ? (
+                <>
+                  <polygon points={polyStr} fill="rgba(56, 189, 248, 0.22)" stroke="#38bdf8" strokeWidth="0.7" />
+                  {pts.map((p, idx) => (
+                    <g key={idx}>
+                      <circle cx={p[0] * 100} cy={p[1] * 100} r={activePtIdx === idx ? '2.2' : '1.7'} fill={activePtIdx === idx ? '#f59e0b' : '#38bdf8'} stroke="#fff" strokeWidth="0.5" />
+                      <text x={p[0] * 100 + 2} y={p[1] * 100 - 1.5} fill="#fff" fontSize="3.8" fontWeight="bold">P{idx + 1}</text>
+                    </g>
+                  ))}
+                </>
+              ) : (
+                <rect
+                  x={zoneRect[0] * 100}
+                  y={zoneRect[1] * 100}
+                  width={Math.max(1, (zoneRect[2] - zoneRect[0]) * 100)}
+                  height={Math.max(1, (zoneRect[3] - zoneRect[1]) * 100)}
+                  fill="rgba(245, 158, 11, 0.24)"
+                  stroke="#f59e0b"
+                  strokeWidth="0.7"
+                />
+              )}
+            </svg>
+          </div>
+
+          {isSpeed ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', background: '#f8fafd', padding: '10px 12px', borderRadius: 8, border: '1px solid #e2e8f0' }}>
+              <div style={{ display: 'flex', gap: 4 }}>
+                {['P1 Top-L', 'P2 Top-R', 'P3 Bot-R', 'P4 Bot-L'].map((lbl, idx) => (
+                  <button
+                    key={lbl}
+                    type="button"
+                    className={`vc-range-btn ${activePtIdx === idx ? 'active' : ''}`}
+                    onClick={() => setActivePtIdx(idx)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 700 }}>
+                <span>Length (m):</span>
+                <input type="number" min={1} max={200} step={0.5} value={lengthM} onChange={e => setLengthM(Number(e.target.value) || 10)} style={{ width: 64, padding: '4px 6px', border: '1px solid #cbd5e1', borderRadius: 6 }} />
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 700 }}>
+                <span>Width (m):</span>
+                <input type="number" min={1} max={100} step={0.5} value={widthM} onChange={e => setWidthM(Number(e.target.value) || 4)} style={{ width: 64, padding: '4px 6px', border: '1px solid #cbd5e1', borderRadius: 6 }} />
+              </div>
+              <button type="button" className="btn sm" onClick={() => setPts(DEFAULT_SPEED_CALIB.points)}>Reset Default</button>
+              {stream && <button type="button" className="btn sm" onClick={() => setSnapVer(Date.now())}>↻ Refresh Snapshot</button>}
+            </div>
+          ) : (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, background: '#f8fafd', padding: '10px 12px', borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 11 }}>
+              <span>Active Box: <b>[{zoneRect.map(n => n.toFixed(2)).join(', ')}]</b> (drag inside image to change)</span>
+              <div style={{ display: 'flex', gap: 8 }}>
+                {stream && <button type="button" className="btn sm" onClick={() => setSnapVer(Date.now())}>↻ Refresh Snapshot</button>}
+                <button type="button" className="btn sm" onClick={() => onSave('')}>Use Full Frame Instead</button>
+              </div>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <button type="button" className="btn" onClick={onClose}>Cancel</button>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => {
+                if (isSpeed) {
+                  onSave(JSON.stringify({ points: pts, length_m: lengthM, width_m: widthM }));
+                } else {
+                  onSave(JSON.stringify(zoneRect.map(n => Number(n.toFixed(4)))));
+                }
+              }}
+            >
+              ✓ Apply {isSpeed ? 'Road Calibration' : 'Zone Box'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ReservedZonesModal({ open, stream, initialZones, rules, onSave, onClose }) {
+  const [zones, setZones] = useState([]);
+  const [selIdx, setSelIdx] = useState(0);
+  const [dragOp, setDragOp] = useState(null); // { mode: 'move'|'resize'|'draw', idx, startPt, startRect, corner }
+  const [snapVer, setSnapVer] = useState(() => Date.now());
+  const [snapFailed, setSnapFailed] = useState(false);
+  const imgBoxRef = useRef(null);
+  const wasOpenRef = useRef(false);
+
+  const makeDefaultZone = (idx) => ({
+    id: `rz_${Date.now().toString(36).slice(-4)}_${idx + 1}`,
+    name: `Reserved Zone ${idx + 1}`,
+    rect: [0.16, 0.34, 0.72, 0.88],
+    allowed_types: ['ambulance'],
+    grace_sec: 15,
+    enabled: true,
+    email_to: '',
+  });
+
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      setDragOp(null);
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    const parsed = parseReservedZonesSafe(initialZones);
+    setZones(parsed.length > 0 ? parsed : [makeDefaultZone(0)]);
+    setSelIdx(0);
+    setDragOp(null);
+    setSnapFailed(false);
+    setSnapVer(Date.now());
+  }, [open, initialZones]);
+
+  const getRel = useCallback((clientX, clientY) => {
+    const rect = imgBoxRef.current?.getBoundingClientRect();
+    if (!rect || !rect.width || !rect.height) return [0.5, 0.5];
+    return [
+      Number(Math.max(0.01, Math.min(0.99, (clientX - rect.left) / rect.width)).toFixed(4)),
+      Number(Math.max(0.01, Math.min(0.99, (clientY - rect.top) / rect.height)).toFixed(4)),
+    ];
+  }, []);
+
+  useEffect(() => {
+    if (!dragOp) return undefined;
+    const onMove = (e) => {
+      const [nx, ny] = getRel(e.clientX, e.clientY);
+      const { mode, idx, startPt, startRect, corner } = dragOp;
+      const [sx, sy] = startPt;
+      const [rx1, ry1, rx2, ry2] = startRect;
+      let nextRect = startRect;
+      if (mode === 'move') {
+        const w = rx2 - rx1;
+        const h = ry2 - ry1;
+        const nx1 = Math.max(0.01, Math.min(0.99 - w, rx1 + (nx - sx)));
+        const ny1 = Math.max(0.01, Math.min(0.99 - h, ry1 + (ny - sy)));
+        nextRect = [nx1, ny1, nx1 + w, ny1 + h];
+      } else if (mode === 'resize') {
+        let ax1 = corner.includes('w') ? nx : rx1;
+        let ax2 = corner.includes('e') ? nx : rx2;
+        let ay1 = corner.includes('n') ? ny : ry1;
+        let ay2 = corner.includes('s') ? ny : ry2;
+        if (Math.abs(ax2 - ax1) >= 0.03 && Math.abs(ay2 - ay1) >= 0.03) {
+          nextRect = [Math.min(ax1, ax2), Math.min(ay1, ay2), Math.max(ax1, ax2), Math.max(ay1, ay2)];
+        }
+      } else {
+        nextRect = [
+          Math.min(sx, nx),
+          Math.min(sy, ny),
+          Math.max(sx, nx),
+          Math.max(sy, ny),
+        ];
+      }
+      const rounded = nextRect.map(n => Number(n.toFixed(4)));
+      setZones(prev => prev.map((z, i) => (i === idx ? { ...z, rect: rounded } : z)));
+    };
+    const onUp = () => setDragOp(null);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [dragOp, getRel]);
+
+  if (!open) return null;
+  const activeZone = zones[selIdx] || zones[0] || null;
+
+  const updateActive = (patch) => {
+    setZones(prev => prev.map((z, i) => (i === selIdx ? { ...z, ...patch } : z)));
+  };
+
+  const handleMouseDown = (e) => {
+    if (e.button !== 0 || zones.length === 0) return;
+    e.preventDefault();
+    const [nx, ny] = getRel(e.clientX, e.clientY);
+    const hitTol = 0.032;
+
+    // 1. Check corner resize handles on currently selected zone first
+    if (activeZone) {
+      const [x1, y1, x2, y2] = activeZone.rect;
+      const corners = [
+        ['nw', x1, y1],
+        ['ne', x2, y1],
+        ['sw', x1, y2],
+        ['se', x2, y2],
+      ];
+      const hitCorner = corners.find(([, cx, cy]) => Math.hypot(nx - cx, ny - cy) <= hitTol);
+      if (hitCorner) {
+        setDragOp({ mode: 'resize', idx: selIdx, corner: hitCorner[0], startPt: [nx, ny], startRect: [...activeZone.rect] });
+        return;
+      }
+    }
+
+    // 2. Check if pointer is inside any existing zone (selected first, then others) -> move whole box
+    const order = [selIdx, ...zones.map((_, i) => i).filter(i => i !== selIdx)];
+    for (const zi of order) {
+      const z = zones[zi];
+      if (!z) continue;
+      const [x1, y1, x2, y2] = z.rect;
+      if (nx >= x1 && nx <= x2 && ny >= y1 && ny <= y2) {
+        setSelIdx(zi);
+        setDragOp({ mode: 'move', idx: zi, startPt: [nx, ny], startRect: [...z.rect] });
+        return;
+      }
+    }
+
+    // 3. Empty canvas -> draw fresh rectangle for currently selected zone
+    const startRect = [nx, ny, Math.min(0.99, nx + 0.04), Math.min(0.99, ny + 0.04)];
+    updateActive({ rect: startRect });
+    setDragOp({ mode: 'draw', idx: selIdx, startPt: [nx, ny], startRect });
+  };
+
+  const toggleAllowedType = (tKey) => {
+    if (!activeZone) return;
+    const cur = activeZone.allowed_types || [];
+    if (cur.includes(tKey)) {
+      if (cur.length <= 1) return; // Require at least 1 allowed vehicle type
+      updateActive({ allowed_types: cur.filter(x => x !== tKey) });
+    } else {
+      updateActive({ allowed_types: [...cur, tKey] });
+    }
+  };
+
+  const addZone = () => {
+    const nextIdx = zones.length;
+    const offset = (nextIdx % 4) * 0.06;
+    const nz = {
+      ...makeDefaultZone(nextIdx),
+      rect: [
+        Number(Math.min(0.62, 0.14 + offset).toFixed(4)),
+        Number(Math.min(0.58, 0.28 + offset).toFixed(4)),
+        Number(Math.min(0.94, 0.52 + offset).toFixed(4)),
+        Number(Math.min(0.94, 0.80 + offset).toFixed(4)),
+      ],
+    };
+    setZones(prev => [...prev, nz]);
+    setSelIdx(nextIdx);
+  };
+
+  const removeActiveZone = () => {
+    const nextLen = Math.max(0, zones.length - 1);
+    setZones(prev => prev.filter((_, i) => i !== selIdx));
+    setSelIdx(Math.max(0, Math.min(selIdx, nextLen - 1)));
+  };
+
+  const addQuickEmail = (email) => {
+    if (!activeZone) return;
+    const existing = String(activeZone.email_to || '').split(',').map(x => x.trim()).filter(Boolean);
+    if (!existing.includes(email)) {
+      updateActive({ email_to: [...existing, email].join(', ') });
+    }
+  };
+
+  const snapUrl = stream ? `${API}/devices/${stream}/frame.jpg?t=${snapVer}` : null;
+
+  return (
+    <div className="modal-overlay" style={{ zIndex: 10030 }} onClick={onClose}>
+      <div className="card modal-box modal-flex" style={{ width: 960, maxWidth: '96vw' }} onClick={e => e.stopPropagation()}>
+        <div className="head">
+          <div>
+            <h3>🚧 Configure Reserved Vehicle-Type Parking Zones</h3>
+            <small>Drag inside a box to move it, drag a corner dot to resize, or drag empty space to draw. Select allowed vehicle types on the right.</small>
+          </div>
+          <button type="button" className="btn sm" onClick={onClose}>✕</button>
+        </div>
+        <div className="modal-scroll-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {/* Zone selector pills */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', flexShrink: 0 }}>
+            {zones.map((z, idx) => {
+              const col = ZONE_COLORS[idx % ZONE_COLORS.length];
+              const isSel = idx === selIdx;
+              return (
+                <button
+                  key={z.id}
+                  type="button"
+                  onClick={() => setSelIdx(idx)}
+                  className="btn sm"
+                  style={{
+                    borderColor: col,
+                    background: isSel ? col : '#fff',
+                    color: isSel ? '#fff' : '#0f172a',
+                    fontWeight: 700,
+                    fontSize: 11,
+                  }}
+                >
+                  {z.name} ({z.allowed_types.map(t => t.toUpperCase()).join('/')})
+                </button>
+              );
+            })}
+            {zones.length < 12 && (
+              <button type="button" className="btn sm primary" onClick={addZone}>+ Add Zone</button>
+            )}
+            {stream && (
+              <button type="button" className="btn sm" style={{ marginLeft: 'auto' }} onClick={() => { setSnapFailed(false); setSnapVer(Date.now()); }}>
+                ↻ Refresh Snapshot
+              </button>
+            )}
+          </div>
+
+          <div className="rz-editor-grid">
+            {/* Left: Interactive canvas */}
+            <div
+              ref={imgBoxRef}
+              onMouseDown={handleMouseDown}
+              style={{
+                position: 'relative', width: '100%', aspectRatio: '16 / 9',
+                background: '#0b1220', borderRadius: 10, overflow: 'hidden',
+                cursor: dragOp?.mode === 'move' ? 'grabbing' : (activeZone ? 'crosshair' : 'default'),
+                userSelect: 'none', touchAction: 'none', border: '1px solid #cbd5e1',
+              }}
+            >
+              {snapUrl && !snapFailed ? (
+                <img
+                  src={snapUrl}
+                  alt="Camera snapshot"
+                  draggable={false}
+                  style={{ width: '100%', height: '100%', objectFit: 'fill', display: 'block', pointerEvents: 'none' }}
+                  onLoad={() => setSnapFailed(false)}
+                  onError={() => setSnapFailed(true)}
+                />
+              ) : (
+                <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: '#94a3b8', fontSize: 12, padding: 16, textAlign: 'center' }}>
+                  {snapUrl
+                    ? 'Live snapshot unavailable — drag box here or edit zone settings on the right.'
+                    : 'Live snapshot available once camera connects — drag box or adjust zone properties.'}
+                </div>
+              )}
+              <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}>
+                {zones.map((z, idx) => {
+                  const col = ZONE_COLORS[idx % ZONE_COLORS.length];
+                  const isSel = idx === selIdx;
+                  const [x1, y1, x2, y2] = z.rect;
+                  return (
+                    <g key={z.id}>
+                      <rect
+                        x={x1 * 100}
+                        y={y1 * 100}
+                        width={Math.max(1, (x2 - x1) * 100)}
+                        height={Math.max(1, (y2 - y1) * 100)}
+                        fill={isSel ? `${col}44` : `${col}22`}
+                        stroke={col}
+                        strokeWidth={isSel ? '0.9' : '0.5'}
+                        strokeDasharray={z.enabled ? undefined : '2 1'}
+                      />
+                      <text x={x1 * 100 + 1} y={Math.max(4, y1 * 100 + 4)} fill="#fff" fontSize="3.3" fontWeight="bold">
+                        {z.name}: {z.allowed_types.map(t => t.toUpperCase()).join('/')} ONLY
+                      </text>
+                      {isSel && [[x1, y1], [x2, y1], [x1, y2], [x2, y2]].map(([hx, hy], hi) => (
+                        <circle key={hi} cx={hx * 100} cy={hy * 100} r="1.4" fill="#fff" stroke={col} strokeWidth="0.6" />
+                      ))}
+                    </g>
+                  );
+                })}
+              </svg>
+            </div>
+
+            {/* Right: Zone Name, Grace, Allowed Vehicle Types, Email Recipients */}
+            {activeZone ? (
+              <div style={{ background: '#f8fafd', border: '1px solid #dbe4f0', borderRadius: 10, padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <div className="field" style={{ flex: 2, minWidth: 140, margin: 0 }}>
+                    <span>Zone Name</span>
+                    <input
+                      value={activeZone.name}
+                      placeholder="e.g. Ambulance Bay"
+                      onChange={e => updateActive({ name: e.target.value.slice(0, 48) })}
+                    />
+                  </div>
+                  <div className="field" style={{ width: 112, margin: 0 }}>
+                    <span>Parked Grace (sec)</span>
+                    <input
+                      type="number"
+                      min={3}
+                      max={600}
+                      value={activeZone.grace_sec}
+                      onChange={e => updateActive({ grace_sec: Math.max(3, Math.min(600, Number(e.target.value) || 15)) })}
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <label className="check" style={{ margin: 0 }}>
+                    <input type="checkbox" checked={activeZone.enabled} onChange={e => updateActive({ enabled: e.target.checked })} />
+                    <span>Zone Active</span>
+                  </label>
+                  <button type="button" className="btn sm danger" onClick={removeActiveZone}>
+                    🗑 Remove Zone
+                  </button>
+                </div>
+
+                <div>
+                  <div style={{ fontSize: 10, fontWeight: 800, color: '#475569', textTransform: 'uppercase', marginBottom: 6 }}>
+                    Allowed Vehicle Type(s) — any other parked type alerts!
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {ZONE_VEHICLE_CHOICES.map(ch => {
+                      const allowed = (activeZone.allowed_types || []).includes(ch.key);
+                      return (
+                        <button
+                          key={ch.key}
+                          type="button"
+                          onClick={() => toggleAllowedType(ch.key)}
+                          className="btn sm"
+                          style={{
+                            padding: '6px 10px',
+                            background: allowed ? '#ecfdf5' : '#fff',
+                            borderColor: allowed ? '#10b981' : '#cbd5e1',
+                            color: allowed ? '#047857' : '#64748b',
+                            fontWeight: 700,
+                          }}
+                        >
+                          {allowed ? '✓ ' : ''}{ch.icon} {ch.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="field" style={{ margin: 0 }}>
+                  <span>Auto-Email Dispatch Recipients (comma-separated, optional)</span>
+                  <input
+                    value={activeZone.email_to || ''}
+                    placeholder="Leave blank to use Global Rules email, or add e.g. security.desk@medanta.org"
+                    onChange={e => updateActive({ email_to: e.target.value.slice(0, 240) })}
+                  />
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                    {[
+                      { label: '+ Emergency Desk', email: 'emergency.desk@medanta.org' },
+                      { label: '+ Security Control', email: 'security.desk@medanta.org' },
+                      { label: '+ Operations Lead', email: 'ops.lead@medanta.org' },
+                      { label: '+ My Email', email: 'bellwetherinbox01@gmail.com' },
+                    ].map(p => (
+                      <button key={p.email} type="button" className="btn sm" style={{ fontSize: 10, padding: '2px 8px' }} onClick={() => addQuickEmail(p.email)}>
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="notice" style={{ background: '#f8fafc', borderColor: '#e2e8f0', color: '#475569' }}>
+                All reserved zones cleared. Click <b>+ Add Zone</b> above to create a bay or save to disable zone checks on this camera.
+              </div>
+            )}
+          </div>
+        </div>
+        <div className="modal-foot" style={{ justifyContent: 'flex-end', gap: 8 }}>
+          <button type="button" className="btn" onClick={onClose}>Cancel</button>
+          <button type="button" className="btn primary" onClick={() => onSave(zones)}>
+            ✓ Save Reserved Zones ({zones.length})
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function CameraComplianceFields({
+  stream,
+  standingEnabled, setStandingEnabled,
+  standingLimitMin, setStandingLimitMin,
+  standingZone, setStandingZone,
+  speedEnabled, setSpeedEnabled,
+  speedLimitKmh, setSpeedLimitKmh,
+  speedCalib, setSpeedCalib,
+  reservedZones = [], setReservedZones,
+  rules,
+}) {
+  const [calibModalMode, setCalibModalMode] = useState(null);
+  const [rzModalOpen, setRzModalOpen] = useState(false);
+  const defStand = rules?.standing_limit_min ?? 10;
+  const defSpeed = rules?.speed_limit_kmh ?? 20;
+  const rzList = useMemo(() => parseReservedZonesSafe(reservedZones), [reservedZones]);
+
+  return (
+    <div style={{ padding: '10px 12px', background: '#f8fafd', border: '1px solid #dbe4f0', borderRadius: 8, marginBottom: 12, display: 'grid', gap: 10 }}>
+      <div style={{ fontSize: 10, fontWeight: 800, color: '#334155', textTransform: 'uppercase', letterSpacing: 0.4 }}>
+        Smart Monitoring Features (Per Camera)
+      </div>
+
+      {/* 1. Single-Frame Standing Monitor */}
+      <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
+        <label className="check" style={{ paddingBottom: standingEnabled ? 6 : 0 }}>
+          <input type="checkbox" checked={standingEnabled} onChange={e => setStandingEnabled(e.target.checked)} />
+          <span>⏸️ Standing in Frame Alert (Vehicle parked in view &gt; time)</span>
+        </label>
+        {standingEnabled && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingLeft: 24 }}>
+            <span style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>Stand Limit (min):</span>
+            <input
+              type="number"
+              min={1}
+              max={43200}
+              placeholder={`Default (${defStand}m)`}
+              value={standingLimitMin}
+              onChange={e => setStandingLimitMin(e.target.value)}
+              style={{ width: 112, padding: '4px 7px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11, fontWeight: 600 }}
+            />
+            <button type="button" className="btn sm" onClick={() => setCalibModalMode('standing')}>
+              {standingZone ? '📦 Edit Zone Box' : '📦 Set Zone (Full Frame)'}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* 2. Speed Limit Monitor */}
+      <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
+        <label className="check" style={{ paddingBottom: speedEnabled ? 6 : 0 }}>
+          <input
+            type="checkbox"
+            checked={speedEnabled}
+            onChange={e => {
+              const checked = e.target.checked;
+              setSpeedEnabled(checked);
+              if (checked && !parseSpeedCalibSafe(speedCalib)) {
+                setSpeedCalib(JSON.stringify(DEFAULT_SPEED_CALIB));
+              }
+            }}
+          />
+          <span>🚨 Speed Limit Monitor (Calibrated km/h tracking)</span>
+        </label>
+        {speedEnabled && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingLeft: 24 }}>
+            <span style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>Speed Limit (km/h):</span>
+            <input
+              type="number"
+              min={5}
+              max={200}
+              step={1}
+              placeholder={`Default (${defSpeed} km/h)`}
+              value={speedLimitKmh}
+              onChange={e => setSpeedLimitKmh(e.target.value)}
+              style={{ width: 110, padding: '4px 7px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11, fontWeight: 600 }}
+            />
+            <button type="button" className="btn sm" onClick={() => setCalibModalMode('speed')}>
+              🎯 Calibrate Road Zone ({(parseSpeedCalibSafe(speedCalib) || DEFAULT_SPEED_CALIB).length_m}m × {(parseSpeedCalibSafe(speedCalib) || DEFAULT_SPEED_CALIB).width_m}m)
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* 3. Reserved Vehicle-Type Parking Zones */}
+      <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7, display: 'grid', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 11, fontWeight: 700, color: '#1e293b' }}>
+            🚧 Reserved Vehicle-Type Zones ({rzList.length})
+          </span>
+          <button type="button" className="btn sm" onClick={() => setRzModalOpen(true)}>
+            {rzList.length > 0 ? `🎯 Edit Reserved Zones (${rzList.length})` : '+ Add Reserved Zone'}
+          </button>
+        </div>
+        {rzList.length > 0 ? (
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {rzList.map(z => (
+              <span
+                key={z.id}
+                className="badge"
+                style={{
+                  background: z.enabled ? '#ecfdf5' : '#f1f5f9',
+                  color: z.enabled ? '#047857' : '#64748b',
+                  border: `1px solid ${z.enabled ? '#a7f3d0' : '#cbd5e1'}`,
+                  fontSize: 9,
+                }}
+              >
+                {z.name}: {z.allowed_types.map(t => t.toUpperCase()).join('/')} ONLY • {z.grace_sec}s{z.email_to ? ' • ✉️' : ''}
+              </span>
+            ))}
+          </div>
+        ) : (
+          <small style={{ color: '#64748b', fontSize: 10 }}>
+            Draw reserved bays (e.g. Ambulance Only) to alert &amp; email if any other vehicle type parks inside.
+          </small>
+        )}
+      </div>
+
+      <small style={{ color: '#64748b', fontSize: 10, lineHeight: 1.4 }}>
+        🕒 <b>Campus Long-Stay (&gt;2d / 30+ days)</b> is tracked automatically across every camera until Exit Gate departure.
+      </small>
+
+      <CameraCalibrationModal
+        open={!!calibModalMode}
+        mode={calibModalMode}
+        stream={stream}
+        initialSpeedCalib={speedCalib}
+        initialZoneRect={standingZone}
+        onSave={(val) => {
+          if (calibModalMode === 'speed') setSpeedCalib(val);
+          else setStandingZone(val);
+          setCalibModalMode(null);
+        }}
+        onClose={() => setCalibModalMode(null)}
+      />
+
+      <ReservedZonesModal
+        open={rzModalOpen}
+        stream={stream}
+        initialZones={rzList}
+        rules={rules}
+        onSave={(nextZones) => {
+          if (setReservedZones) setReservedZones(nextZones);
+          setRzModalOpen(false);
+        }}
+        onClose={() => setRzModalOpen(false)}
+      />
+    </div>
+  );
+}
+
+async function api(path, body, timeoutMs = 15000) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const tid = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const options = body
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    : {};
+  if (controller) options.signal = controller.signal;
+  try {
+    const res = await fetch(`${API}${path}`, options);
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    if (!res.ok) {
+      throw new Error(data?.error || `Request failed (${res.status})`);
+    }
+    return data || {};
+  } finally {
+    if (tid) clearTimeout(tid);
+  }
 }
 
 /* ── KPI Card ────────────────────────────────────────────── */
@@ -195,7 +1033,9 @@ function FullscreenModal({ stream, device, worker, feedSource, onClose }) {
           <span style={{ fontSize: 12, fontWeight: 700, color: '#22a06e', background: 'rgba(34,160,110,.15)', padding: '4px 10px', borderRadius: 8 }}>
             🟢 {fps} FPS
           </span>
-          {plates > 0 ? (
+          {device?.anpr === false ? (
+            <span className="badge" style={{ background: '#e0f2fe', color: '#0369a1', fontSize: 10 }}>LIVE ONLY</span>
+          ) : plates > 0 ? (
             <span className="badge on_site" style={{ fontSize: 10 }}>{plates} DETECTED</span>
           ) : (
             <span className="badge on_site" style={{ fontSize: 10 }}>SCANNING</span>
@@ -233,9 +1073,12 @@ function SightingModal({ sighting, deviceMap, onClose }) {
   if (!sighting) return null;
 
   const device = deviceMap[sighting.stream];
+  const isAlert = sighting.source === 'alert';
   const photoUrl = sighting.photo_url ? `${API}${sighting.photo_url}` : null;
-  const plateUrl = sighting.id ? `${API}/sightings/${sighting.id}/plate` : null;
+  const plateUrl = sighting.plate_url ? `${API}${sighting.plate_url}` : (!isAlert && sighting.id ? `${API}/sightings/${sighting.id}/plate` : null);
   const confPct = sighting.confidence != null ? Math.round(sighting.confidence * 100) : null;
+  const hasRealPlate = Boolean(sighting.plate && sighting.plate !== 'UNPLATED' && sighting.plate !== 'UNKNOWN');
+  const showPlateCard = Boolean(plateUrl || hasRealPlate);
 
   return (
     <div className="modal-overlay" onClick={onClose}>
@@ -246,13 +1089,15 @@ function SightingModal({ sighting, deviceMap, onClose }) {
           padding: '16px 20px', borderBottom: '1px solid #eef2f7', background: '#fbfcfe'
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <span style={{ fontSize: 20 }}>🚗</span>
+            <span style={{ fontSize: 20 }}>{isAlert ? '⏸️' : '🚗'}</span>
             <div>
               <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: '#172138' }}>
-                Plate Sighting Detection
+                {isAlert ? 'Compliance Vehicle Snapshot' : 'Plate Sighting Detection'}
               </h3>
               <small style={{ color: '#8ca0bc', fontSize: 11 }}>
-                Camera Snapshot & License Plate Capture
+                {showPlateCard
+                  ? 'Camera Snapshot & License Plate Capture'
+                  : 'Tracked Vehicle Snapshot (Car Photo Only — Plate Not Visible)'}
               </small>
             </div>
           </div>
@@ -282,34 +1127,36 @@ function SightingModal({ sighting, deviceMap, onClose }) {
 
           {/* Details & Plate Crop Row */}
           <div style={{
-            display: 'grid', gridTemplateColumns: 'auto 1fr', gap: 16,
+            display: 'grid', gridTemplateColumns: showPlateCard ? 'auto 1fr' : '1fr', gap: 16,
             background: '#f8fafd', padding: 14, borderRadius: 12, border: '1px solid #e7ecf4'
           }}>
-            {/* Plate Crop */}
-            <div style={{
-              background: '#000', padding: 8, borderRadius: 8,
-              border: '2px solid #ca8c06', display: 'flex', flexDirection: 'column',
-              alignItems: 'center', justifyContent: 'center', minWidth: 150
-            }}>
-              <span style={{ fontSize: 9, fontWeight: 800, color: '#ca8c06', textTransform: 'uppercase', marginBottom: 4 }}>
-                Cropped Plate
-              </span>
-              {plateUrl ? (
-                <img
-                  src={plateUrl}
-                  alt={sighting.plate}
-                  style={{ maxHeight: 46, maxWidth: 170, objectFit: 'contain', display: 'block' }}
-                  onError={(e) => { e.target.style.display = 'none'; }}
-                />
-              ) : null}
+            {/* Plate Crop (only shown when plate read or plate crop exists) */}
+            {showPlateCard ? (
               <div style={{
-                marginTop: 6, background: '#fff', color: '#111', fontWeight: 900,
-                fontSize: 14, letterSpacing: 1.5, padding: '3px 10px', borderRadius: 4,
-                border: '1px solid #222'
+                background: '#000', padding: 8, borderRadius: 8,
+                border: '2px solid #ca8c06', display: 'flex', flexDirection: 'column',
+                alignItems: 'center', justifyContent: 'center', minWidth: 150
               }}>
-                {sighting.plate || 'UNKNOWN'}
+                <span style={{ fontSize: 9, fontWeight: 800, color: '#ca8c06', textTransform: 'uppercase', marginBottom: 4 }}>
+                  Cropped Plate
+                </span>
+                {plateUrl ? (
+                  <img
+                    src={plateUrl}
+                    alt={sighting.plate}
+                    style={{ maxHeight: 46, maxWidth: 170, objectFit: 'contain', display: 'block' }}
+                    onError={(e) => { e.target.style.display = 'none'; }}
+                  />
+                ) : null}
+                <div style={{
+                  marginTop: 6, background: '#fff', color: '#111', fontWeight: 900,
+                  fontSize: 14, letterSpacing: 1.5, padding: '3px 10px', borderRadius: 4,
+                  border: '1px solid #222'
+                }}>
+                  {sighting.plate || 'UNKNOWN'}
+                </div>
               </div>
-            </div>
+            ) : null}
 
             {/* Sighting Metadata */}
             <div style={{ display: 'grid', gap: 6, fontSize: 12 }}>
@@ -326,16 +1173,32 @@ function SightingModal({ sighting, deviceMap, onClose }) {
                   )}
                 </div>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid #eef2f7', paddingBottom: 4 }}>
-                <span style={{ color: '#8ca0bc', fontWeight: 600 }}>Confidence:</span>
-                <div>
-                  {confPct != null ? (
-                    <span className={`badge ${confPct >= 80 ? 'on_site' : confPct >= 50 ? 'warn' : 'err'}`}>
-                      {confPct}% {confPct >= 80 ? 'High Confidence' : 'Moderate'}
+              {isAlert ? (
+                <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid #eef2f7', paddingBottom: 4 }}>
+                  <span style={{ color: '#8ca0bc', fontWeight: 600 }}>Capture Mode:</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    {sighting.track_id != null && (
+                      <span className="badge" style={{ background: '#e0e7ff', color: '#3730a3', fontSize: 9 }}>
+                        Track #T{sighting.track_id}
+                      </span>
+                    )}
+                    <span className="badge" style={{ background: showPlateCard ? '#dcfce7' : '#fef3c7', color: showPlateCard ? '#166534' : '#92400e', fontSize: 9 }}>
+                      {showPlateCard ? 'Plate + Car Photo' : 'Car Photo Only (Unplated)'}
                     </span>
-                  ) : '—'}
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid #eef2f7', paddingBottom: 4 }}>
+                  <span style={{ color: '#8ca0bc', fontWeight: 600 }}>Confidence:</span>
+                  <div>
+                    {confPct != null ? (
+                      <span className={`badge ${confPct >= 80 ? 'on_site' : confPct >= 50 ? 'warn' : 'err'}`}>
+                        {confPct}% {confPct >= 80 ? 'High Confidence' : 'Moderate'}
+                      </span>
+                    ) : '—'}
+                  </div>
+                </div>
+              )}
               <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: 2 }}>
                 <span style={{ color: '#8ca0bc', fontWeight: 600 }}>Record ID:</span>
                 <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#5d7089' }}>{sighting.id?.slice(0, 16)}</span>
@@ -372,15 +1235,38 @@ function CameraSlot({
   const worker = stream ? engineWorkers?.[stream] : null;
   const fps = worker?.fps ?? 0;
   const hasDetections = worker?.plates > 0;
-  const hasError = worker?.error;
+  const hasError = Boolean(worker?.error);
+  const hasJpeg = Boolean(worker?.jpeg);
+  const [imgErr, setImgErr] = useState(false);
+  const [streamEpoch, setStreamEpoch] = useState(0);
+
+  useEffect(() => {
+    setImgErr(false);
+    setStreamEpoch(v => v + 1);
+  }, [stream, feedSource]);
+
+  useEffect(() => {
+    if (!hasJpeg || hasError || !imgErr) return undefined;
+    const t = setTimeout(() => {
+      setImgErr(false);
+      setStreamEpoch(v => v + 1);
+    }, 2000);
+    return () => clearTimeout(t);
+  }, [hasJpeg, hasError, imgErr]);
 
   let borderColor = '#2a3a4f';
   let statusBadge = null;
   if (!stream) {
     borderColor = '#2a3a4f';
-  } else if (hasError) {
+  } else if (!worker || hasError) {
     borderColor = '#c04848';
-    statusBadge = <span className="badge err" style={{ fontSize: '9px' }}>ERROR</span>;
+    statusBadge = <span className="badge err" style={{ fontSize: '9px' }}>{hasError ? 'OFFLINE' : 'NO STREAM'}</span>;
+  } else if (!hasJpeg) {
+    borderColor = '#d97706';
+    statusBadge = <span className="badge warn" style={{ fontSize: '9px' }}>CONNECTING</span>;
+  } else if (device && device.anpr === false) {
+    borderColor = '#0284c7';
+    statusBadge = <span className="badge" style={{ background: '#e0f2fe', color: '#0369a1', fontSize: '9px' }}>LIVE ONLY</span>;
   } else if (hasDetections) {
     borderColor = '#22a06e';
     statusBadge = <span className="badge on_site" style={{ fontSize: '9px' }}>{worker.plates} PLATE{worker.plates !== 1 ? 'S' : ''}</span>;
@@ -454,17 +1340,27 @@ function CameraSlot({
         transition: 'height 0.2s ease-in-out'
       }}>
         {stream ? (
-          feedSource ? (
-            <img
-              src={`${API}/devices/${stream}/stream.mjpg?mode=${feedSource}`}
-              alt={device?.name || stream}
-              style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
-              onError={(e) => { e.target.style.display = 'none'; }}
-            />
-          ) : (
+          !feedSource ? (
             <div style={{ color: '#5d7089', fontSize: 11, textAlign: 'center', padding: 20 }}>
               Connecting stream...
             </div>
+          ) : (hasError || !worker || !hasJpeg || imgErr) ? (
+            <div style={{ color: '#94a3b8', fontSize: 11, textAlign: 'center', padding: 20, lineHeight: 1.5 }}>
+              <div style={{ fontWeight: 700, color: hasError ? '#f87171' : '#fbbf24', marginBottom: 4 }}>
+                {hasError ? 'Camera Offline / Unreachable' : 'Waiting for Camera Frame…'}
+              </div>
+              <small style={{ color: '#64748b' }}>
+                {worker?.error || (imgErr ? 'Stream interrupted — auto-reconnecting' : 'Connecting to RTSP feed…')}
+              </small>
+            </div>
+          ) : (
+            <img
+              key={`${stream}_${feedSource}_${streamEpoch}`}
+              src={`${API}/devices/${stream}/stream.mjpg?mode=${feedSource}&v=${streamEpoch}`}
+              alt={device?.name || stream}
+              style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
+              onError={() => setImgErr(true)}
+            />
           )
         ) : (
           <div style={{ color: '#5d7089', fontSize: 11, textAlign: 'center', padding: 20 }}>
@@ -502,13 +1398,20 @@ function CameraSlot({
 
 /* ── Add Camera Modal ─────────────────────────────────────── */
 
-function AddCameraModal({ open, onClose, onAdd }) {
+function AddCameraModal({ open, rules, onClose, onAdd }) {
   const [url, setUrl] = useState('');
   const [name, setName] = useState('');
   const [role, setRole] = useState('checkpoint');
   const [anpr, setAnpr] = useState(true);
   const [gateGroup, setGateGroup] = useState('');
   const [countEnabled, setCountEnabled] = useState(true);
+  const [standingEnabled, setStandingEnabled] = useState(false);
+  const [standingLimitMin, setStandingLimitMin] = useState('');
+  const [standingZone, setStandingZone] = useState('');
+  const [speedEnabled, setSpeedEnabled] = useState(false);
+  const [speedLimitKmh, setSpeedLimitKmh] = useState('');
+  const [speedCalib, setSpeedCalib] = useState('');
+  const [reservedZones, setReservedZones] = useState([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -528,6 +1431,8 @@ function AddCameraModal({ open, onClose, onAdd }) {
     return 'cam_' + Math.abs(clean.split('').reduce((a, b) => ((a << 5) - a + b.charCodeAt(0)) | 0, 0)).toString(36);
   };
 
+  const previewStream = url.trim() ? deriveStream(url.trim()) : '';
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!url.trim()) return setError('Camera URL is required');
@@ -543,14 +1448,24 @@ function AddCameraModal({ open, onClose, onAdd }) {
         role,
         anpr,
         gate_group: gateGroup.trim(),
-        count_enabled: countEnabled
+        count_enabled: countEnabled,
+        standing_enabled: Boolean(standingEnabled),
+        standing_limit_min: standingLimitMin !== '' && Number.isFinite(Number(standingLimitMin)) ? Number(standingLimitMin) : null,
+        standing_zone: standingZone || '',
+        speed_enabled: Boolean(speedEnabled),
+        speed_limit_kmh: speedLimitKmh !== '' && Number.isFinite(Number(speedLimitKmh)) ? Number(speedLimitKmh) : null,
+        speed_calib: speedCalib || '',
+        reserved_zones: parseReservedZonesSafe(reservedZones),
       });
-      if (result.error) throw new Error(result.error);
+      if (result?.error) throw new Error(result.error);
       onAdd(result);
       setUrl(''); setName(''); setRole('checkpoint'); setAnpr(true); setGateGroup(''); setCountEnabled(true);
+      setStandingEnabled(false); setStandingLimitMin(''); setStandingZone('');
+      setSpeedEnabled(false); setSpeedLimitKmh(''); setSpeedCalib('');
+      setReservedZones([]);
       onClose();
     } catch (err) {
-      setError(err.message);
+      setError(err?.message || 'Failed to add camera');
     } finally {
       setBusy(false);
     }
@@ -558,14 +1473,14 @@ function AddCameraModal({ open, onClose, onAdd }) {
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="card modal-box" style={{ width: 460, maxWidth: '92vw' }} onClick={e => e.stopPropagation()}>
+      <div className="card modal-box modal-flex" style={{ width: 560, maxWidth: '94vw' }} onClick={e => e.stopPropagation()}>
         <div className="head">
           <h3>Register New Camera</h3>
-          <button className="btn sm" onClick={onClose}>✕</button>
+          <button type="button" className="btn sm" onClick={onClose}>✕</button>
         </div>
-        <div className="body">
-          {error && <div className="notice err">{error}</div>}
-          <form onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+          <div className="modal-scroll-body">
+            {error && <div className="notice err">{error}</div>}
             <div className="field" style={{ marginBottom: 12 }}>
               <span>Camera URL</span>
               <input placeholder="e.g. rtsp://124.123.89.162:31554/live/mgptz" value={url} onChange={e => setUrl(e.target.value)} />
@@ -598,14 +1513,32 @@ function AddCameraModal({ open, onClose, onAdd }) {
               countEnabled={countEnabled}
               setCountEnabled={setCountEnabled}
             />
-            <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 16 }}>
-              <button type="button" className="btn" onClick={onClose}>Cancel</button>
-              <button type="submit" className="btn primary" disabled={busy}>
-                {busy ? 'Adding…' : '+ Add Camera'}
-              </button>
-            </div>
-          </form>
-        </div>
+            <CameraComplianceFields
+              stream={previewStream}
+              standingEnabled={standingEnabled}
+              setStandingEnabled={setStandingEnabled}
+              standingLimitMin={standingLimitMin}
+              setStandingLimitMin={setStandingLimitMin}
+              standingZone={standingZone}
+              setStandingZone={setStandingZone}
+              speedEnabled={speedEnabled}
+              setSpeedEnabled={setSpeedEnabled}
+              speedLimitKmh={speedLimitKmh}
+              setSpeedLimitKmh={setSpeedLimitKmh}
+              speedCalib={speedCalib}
+              setSpeedCalib={setSpeedCalib}
+              reservedZones={reservedZones}
+              setReservedZones={setReservedZones}
+              rules={rules}
+            />
+          </div>
+          <div className="modal-foot">
+            <button type="button" className="btn" onClick={onClose} disabled={busy}>Cancel</button>
+            <button type="submit" className="btn primary" disabled={busy}>
+              {busy ? 'Adding…' : '+ Add Camera'}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );
@@ -613,41 +1546,70 @@ function AddCameraModal({ open, onClose, onAdd }) {
 
 /* ── Edit Camera Modal ────────────────────────────────────── */
 
-function EditCameraModal({ device, open, onClose, onSave, onDelete }) {
+function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
   const [name, setName] = useState(device?.name || '');
   const [url, setUrl] = useState(device?.url || '');
   const [role, setRole] = useState(normalizeCameraRole(device?.role));
   const [anpr, setAnpr] = useState(device?.anpr ?? true);
   const [gateGroup, setGateGroup] = useState(device?.gate_group || '');
   const [countEnabled, setCountEnabled] = useState(device?.count_enabled ?? true);
+  const [standingEnabled, setStandingEnabled] = useState(Boolean(device?.standing_enabled));
+  const [standingLimitMin, setStandingLimitMin] = useState(device?.standing_limit_min ?? '');
+  const [standingZone, setStandingZone] = useState(device?.standing_zone || '');
+  const [speedEnabled, setSpeedEnabled] = useState(Boolean(device?.speed_enabled));
+  const [speedLimitKmh, setSpeedLimitKmh] = useState(device?.speed_limit_kmh ?? '');
+  const [speedCalib, setSpeedCalib] = useState(device?.speed_calib || '');
+  const [reservedZones, setReservedZones] = useState(() => parseReservedZonesSafe(device?.reserved_zones));
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
 
   useEffect(() => {
-    if (device) {
-      setName(device.name);
+    if (open && device) {
+      setName(device.name || '');
       setUrl(device.url || '');
       setRole(normalizeCameraRole(device.role));
-      setAnpr(device.anpr);
+      setAnpr(Boolean(device.anpr ?? true));
       setGateGroup(device.gate_group || '');
-      setCountEnabled(device.count_enabled ?? true);
+      setCountEnabled(Boolean(device.count_enabled ?? true));
+      setStandingEnabled(Boolean(device.standing_enabled));
+      setStandingLimitMin(device.standing_limit_min ?? '');
+      setStandingZone(device.standing_zone || '');
+      setSpeedEnabled(Boolean(device.speed_enabled));
+      setSpeedLimitKmh(device.speed_limit_kmh ?? '');
+      setSpeedCalib(device.speed_calib || '');
+      setReservedZones(parseReservedZonesSafe(device.reserved_zones));
+      setError('');
     }
-  }, [device]);
+  }, [open, device]);
 
   if (!open || !device) return null;
 
-  const handleSave = async () => {
+  const handleSave = async (e) => {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    if (!device?.stream) return setError('Missing camera stream identifier');
     setBusy(true);
+    setError('');
     try {
-      await api('/devices', {
+      const result = await api('/devices', {
         stream: device.stream,
         url: url.trim(),
-        name,
+        name: name.trim() || device.stream,
         role,
-        anpr,
+        anpr: Boolean(anpr),
         gate_group: gateGroup.trim(),
-        count_enabled: countEnabled
+        count_enabled: Boolean(countEnabled),
+        standing_enabled: Boolean(standingEnabled),
+        standing_limit_min: standingLimitMin !== '' && Number.isFinite(Number(standingLimitMin)) ? Number(standingLimitMin) : null,
+        standing_zone: standingZone || '',
+        speed_enabled: Boolean(speedEnabled),
+        speed_limit_kmh: speedLimitKmh !== '' && Number.isFinite(Number(speedLimitKmh)) ? Number(speedLimitKmh) : null,
+        speed_calib: speedCalib || '',
+        reserved_zones: parseReservedZonesSafe(reservedZones),
       });
-      onSave();
+      if (result?.error) throw new Error(result.error);
+      onSave(result);
+    } catch (err) {
+      setError(err?.message || 'Failed to save camera settings');
     } finally {
       setBusy(false);
     }
@@ -656,9 +1618,13 @@ function EditCameraModal({ device, open, onClose, onSave, onDelete }) {
   const handleDelete = async () => {
     if (!confirm(`Remove camera "${device.name}"?`)) return;
     setBusy(true);
+    setError('');
     try {
-      await api('/devices/delete', { stream: device.stream });
-      onDelete();
+      const result = await api('/devices/delete', { stream: device.stream });
+      if (result?.error) throw new Error(result.error);
+      onDelete(result);
+    } catch (err) {
+      setError(err?.message || 'Failed to delete camera');
     } finally {
       setBusy(false);
     }
@@ -666,49 +1632,72 @@ function EditCameraModal({ device, open, onClose, onSave, onDelete }) {
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="card modal-box" style={{ width: 440, maxWidth: '92vw' }} onClick={e => e.stopPropagation()}>
+      <div className="card modal-box modal-flex" style={{ width: 560, maxWidth: '94vw' }} onClick={e => e.stopPropagation()}>
         <div className="head">
           <h3>Edit Camera — {device.name}</h3>
-          <button className="btn sm" onClick={onClose}>✕</button>
+          <button type="button" className="btn sm" onClick={onClose}>✕</button>
         </div>
-        <div className="body">
-          <div className="field" style={{ marginBottom: 12 }}>
-            <span>Camera URL</span>
-            <input value={url} onChange={e => setUrl(e.target.value)} placeholder="rtsp://..." />
-          </div>
-          <div className="field" style={{ marginBottom: 12 }}>
-            <span>Display Name</span>
-            <input value={name} onChange={e => setName(e.target.value)} />
-          </div>
-          <div className="form-row" style={{ marginBottom: 12 }}>
-            <div className="field" style={{ flex: 1 }}>
-              <span>Role / Zone</span>
-              <select value={role} onChange={e => setRole(e.target.value)}>
-                {CAMERA_ROLE_OPTIONS.map(opt => (
-                  <option key={opt.value} value={opt.value}>{opt.label}</option>
-                ))}
-              </select>
+        <form onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+          <div className="modal-scroll-body">
+            {error && <div className="notice err">{error}</div>}
+            <div className="field" style={{ marginBottom: 12 }}>
+              <span>Camera URL</span>
+              <input value={url} onChange={e => setUrl(e.target.value)} placeholder="rtsp://..." />
             </div>
-            <label className="check">
-              <input type="checkbox" checked={anpr} onChange={e => setAnpr(e.target.checked)} />
-              ANPR Enabled
-            </label>
+            <div className="field" style={{ marginBottom: 12 }}>
+              <span>Display Name</span>
+              <input value={name} onChange={e => setName(e.target.value)} />
+            </div>
+            <div className="form-row" style={{ marginBottom: 12 }}>
+              <div className="field" style={{ flex: 1 }}>
+                <span>Role / Zone</span>
+                <select value={role} onChange={e => setRole(e.target.value)}>
+                  {CAMERA_ROLE_OPTIONS.map(opt => (
+                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  ))}
+                </select>
+              </div>
+              <label className="check">
+                <input type="checkbox" checked={anpr} onChange={e => setAnpr(e.target.checked)} />
+                ANPR Enabled
+              </label>
+            </div>
+            <GateCountingFields
+              role={role}
+              gateGroup={gateGroup}
+              setGateGroup={setGateGroup}
+              countEnabled={countEnabled}
+              setCountEnabled={setCountEnabled}
+            />
+            <CameraComplianceFields
+              stream={device.stream}
+              standingEnabled={standingEnabled}
+              setStandingEnabled={setStandingEnabled}
+              standingLimitMin={standingLimitMin}
+              setStandingLimitMin={setStandingLimitMin}
+              standingZone={standingZone}
+              setStandingZone={setStandingZone}
+              speedEnabled={speedEnabled}
+              setSpeedEnabled={setSpeedEnabled}
+              speedLimitKmh={speedLimitKmh}
+              setSpeedLimitKmh={setSpeedLimitKmh}
+              speedCalib={speedCalib}
+              setSpeedCalib={setSpeedCalib}
+              reservedZones={reservedZones}
+              setReservedZones={setReservedZones}
+              rules={rules}
+            />
           </div>
-          <GateCountingFields
-            role={role}
-            gateGroup={gateGroup}
-            setGateGroup={setGateGroup}
-            countEnabled={countEnabled}
-            setCountEnabled={setCountEnabled}
-          />
-          <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 16 }}>
-            <button className="btn danger" onClick={handleDelete} disabled={busy}>Remove</button>
-            <button className="btn" onClick={onClose}>Cancel</button>
-            <button className="btn primary" onClick={handleSave} disabled={busy}>
-              {busy ? 'Saving…' : 'Save'}
-            </button>
+          <div className="modal-foot" style={{ justifyContent: 'space-between' }}>
+            <button type="button" className="btn danger" onClick={handleDelete} disabled={busy}>Remove</button>
+            <div style={{ display: 'flex', gap: 10 }}>
+              <button type="button" className="btn" onClick={onClose} disabled={busy}>Cancel</button>
+              <button type="submit" className="btn primary" disabled={busy}>
+                {busy ? 'Saving…' : 'Save Changes'}
+              </button>
+            </div>
           </div>
-        </div>
+        </form>
       </div>
     </div>
   );
@@ -763,6 +1752,21 @@ function RegisteredCameras({ devices, activeSlots, onToggleViewSlot, onEditCamer
                   {COUNTABLE_CAMERA_ROLES.has(d.role) && d.count_enabled === false && (
                     <span className="badge" style={{ background: '#fef3c7', color: '#92400e', fontSize: 8 }} title="Excluded from Gate DB counts (Live-Only)">
                       Live Only
+                    </span>
+                  )}
+                  {d.standing_enabled && (
+                    <span className="badge" style={{ background: '#ffedd5', color: '#c2410c', fontSize: 8 }} title={`Standing monitor > ${d.standing_limit_min || 'Default'} min`}>
+                      ⏸️ Stand{d.standing_limit_min ? ` ${d.standing_limit_min}m` : ''}
+                    </span>
+                  )}
+                  {d.speed_enabled && (
+                    <span className="badge" style={{ background: '#fee2e2', color: '#b91c1c', fontSize: 8 }} title={`Speed monitor > ${d.speed_limit_kmh || 'Default'} km/h`}>
+                      🚨 {d.speed_limit_kmh ? `${d.speed_limit_kmh}km/h` : 'Speed'}
+                    </span>
+                  )}
+                  {Array.isArray(d.reserved_zones) && d.reserved_zones.filter(z => z.enabled !== false).length > 0 && (
+                    <span className="badge" style={{ background: '#ecfdf5', color: '#047857', fontSize: 8 }} title={d.reserved_zones.map(z => `${z.name}: ${(z.allowed_types || []).join('/').toUpperCase()} only`).join(', ')}>
+                      🚧 {d.reserved_zones.filter(z => z.enabled !== false).length} Zone{d.reserved_zones.filter(z => z.enabled !== false).length !== 1 ? 's' : ''}
                     </span>
                   )}
                   {inView && (
@@ -847,68 +1851,102 @@ function JourneyFlow({ journey, expanded, onToggle, onOpenSightingPhoto }) {
               </span>
             </div>
 
-            {/* Travel nodes */}
-            <div className="jt">
-              {cameras.map((cam, i) => (
-                <React.Fragment key={cam.stream + i}>
-                  {i > 0 && <div className="jt-arrow">→</div>}
-                  <div className="jt-node" style={{ '--role-c': roleColor(cam.role) }}>
-                    <div className="role">{cam.role}</div>
-                    <b>{cam.name}</b>
-                    <small>{ts(cam.first)} — {ts(cam.last)}</small>
-                    <div className="reads">
-                      {cam.reads} read{cam.reads !== 1 ? 's' : ''} • conf {Math.round((cam.confidence || 0) * 100)}%
-                    </div>
-                  </div>
-                </React.Fragment>
-              ))}
-            </div>
+            {/* Unified per-camera cards (camera name + timing + photo together in order) */}
+            {(() => {
+              const extractSid = (url) => {
+                const m = String(url || '').match(/\/sightings\/([a-f0-9]+)\//i);
+                return m ? m[1] : null;
+              };
+              const steps = cameras.map((cam, idx) => {
+                const isFirstEntry = (idx === 0 && journey.entry && cam.stream === journey.entry.stream);
+                const isConfExit = Boolean(journey.exit?.photo_url && cam.stream === journey.exit.stream);
+                const photoUrl = cam.photo_url || (isFirstEntry ? journey.entry?.photo_url : null) || (isConfExit ? journey.exit?.photo_url : null);
+                const sid = cam.id || (isFirstEntry ? journey.entry?.id : null) || (isConfExit ? journey.exit?.id : null) || extractSid(photoUrl);
+                const roleLabel = formatRoleLabel(cam.role).toUpperCase();
+                return {
+                  key: `${cam.stream}_${idx}`,
+                  stream: cam.stream,
+                  name: cam.name,
+                  role: cam.role,
+                  roleLabel: isFirstEntry ? `ENTRY • ${roleLabel}` : (isConfExit ? 'EXIT' : roleLabel),
+                  first: cam.first,
+                  last: cam.last,
+                  reads: cam.reads,
+                  confidence: cam.confidence,
+                  photo_url: photoUrl,
+                  id: sid,
+                  tsVal: isConfExit ? (journey.exit?.at || cam.last) : (isFirstEntry ? journey.first_at : (cam.last || cam.first)),
+                };
+              });
 
-            {/* Thumbnail captures */}
-            <div className="jt-imgs" style={{ marginTop: 10 }}>
-              {journey.entry?.photo_url && (
-                <figure
-                  className="clickable-thumb"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenSightingPhoto({
-                      id: journey.entry.id,
-                      photo_url: journey.entry.photo_url,
-                      plate: journey.plate,
-                      stream: journey.entry.stream || journey.entry.device,
-                      ts: journey.first_at,
-                      confidence: journey.entry.confidence
-                    });
-                  }}
-                  title="Click to view full image"
-                  style={{ cursor: 'pointer' }}
-                >
-                  <img src={`${API}${journey.entry.photo_url}`} alt="Entry Sighting" />
-                  <figcaption>🔍 Entry: {journey.entry.device} ({ts(journey.first_at)})</figcaption>
-                </figure>
-              )}
-              {journey.exit?.photo_url && (
-                <figure
-                  className="clickable-thumb"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenSightingPhoto({
-                      id: journey.exit.id,
-                      photo_url: journey.exit.photo_url,
-                      plate: journey.plate,
-                      stream: journey.exit.stream || journey.exit.device,
-                      ts: journey.exit.at,
-                      confidence: journey.exit.confidence
-                    });
-                  }}
-                  title="Click to view full image"
-                  style={{ cursor: 'pointer' }}
-                >
-                  <img src={`${API}${journey.exit.photo_url}`} alt="Exit Sighting" />
-                  <figcaption>🔍 Exit: {journey.exit.device} ({ts(journey.exit.at)})</figcaption>
-                </figure>
-              )}
-            </div>
+              if (steps.length === 0 && journey.entry?.photo_url) {
+                steps.push({
+                  key: 'entry_fallback',
+                  stream: journey.entry.stream || journey.entry.device,
+                  name: journey.entry.device,
+                  role: 'entry',
+                  roleLabel: 'ENTRY',
+                  first: journey.first_at,
+                  last: journey.first_at,
+                  reads: journey.reads || 1,
+                  confidence: journey.entry.confidence,
+                  photo_url: journey.entry.photo_url,
+                  id: journey.entry.id || extractSid(journey.entry.photo_url),
+                  tsVal: journey.first_at,
+                });
+              }
+
+              return (
+                <div className="jt">
+                  {steps.map((step, i) => (
+                    <React.Fragment key={step.key}>
+                      {i > 0 && <div className="jt-arrow">→</div>}
+                      <div className="jt-node" style={{ '--role-c': roleColor(step.role) }}>
+                        <div className="role">{step.roleLabel}</div>
+                        <b title={step.name}>{step.name}</b>
+                        <small>{ts(step.first)}{step.last && step.last !== step.first ? ` — ${ts(step.last)}` : ''}</small>
+                        <div className="reads">
+                          {step.reads} read{step.reads !== 1 ? 's' : ''} • conf {Math.round((step.confidence || 0) * 100)}%
+                        </div>
+                        {step.photo_url ? (
+                          <div
+                            className="jt-node-thumb clickable-thumb"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenSightingPhoto({
+                                id: step.id,
+                                photo_url: step.photo_url,
+                                plate: journey.plate,
+                                stream: step.stream,
+                                ts: step.tsVal,
+                                confidence: step.confidence,
+                              });
+                            }}
+                            title="Click to view full vehicle & plate crop"
+                          >
+                            <img src={`${API}${step.photo_url}`} alt={`${step.name} Sighting`} />
+                            <span className="jt-node-zoom">🔍 View</span>
+                          </div>
+                        ) : (
+                          <div className="jt-node-noimg">No snapshot saved</div>
+                        )}
+                      </div>
+                    </React.Fragment>
+                  ))}
+                  {journey.exit && journey.exit_confirmed === false && (
+                    <>
+                      <div className="jt-arrow">→</div>
+                      <div className="jt-node timeout" style={{ '--role-c': '#94a3b8' }}>
+                        <div className="role">INFERRED EXIT</div>
+                        <b title={journey.exit.device}>{journey.exit.device}</b>
+                        <small>{ts(journey.exit.at)}</small>
+                        <div className="reads">No exit camera read</div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })()}
           </td>
         </tr>
       )}
@@ -1059,7 +2097,10 @@ function GateAnalyticsCard({ analytics, devices, timeFilter, setTimeFilter, load
         </div>
 
         {/* Gate Breakdown Columns: Entry vs Checkpoints/Internal Zones vs Exit */}
-        <div style={{ display: 'grid', gridTemplateColumns: `repeat(auto-fit, minmax(${internalDevices.length > 0 ? '240px' : '280px'}, 1fr))`, gap: 18 }}>
+        <div
+          className="gate-cols-grid"
+          style={{ display: 'grid', gridTemplateColumns: `repeat(auto-fit, minmax(${internalDevices.length > 0 ? '240px' : '280px'}, 1fr))`, gap: 18 }}
+        >
           {/* Entry Gates Column */}
           <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 10, padding: '16px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
@@ -2026,7 +3067,7 @@ function VehicleHistoryModal({ open, scope = 'main', onClose, initialData }) {
 
         <div className="loading-wrap" style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
           <LoadingOverlay show={loading} text="Loading historical records…" />
-          <div style={{ padding: 20, overflowY: 'auto', display: 'grid', gap: 18 }}>
+          <div className="fixed-scroll" style={{ padding: 20, overflowY: 'auto', display: 'grid', gap: 18 }}>
           {/* Summary Totals Grid */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
             {modalTypes.map(vt => (
@@ -2044,34 +3085,36 @@ function VehicleHistoryModal({ open, scope = 'main', onClose, initialData }) {
           {byCamera.length > 0 && (
             <div>
               <h4 style={{ margin: '0 0 8px', fontSize: 12, color: '#334155', textTransform: 'uppercase', letterSpacing: .4 }}>Gate-wise Breakdown</h4>
-              <table className="vc-matrix" style={{ border: '1px solid #eef2f7', borderRadius: 8 }}>
-                <thead style={{ background: '#f8fafd' }}>
-                  <tr>
-                    <th>Gate Camera</th>
-                    <th>Direction</th>
-                    {modalTypes.map(vt => (
-                      <th key={vt.key} className="num">{vt.icon} {vt.singular}</th>
-                    ))}
-                    <th className="num">Total</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {byCamera.map((c, idx) => {
-                    const dm = getDirectionMeta(c.direction);
-                    const camTotal = isBasement ? (c.car || 0) : (c.total || 0);
-                    return (
-                      <tr key={c.stream + c.direction + idx}>
-                        <td><b>{c.name}</b></td>
-                        <td><span className={`vc-pill ${dm.pill}`}>{dm.label}</span></td>
-                        {modalTypes.map(vt => (
-                          <td key={vt.key} className="num">{c[vt.key] || 0}</td>
-                        ))}
-                        <td className="num"><b>{camTotal}</b></td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+              <div className="fixed-scroll" style={{ maxHeight: 190, overflowY: 'auto', overflowX: 'auto', border: '1px solid #eef2f7', borderRadius: 8 }}>
+                <table className="vc-matrix" style={{ marginTop: 0 }}>
+                  <thead style={{ position: 'sticky', top: 0, background: '#f8fafd', zIndex: 1 }}>
+                    <tr>
+                      <th>Gate Camera</th>
+                      <th>Direction</th>
+                      {modalTypes.map(vt => (
+                        <th key={vt.key} className="num">{vt.icon} {vt.singular}</th>
+                      ))}
+                      <th className="num">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {byCamera.map((c, idx) => {
+                      const dm = getDirectionMeta(c.direction);
+                      const camTotal = isBasement ? (c.car || 0) : (c.total || 0);
+                      return (
+                        <tr key={c.stream + c.direction + idx}>
+                          <td><b>{c.name}</b></td>
+                          <td><span className={`vc-pill ${dm.pill}`}>{dm.label}</span></td>
+                          {modalTypes.map(vt => (
+                            <td key={vt.key} className="num">{c[vt.key] || 0}</td>
+                          ))}
+                          <td className="num"><b>{camTotal}</b></td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
 
@@ -2081,7 +3124,7 @@ function VehicleHistoryModal({ open, scope = 'main', onClose, initialData }) {
               {histData?.window?.granularity === 'daily' ? 'Daily' : 'Hourly'} {isBasement ? 'Basement Entry & Exit' : 'Incoming & Outgoing'} Breakdown
             </h4>
             {historyRows.length > 0 ? (
-              <div style={{ maxHeight: 210, overflowY: 'auto', border: '1px solid #eef2f7', borderRadius: 8 }}>
+              <div className="fixed-scroll" style={{ maxHeight: 210, overflowY: 'auto', border: '1px solid #eef2f7', borderRadius: 8 }}>
                 <table className="vc-matrix" style={{ marginTop: 0 }}>
                   <thead style={{ position: 'sticky', top: 0, background: '#f8fafd' }}>
                     <tr>
@@ -2127,7 +3170,7 @@ function VehicleHistoryModal({ open, scope = 'main', onClose, initialData }) {
               Recent Tracked Gate Events ({events.length})
             </h4>
             {events.length > 0 ? (
-              <div style={{ maxHeight: 220, overflowY: 'auto', border: '1px solid #eef2f7', borderRadius: 8 }}>
+              <div className="fixed-scroll" style={{ maxHeight: 220, overflowY: 'auto', border: '1px solid #eef2f7', borderRadius: 8 }}>
                 <table className="vc-matrix" style={{ marginTop: 0 }}>
                   <thead style={{ position: 'sticky', top: 0, background: '#f8fafd' }}>
                     <tr>
@@ -2202,6 +3245,7 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
   useEffect(() => {
     if (!alertData) return;
     setSubject(alertData.subject || '');
+    setToInput(prev => (alertData.defaultTo !== undefined ? String(alertData.defaultTo || '') : prev));
     setNote('');
     setSending(false);
     setFeedback(null);
@@ -2233,26 +3277,37 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
     }
     setSending(true);
     setFeedback(null);
+    const endpoint = alertData.endpoint || '/ambulances/dispatch-email';
+    const reqBody = endpoint === '/alerts/dispatch-email'
+      ? {
+          alert_id: alertData.alert_id || alertData.id || '',
+          alert_type: alertData.alert_type || 'zone_violation',
+          to: recipients,
+          subject: subject.trim(),
+          note: note.trim(),
+          metadata: alertData.metadata || {},
+        }
+      : {
+          ref_id: alertData.ref_id || '',
+          plate: alertData.plate || '',
+          to: recipients,
+          subject: subject.trim(),
+          title: alertData.title,
+          summary: alertData.summary,
+          status: alertData.status,
+          metadata: alertData.metadata || {},
+          note: note.trim(),
+          entry_sighting_id: alertData.entry_sighting_id || null,
+          exit_sighting_id: alertData.exit_sighting_id || null,
+        };
     try {
-      const res = await api('/ambulances/dispatch-email', {
-        ref_id: alertData.ref_id || '',
-        plate: alertData.plate || '',
-        to: recipients,
-        subject: subject.trim(),
-        title: alertData.title,
-        summary: alertData.summary,
-        status: alertData.status,
-        metadata: alertData.metadata || {},
-        note: note.trim(),
-        entry_sighting_id: alertData.entry_sighting_id || null,
-        exit_sighting_id: alertData.exit_sighting_id || null,
-      });
+      const res = await api(endpoint, reqBody);
       if (!res || res.error || !res.success) {
-        throw new Error(res?.error || res?.detail || 'Failed to dispatch ambulance alert email.');
+        throw new Error(res?.error || res?.detail || 'Failed to dispatch alert email.');
       }
       setFeedback({
         type: 'success',
-        message: `Ambulance dispatch email sent to ${recipients.length} recipient(s)!`,
+        message: `Email dispatched to ${recipients.length} recipient(s)!`,
         messageId: res.message_id || ''
       });
       if (onDispatched) onDispatched(res);
@@ -2296,10 +3351,10 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
             <span style={{ fontSize: 20 }}>✉️</span>
             <div>
               <div style={{ fontSize: 15, fontWeight: 800, color: '#0f172a' }}>
-                Dispatch Ambulance Alert Email
+                {alertData.modalTitle || 'Dispatch Ambulance Alert Email'}
               </div>
               <div style={{ fontSize: 11, color: '#64748b' }}>
-                Sends formal ambulance movement advisory via AWS SES (Port 31040) with vehicle &amp; plate capture
+                {alertData.modalSubtitle || 'Sends formal advisory via AWS SES (Port 31040) with vehicle & plate capture'}
               </div>
             </div>
           </div>
@@ -2402,10 +3457,10 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
                 )}
                 {hasPhotoImg && (
                   <div style={{ textAlign: 'center', backgroundColor: '#fff', padding: 8, borderRadius: 8, border: '1px solid #e2e8f0' }}>
-                    <div style={{ fontSize: 10, fontWeight: 700, color: '#64748b', marginBottom: 6 }}>🚑 AMBULANCE SNAPSHOT</div>
+                    <div style={{ fontSize: 10, fontWeight: 700, color: '#64748b', marginBottom: 6 }}>{alertData.photoLabel || '🚑 AMBULANCE SNAPSHOT'}</div>
                     <img
                       src={`${API}${alertData.photo_url}`}
-                      alt="Ambulance Vehicle"
+                      alt="Vehicle Snapshot"
                       style={{ height: 110, maxWidth: '100%', objectFit: 'contain', borderRadius: 6, border: '1px solid #cbd5e1', display: 'inline-block' }}
                     />
                   </div>
@@ -2418,7 +3473,7 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
           {alertData.metadata && Object.keys(alertData.metadata).length > 0 && (
             <div style={{ backgroundColor: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '10px 14px' }}>
               <div style={{ fontSize: 11, fontWeight: 800, color: '#475569', textTransform: 'uppercase', marginBottom: 6 }}>
-                📋 Ambulance Movement Metadata
+                {alertData.metaTitle || '📋 Ambulance Movement Metadata'}
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
                 {Object.entries(alertData.metadata).map(([k, v]) => (
@@ -2533,7 +3588,7 @@ function AmbulanceRegistryCard({ data, rangeHours, setRangeHours, onRefresh, onO
   };
 
   return (
-    <div className="card" style={{ marginTop: 16 }}>
+    <div id="ambulance-registry-section" className="card" style={{ marginTop: 16 }}>
       {/* Header */}
       <div className="head" style={{ flexWrap: 'wrap', gap: 12, padding: '14px 18px', background: 'linear-gradient(90deg, #fff5f5 0%, #ffffff 60%)' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -2816,29 +3871,62 @@ function RulesPanel({ rules, onUpdate }) {
   const [correlateWindow, setCorrelateWindow] = useState(rules?.correlate_window_s ?? 300);
   const [gateDedupS, setGateDedupS] = useState(rules?.gate_dedup_s ?? 15);
   const [correlatePassages, setCorrelatePassages] = useState(rules?.correlate_passages ?? true);
+  const [standingMin, setStandingMin] = useState(rules?.standing_limit_min ?? 10);
+  const [longStayMin, setLongStayMin] = useState(rules?.long_stay_campus_min ?? 2880);
+  const [speedLimitKmh, setSpeedLimitKmh] = useState(rules?.speed_limit_kmh ?? 20);
+  const [speedBufferKmh, setSpeedBufferKmh] = useState(rules?.speed_buffer_kmh ?? 2);
+  const [alertEmailEnabled, setAlertEmailEnabled] = useState(rules?.alert_email_enabled ?? false);
+  const [alertEmailTo, setAlertEmailTo] = useState(rules?.alert_email_to ?? '');
+  const [alertCooldownMin, setAlertCooldownMin] = useState(rules?.alert_email_cooldown_min ?? 30);
+  const [savedMsg, setSavedMsg] = useState('');
+  const [ruleErr, setRuleErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const lastRulesJsonRef = useRef('');
 
   useEffect(() => {
-    if (rules) {
-      setVisitGap(rules.visit_gap_min);
-      setExitGrace(rules.exit_grace_min);
-      setCorrelateWindow(rules.correlate_window_s);
-      setGateDedupS(rules.gate_dedup_s ?? 15);
-      setCorrelatePassages(rules.correlate_passages);
-    }
+    if (!rules) return;
+    const snap = JSON.stringify(rules);
+    if (snap === lastRulesJsonRef.current) return;
+    lastRulesJsonRef.current = snap;
+    setVisitGap(rules.visit_gap_min);
+    setExitGrace(rules.exit_grace_min);
+    setCorrelateWindow(rules.correlate_window_s);
+    setGateDedupS(rules.gate_dedup_s ?? 15);
+    setCorrelatePassages(rules.correlate_passages);
+    if (rules.standing_limit_min != null) setStandingMin(rules.standing_limit_min);
+    if (rules.long_stay_campus_min != null) setLongStayMin(rules.long_stay_campus_min);
+    if (rules.speed_limit_kmh != null) setSpeedLimitKmh(rules.speed_limit_kmh);
+    if (rules.speed_buffer_kmh != null) setSpeedBufferKmh(rules.speed_buffer_kmh);
+    setAlertEmailEnabled(Boolean(rules.alert_email_enabled));
+    setAlertEmailTo(rules.alert_email_to || '');
+    if (rules.alert_email_cooldown_min != null) setAlertCooldownMin(rules.alert_email_cooldown_min);
   }, [rules]);
 
   const save = async () => {
     setBusy(true);
+    setSavedMsg('');
+    setRuleErr('');
     try {
-      await api('/rules', {
+      const updated = await api('/rules', {
         visit_gap_min: visitGap,
         exit_grace_min: exitGrace,
         correlate_window_s: correlateWindow,
         gate_dedup_s: gateDedupS,
-        correlate_passages: correlatePassages
+        correlate_passages: correlatePassages,
+        standing_limit_min: Math.max(1, Number(standingMin) || 10),
+        long_stay_campus_min: Math.max(5, Number(longStayMin) || 2880),
+        speed_limit_kmh: Math.max(5, Number(speedLimitKmh) || 20),
+        speed_buffer_kmh: Math.max(0, Number(speedBufferKmh) || 0),
+        alert_email_enabled: alertEmailEnabled,
+        alert_email_to: alertEmailTo,
+        alert_email_cooldown_min: Math.max(1, Number(alertCooldownMin) || 30),
       });
-      onUpdate();
+      if (updated?.error) throw new Error(updated.error);
+      setSavedMsg('Saved ✓');
+      setTimeout(() => setSavedMsg(''), 3000);
+      onUpdate(updated);
+    } catch (err) {
+      setRuleErr(err?.message || 'Failed to update rules');
     } finally {
       setBusy(false);
     }
@@ -2883,9 +3971,1057 @@ function RulesPanel({ rules, onUpdate }) {
         <input type="checkbox" checked={correlatePassages} onChange={e => setCorrelatePassages(e.target.checked)} />
         Correlate Passages
       </label>
-      <button className="btn primary" style={{ width: '100%', marginTop: 8 }} onClick={save} disabled={busy}>
-        {busy ? 'Updating…' : 'Update Journey Rules'}
+
+      {/* Dynamic Long-Stay, Standing & Speed Defaults */}
+      <div style={{ borderTop: '1px solid #eef2f7', marginTop: 8, paddingTop: 12, display: 'grid', gap: 10 }}>
+        <div style={{ fontSize: 10, fontWeight: 800, color: '#334155', textTransform: 'uppercase', letterSpacing: 0.4 }}>
+          Dynamic Alert Thresholds (Global Defaults)
+        </div>
+        <div className="field">
+          <span>Standing in Frame Limit (mins)</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <input type="number" min={1} max={43200} value={standingMin} onChange={e => setStandingMin(e.target.value)} style={{ width: 84, padding: '5px 8px' }} />
+            {[5, 10, 15, 30].map(m => (
+              <button key={m} type="button" className={`vc-range-btn ${Number(standingMin) === m ? 'active' : ''}`} onClick={() => setStandingMin(m)}>
+                {m}m
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="field">
+          <span>Campus Long-Stay Default ({formatMinsLabel(longStayMin)})</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <input type="number" min={5} max={43200} value={longStayMin} onChange={e => setLongStayMin(e.target.value)} style={{ width: 84, padding: '5px 8px' }} />
+            {[{ l: '1h', v: 60 }, { l: '6h', v: 360 }, { l: '24h', v: 1440 }, { l: '2d', v: 2880 }, { l: '7d', v: 10080 }].map(p => (
+              <button key={p.v} type="button" className={`vc-range-btn ${Number(longStayMin) === p.v ? 'active' : ''}`} onClick={() => setLongStayMin(p.v)}>
+                {p.l}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+          <div className="field">
+            <span>Speed Limit (km/h)</span>
+            <input type="number" min={5} max={200} step={1} value={speedLimitKmh} onChange={e => setSpeedLimitKmh(e.target.value)} style={{ padding: '5px 8px' }} />
+          </div>
+          <div className="field">
+            <span>Speed Buffer (+km/h)</span>
+            <input type="number" min={0} max={30} step={0.5} value={speedBufferKmh} onChange={e => setSpeedBufferKmh(e.target.value)} style={{ padding: '5px 8px' }} />
+          </div>
+        </div>
+        <div style={{ background: '#f8fafd', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }}>
+          <label className="check" style={{ paddingBottom: alertEmailEnabled ? 6 : 0 }}>
+            <input type="checkbox" checked={alertEmailEnabled} onChange={e => setAlertEmailEnabled(e.target.checked)} />
+            Auto-Send Email on Violations (SES)
+          </label>
+          {alertEmailEnabled && (
+            <div style={{ display: 'grid', gap: 6 }}>
+              <input
+                placeholder="Recipients (comma-separated emails)"
+                value={alertEmailTo}
+                onChange={e => setAlertEmailTo(e.target.value)}
+                style={{ padding: '5px 8px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11 }}
+              />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10, color: '#64748b' }}>
+                <span>Cooldown (mins):</span>
+                <input type="number" min={1} max={1440} value={alertCooldownMin} onChange={e => setAlertCooldownMin(e.target.value)} style={{ width: 64, padding: '3px 6px', border: '1px solid #cbd5e1', borderRadius: 6 }} />
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {ruleErr && <div className="notice err" style={{ marginTop: 10, marginBottom: 0 }}>{ruleErr}</div>}
+      <button type="button" className="btn primary" style={{ width: '100%', marginTop: 10 }} onClick={save} disabled={busy}>
+        {busy ? 'Updating…' : (savedMsg || 'Update Rules & Dynamic Limits')}
       </button>
+    </div>
+  );
+}
+
+/* ── Live Security Alert Popups, Audio Chime & Bell Drawer ──── */
+
+let _alertAudioCtx = null;
+function _getAlertAudioCtx() {
+  try {
+    if (!_alertAudioCtx && typeof window !== 'undefined') {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx) _alertAudioCtx = new Ctx();
+    }
+    if (_alertAudioCtx && _alertAudioCtx.state === 'suspended') {
+      _alertAudioCtx.resume().catch(() => {});
+    }
+    return _alertAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+if (typeof window !== 'undefined') {
+  const _unlockAlertAudio = () => { _getAlertAudioCtx(); };
+  ['click', 'keydown', 'touchstart'].forEach(ev => window.addEventListener(ev, _unlockAlertAudio, { passive: true, once: true }));
+}
+
+function playAlertChime(severity = 'high') {
+  try {
+    const ctx = _getAlertAudioCtx();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const notes = severity === 'critical' ? [880, 1174.66] : severity === 'emergency' ? [784, 1046.5] : [659.25, 880];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.13);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.13);
+      gain.gain.exponentialRampToValueAtTime(0.09, now + idx * 0.13 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.13 + 0.16);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.13);
+      osc.stop(now + idx * 0.13 + 0.18);
+    });
+  } catch { }
+}
+
+function buildViolationDispatchPayload(a, rules) {
+  const det = a.details || {};
+  const plateLbl = a.plate || 'UNPLATED VEHICLE';
+  const vTypeLbl = String(a.vehicle_type || 'car').toUpperCase();
+  if (a.alert_type === 'zone_violation') {
+    const zName = det.zone_name || 'Reserved Zone';
+    const allowedStr = (det.allowed_types || []).map(x => String(x).toUpperCase()).join(', ') || 'AUTHORIZED ONLY';
+    return {
+      endpoint: '/alerts/dispatch-email',
+      alert_id: a.id,
+      alert_type: 'zone_violation',
+      modalTitle: 'Dispatch Reserved Zone Violation Email',
+      modalSubtitle: 'Send unauthorized parking advisory via AWS SES (Port 31040) with vehicle photo & plate crop',
+      photoLabel: '🚗 VEHICLE SNAPSHOT',
+      metaTitle: '🚧 Reserved Zone Violation Details',
+      defaultTo: det.email_to || rules?.alert_email_to || '',
+      subject: `Medanta Zone Alert — ${vTypeLbl} parked in ${zName} (${allowedStr} Only)`,
+      photo_url: a.photo_url,
+      plate_url: a.plate_url,
+      metadata: {
+        'Zone Name': zName,
+        'Allowed Vehicle(s)': `${allowedStr} ONLY`,
+        'Parked Vehicle': vTypeLbl,
+        'License Plate': plateLbl,
+        'Camera': a.camera_name,
+        'Parked Time': formatDurationSecs(det.elapsed_sec, a.measured_val),
+        'Started (IST)': tsDate(a.started_at),
+      },
+    };
+  }
+  return {
+    endpoint: '/alerts/dispatch-email',
+    alert_id: a.id,
+    alert_type: a.alert_type,
+    modalTitle: a.alert_type === 'overspeed' ? 'Dispatch Overspeed Alert Email' : 'Dispatch Standing Alert Email',
+    modalSubtitle: 'Send compliance violation advisory via AWS SES (Port 31040) with snapshot evidence',
+    photoLabel: '🚗 VEHICLE SNAPSHOT',
+    metaTitle: '📋 Violation Alert Metadata',
+    defaultTo: rules?.alert_email_to || '',
+    subject: a.alert_type === 'overspeed'
+      ? `Medanta Overspeed Alert — ${plateLbl} (${Number(a.peak_val || a.measured_val || 0).toFixed(1)} km/h)`
+      : `Medanta Standing Vehicle Alert — ${a.camera_name} (${formatMinsLabel(a.measured_val)})`,
+    photo_url: a.photo_url,
+    plate_url: a.plate_url,
+    metadata: a.alert_type === 'overspeed'
+      ? {
+          'License Plate': plateLbl,
+          'Vehicle Type': vTypeLbl,
+          'Camera': a.camera_name,
+          'Peak Speed': `${Number(a.peak_val || a.measured_val || 0).toFixed(1)} km/h`,
+          'Speed Limit': `${Number(a.limit_val || 20).toFixed(0)} km/h`,
+          'Detected (IST)': tsDate(a.triggered_at),
+        }
+      : {
+          'License Plate': plateLbl,
+          'Vehicle Type': vTypeLbl,
+          'Camera': a.camera_name,
+          'Standing Duration': formatMinsLabel(a.measured_val),
+          'Limit': formatMinsLabel(a.limit_val),
+          'Started (IST)': tsDate(a.started_at),
+        },
+  };
+}
+
+function buildAmbulancePopupDispatch(amb) {
+  const plateDisp = amb.plate || 'UNPLATED AMBULANCE';
+  const entryCam = amb.entry?.device || amb.cameras?.[0]?.name || 'Gate Camera';
+  const entryTimeStr = tsDate(amb.entry?.at || amb.first_at);
+  return {
+    ref_id: amb.id,
+    plate: amb.plate || '',
+    status: amb.status || 'on_site',
+    entry_sighting_id: amb.entry_sighting_id || null,
+    exit_sighting_id: amb.exit_sighting_id || null,
+    photo_url: amb.photo_url || null,
+    plate_url: amb.plate_url || null,
+    subject: `🚑 Medanta Ambulance Alert: ${plateDisp} — Entered (${entryCam})`,
+    title: 'Emergency Vehicle Tracking — Ambulance Arrival / On Premises',
+    summary: `Ambulance ${plateDisp} entered hospital premises via ${entryCam} at ${entryTimeStr} and is currently on site.`,
+    metadata: {
+      'Vehicle Type': 'Ambulance',
+      'License Plate': amb.plate || 'Plate Not Read',
+      'Current Status': 'On Premises',
+      'Arrival / Entry': `${entryTimeStr} (${entryCam})`,
+    },
+  };
+}
+
+function AlertPopupStack({ popups, onDismiss, onClearAll, onInspect, onOpenPhoto, onDispatchEmail, onResolve }) {
+  const [paused, setPaused] = useState(false);
+
+  useEffect(() => {
+    if (paused || !popups || popups.length === 0) return undefined;
+    const iv = setInterval(() => {
+      const now = Date.now();
+      popups.forEach(p => {
+        if (p.expiresAt && now >= p.expiresAt) onDismiss(p.key);
+      });
+    }, 1000);
+    return () => clearInterval(iv);
+  }, [popups, paused, onDismiss]);
+
+  if (!popups || popups.length === 0) return null;
+  const visible = popups.slice(0, 4);
+
+  return (
+    <div
+      className="alert-toast-stack"
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+    >
+      {popups.length > 1 && (
+        <div style={{ display: 'flex', justifyContent: 'flex-end', pointerEvents: 'auto' }}>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={onClearAll}
+            style={{ background: '#0f172a', color: '#f8fafc', borderColor: '#334155', fontSize: 10, padding: '4px 10px', borderRadius: 999 }}
+          >
+            Dismiss All ({popups.length})
+          </button>
+        </div>
+      )}
+      {visible.map(p => (
+        <div key={p.key} className={`alert-toast-card sev-${p.severity || 'high'}`}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span
+              className="badge"
+              style={{ background: p.badgeBg, color: p.badgeColor, border: `1px solid ${p.badgeBorder}`, fontSize: 9, fontWeight: 800 }}
+            >
+              {p.badgeText}
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <small style={{ color: '#64748b', fontSize: 10, fontWeight: 600 }}>{ts(p.ts)}</small>
+              <button
+                type="button"
+                aria-label="Dismiss alert"
+                onClick={() => onDismiss(p.key)}
+                style={{ border: 'none', background: 'transparent', color: '#94a3b8', cursor: 'pointer', fontSize: 14, lineHeight: 1, padding: '2px 4px' }}
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+            {p.photo_url && (
+              <img
+                src={`${API}${p.photo_url}`}
+                alt={p.plate || p.title}
+                onClick={() => p.sightingModal && onOpenPhoto(p.sightingModal)}
+                style={{
+                  width: 68, height: 50, objectFit: 'cover', borderRadius: 7,
+                  border: '1px solid #cbd5e1', cursor: p.sightingModal ? 'pointer' : 'default', flexShrink: 0,
+                }}
+              />
+            )}
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: 13, fontWeight: 800, color: '#0f172a', lineHeight: 1.25 }}>
+                {p.title}
+              </div>
+              <div style={{ fontSize: 11, color: '#475569', marginTop: 3, lineHeight: 1.35 }}>
+                {p.message}
+              </div>
+              {p.plate && (
+                <div style={{ marginTop: 4 }}>
+                  <span className="plate" style={{ fontSize: 10, padding: '2px 7px' }}>{p.plate}</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', borderTop: '1px solid #f1f5f9', paddingTop: 7 }}>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => { onInspect(p); onDismiss(p.key); }}
+              style={{ fontSize: 10, padding: '4px 9px', fontWeight: 700 }}
+            >
+              🔍 Inspect
+            </button>
+            {p.emailPayload && (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => { onDispatchEmail(p.emailPayload); onDismiss(p.key); }}
+                style={{ fontSize: 10, padding: '4px 9px', background: '#e0f2fe', color: '#0369a1', borderColor: '#7dd3fc', fontWeight: 700 }}
+              >
+                📧 Email Dispatch
+              </button>
+            )}
+            {p.resolvePayload && (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => { onResolve(p.resolvePayload); onDismiss(p.key); }}
+                style={{ marginLeft: 'auto', fontSize: 10, padding: '4px 8px' }}
+              >
+                ✓ {p.resolveLabel || 'Clear'}
+              </button>
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function AlertBellControl({ history, unreadCount, soundEnabled, onToggleSound, onOpenMenu, onInspect, onClearHistory }) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onDocClick = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false);
+    };
+    window.addEventListener('mousedown', onDocClick);
+    return () => window.removeEventListener('mousedown', onDocClick);
+  }, [open]);
+
+  return (
+    <div ref={wrapRef} style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+      <button
+        type="button"
+        onClick={onToggleSound}
+        className="btn sm"
+        title={soundEnabled ? 'Alert Chime Sound ON (click to mute)' : 'Alert Chime Sound Muted (click to unmute)'}
+        style={{ padding: '6px 9px', fontSize: 12 }}
+      >
+        {soundEnabled ? '🔊' : '🔇'}
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          const next = !open;
+          setOpen(next);
+          if (next && onOpenMenu) onOpenMenu();
+        }}
+        className="btn sm"
+        title="Live Alert Notifications (Ambulance, Wrong Zone, Long-Stay, Standing, Speed)"
+        style={{
+          position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 5,
+          padding: '6px 10px', fontSize: 12, fontWeight: 700,
+          background: unreadCount > 0 ? '#fef2f2' : '#fff',
+          borderColor: unreadCount > 0 ? '#fca5a5' : '#cbd5e1',
+          color: unreadCount > 0 ? '#b91c1c' : '#334155',
+        }}
+      >
+        <span>🔔 Alerts</span>
+        {unreadCount > 0 && (
+          <span style={{ background: '#dc2626', color: '#fff', borderRadius: 999, fontSize: 9, fontWeight: 800, padding: '1px 6px' }}>
+            {unreadCount}
+          </span>
+        )}
+      </button>
+
+      {open && (
+        <div className="alert-bell-menu">
+          <div style={{ padding: '10px 12px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <b style={{ fontSize: 12, color: '#0f172a' }}>Live Alert Feed ({history.length})</b>
+            {history.length > 0 && (
+              <button type="button" className="btn sm" style={{ fontSize: 10, padding: '3px 7px' }} onClick={onClearHistory}>
+                Clear
+              </button>
+            )}
+          </div>
+          <div style={{ maxHeight: 310, overflowY: 'auto' }}>
+            {history.length === 0 ? (
+              <div style={{ padding: 18, textAlign: 'center', fontSize: 11, color: '#64748b' }}>
+                No new popup alerts yet in this session. Popups trigger live for Ambulance Arrivals, Wrong Vehicle Parked, Long-Stay, Standing &amp; Speeding.
+              </div>
+            ) : history.map(h => (
+              <div
+                key={h.key}
+                onClick={() => { onInspect(h); setOpen(false); }}
+                style={{ padding: '9px 12px', borderBottom: '1px solid #f1f5f9', cursor: 'pointer', display: 'grid', gap: 3 }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                  <span className="badge" style={{ background: h.badgeBg, color: h.badgeColor, fontSize: 8 }}>{h.badgeText}</span>
+                  <small style={{ color: '#94a3b8', fontSize: 9 }}>{ts(h.ts)}</small>
+                </div>
+                <div style={{ fontSize: 11, fontWeight: 700, color: '#0f172a' }}>{h.title}</div>
+                <div style={{ fontSize: 10, color: '#64748b' }}>{h.message}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ── Long-Stay, Standing & Speed Compliance Card ────────────── */
+
+function ComplianceAlertsCard({
+  longStayData,
+  alertsData,
+  rules,
+  activeTab,
+  setActiveTab,
+  longStayDays,
+  setLongStayDays,
+  longStayMinFilter,
+  setLongStayMinFilter,
+  longStayStatus,
+  setLongStayStatus,
+  loading = false,
+  onRefresh,
+  onOpenPhoto,
+  onOpenDispatchEmail,
+  onResolve,
+}) {
+  const [localTab, setLocalTab] = useState('long_stay'); // 'long_stay' | 'zone_violation' | 'standing' | 'overspeed'
+  const tab = activeTab || localTab;
+  const setTab = setActiveTab || setLocalTab;
+  const [plateSearch, setPlateSearch] = useState('');
+  const [customMinInput, setCustomMinInput] = useState('2880');
+  const [alertStatusFilter, setAlertStatusFilter] = useState('active');
+
+  const lsItems = useMemo(() => {
+    const raw = longStayData?.items || [];
+    const q = plateSearch.trim().toUpperCase();
+    if (!q) return raw;
+    return raw.filter(it => (it.plate || '').includes(q) || (it.entry_camera || '').toLowerCase().includes(q.toLowerCase()));
+  }, [longStayData, plateSearch]);
+
+  const standingItems = useMemo(() => {
+    const raw = (alertsData?.alerts || []).filter(a => a.alert_type === 'standing');
+    const q = plateSearch.trim().toUpperCase();
+    return raw.filter(a => {
+      if (alertStatusFilter !== 'all' && a.status !== alertStatusFilter) return false;
+      if (q && !(a.plate || '').includes(q) && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase())) return false;
+      return true;
+    });
+  }, [alertsData, alertStatusFilter, plateSearch]);
+
+  const zoneItems = useMemo(() => {
+    const raw = (alertsData?.alerts || []).filter(a => a.alert_type === 'zone_violation');
+    const q = plateSearch.trim().toUpperCase();
+    return raw.filter(a => {
+      if (alertStatusFilter !== 'all' && a.status !== alertStatusFilter) return false;
+      const zName = String(a.details?.zone_name || '').toLowerCase();
+      if (q && !(a.plate || '').includes(q) && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase()) && !zName.includes(q.toLowerCase()) && !(a.vehicle_type || '').toUpperCase().includes(q)) return false;
+      return true;
+    });
+  }, [alertsData, alertStatusFilter, plateSearch]);
+
+  const speedItems = useMemo(() => {
+    const raw = (alertsData?.alerts || []).filter(a => a.alert_type === 'overspeed');
+    const q = plateSearch.trim().toUpperCase();
+    return raw.filter(a => {
+      if (alertStatusFilter !== 'all' && a.status !== alertStatusFilter) return false;
+      if (q && !(a.plate || '').includes(q) && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase())) return false;
+      return true;
+    });
+  }, [alertsData, alertStatusFilter, plateSearch]);
+
+  const lsSummary = longStayData?.summary || {};
+  const zoneActiveCnt = (alertsData?.alerts || []).filter(a => a.alert_type === 'zone_violation' && a.status === 'active').length;
+  const standActiveCnt = (alertsData?.alerts || []).filter(a => a.alert_type === 'standing' && a.status === 'active').length;
+  const speedActiveCnt = (alertsData?.alerts || []).filter(a => a.alert_type === 'overspeed' && a.status === 'active').length;
+
+  const buildEmailPayload = (a) => buildViolationDispatchPayload(a, rules);
+
+  const handleExportTabExcel = () => {
+    let rows = [];
+    let sheetName = 'Compliance';
+    if (tab === 'long_stay') {
+      sheetName = 'Long Stay Vehicles';
+      rows = lsItems.map((it, idx) => ({
+        'S.No': idx + 1,
+        'Plate': it.plate,
+        'Vehicle Type': String(it.vehicle_type || 'car').toUpperCase(),
+        'Status': String(it.status || '').toUpperCase(),
+        '> 2 Days': it.over_2_days ? 'YES' : 'NO',
+        'Total Stay': it.dwell_text,
+        'Stay Minutes': it.dwell_min,
+        'Limit (Min)': it.limit_min,
+        'Entry Camera': it.entry_camera,
+        'Entry Time (IST)': tsDate(it.entry_at),
+        'Last / Exit Camera': it.exit_camera || it.last_camera,
+        'Last / Exit Time (IST)': tsDate(it.exit_at || it.last_at),
+        'Note': it.exit_reason || '',
+      }));
+    } else if (tab === 'zone_violation') {
+      sheetName = 'Reserved Zone Alerts';
+      rows = zoneItems.map((a, idx) => ({
+        'S.No': idx + 1,
+        'Camera': a.camera_name,
+        'Zone Name': a.details?.zone_name || 'Reserved Zone',
+        'Allowed Type(s)': (a.details?.allowed_types || []).map(x => String(x).toUpperCase()).join(', '),
+        'Parked Vehicle': String(a.vehicle_type || 'car').toUpperCase(),
+        'Plate': a.plate || 'UNPLATED',
+        'Capture': (a.plate || a.plate_url) ? 'Plate + Car Photo' : 'Car Photo Only',
+        'Status': String(a.status || '').toUpperCase(),
+        'Parked Time': formatDurationSecs(a.details?.elapsed_sec, a.measured_val),
+        'Started (IST)': tsDate(a.started_at),
+        'Last Email To': a.details?.last_email_to || '—',
+      }));
+    } else if (tab === 'standing') {
+      sheetName = 'Standing Vehicles';
+      rows = standingItems.map((a, idx) => ({
+        'S.No': idx + 1,
+        'Plate': a.plate || 'UNPLATED',
+        'Track ID': a.details?.track_id != null ? `#T${a.details.track_id}` : '—',
+        'Capture': (a.plate || a.plate_url) ? 'Plate + Car Photo' : 'Car Photo Only',
+        'Vehicle Type': String(a.vehicle_type || 'car').toUpperCase(),
+        'Status': String(a.status || '').toUpperCase(),
+        'Camera': a.camera_name,
+        'Standing Duration': formatMinsLabel(a.measured_val),
+        'Limit (Min)': a.limit_val,
+        'Started (IST)': tsDate(a.started_at),
+        'Last Updated (IST)': tsDate(a.updated_at),
+      }));
+    } else {
+      sheetName = 'Speed Violations';
+      rows = speedItems.map((a, idx) => ({
+        'S.No': idx + 1,
+        'Plate': a.plate || 'UNPLATED',
+        'Vehicle Type': String(a.vehicle_type || 'car').toUpperCase(),
+        'Status': String(a.status || '').toUpperCase(),
+        'Camera': a.camera_name,
+        'Peak Speed (km/h)': Number(a.peak_val || a.measured_val || 0).toFixed(1),
+        'Speed Limit (km/h)': a.limit_val,
+        'Detected Time (IST)': tsDate(a.triggered_at),
+      }));
+    }
+    if (rows.length === 0) {
+      alert('No rows in current tab to export.');
+      return;
+    }
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.json_to_sheet(rows);
+    XLSX.utils.book_append_sheet(wb, ws, sheetName);
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    XLSX.writeFile(wb, `Medanta_${sheetName.replace(/\s+/g, '_')}_${stamp}.xlsx`);
+  };
+
+  return (
+    <div id="compliance-alerts-section" className="card" style={{ marginTop: 16 }}>
+      <div className="head" style={{ flexWrap: 'wrap', gap: 12, padding: '14px 18px', background: 'linear-gradient(90deg, #fffbeb 0%, #ffffff 55%)' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{
+            width: 36, height: 36, borderRadius: 10, background: '#fef3c7', border: '1px solid #fde68a',
+            display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18
+          }}>
+            ⏱️
+          </div>
+          <div>
+            <h3 style={{ margin: 0, fontSize: 16, color: '#78350f' }}>
+              Long-Stay Vehicles, Standing &amp; Speed Compliance
+            </h3>
+            <small style={{ color: '#64748b' }}>
+              Automatically tracks all cameras until Exit Gate departure (up to 30+ days / &gt;2 days), single-frame standing alerts &amp; calibrated speed log
+            </small>
+          </div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <LoadingPill show={loading} text="Refreshing…" />
+          <span className="badge" style={{ background: '#fef3c7', color: '#b45309', fontSize: 10, fontWeight: 800 }}>
+            🕒 {lsSummary.on_site ?? 0} On Site Long-Stay ({lsSummary.over_2_days ?? 0} &gt; 2d)
+          </span>
+          <span className="badge" style={{ background: '#fef2f2', color: '#b91c1c', fontSize: 10, fontWeight: 800 }}>
+            🚧 {zoneActiveCnt} Zone
+          </span>
+          <span className="badge" style={{ background: '#ffedd5', color: '#c2410c', fontSize: 10, fontWeight: 800 }}>
+            ⏸️ {standActiveCnt} Standing
+          </span>
+          <span className="badge" style={{ background: '#fee2e2', color: '#b91c1c', fontSize: 10, fontWeight: 800 }}>
+            🚨 {speedActiveCnt} Speed
+          </span>
+          <button className="btn sm" onClick={handleExportTabExcel} style={{ background: '#17835c', color: '#fff', borderColor: '#17835c', fontWeight: 700 }}>
+            📥 Download Excel
+          </button>
+        </div>
+      </div>
+
+      {/* Tabs + Dynamic Filter Bar */}
+      <div style={{
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10,
+        padding: '10px 18px', background: '#fafbfc', borderBottom: '1px solid #eef2f7', flexWrap: 'wrap'
+      }}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <button type="button" className={`vc-range-btn ${tab === 'long_stay' ? 'active' : ''}`} onClick={() => setTab('long_stay')}>
+            🕒 Campus Long-Stay ({lsItems.length})
+          </button>
+          <button type="button" className={`vc-range-btn ${tab === 'zone_violation' ? 'active' : ''}`} onClick={() => setTab('zone_violation')}>
+            🚧 Reserved Zone Alerts ({zoneItems.length})
+          </button>
+          <button type="button" className={`vc-range-btn ${tab === 'standing' ? 'active' : ''}`} onClick={() => setTab('standing')}>
+            ⏸️ Standing in Frame ({standingItems.length})
+          </button>
+          <button type="button" className={`vc-range-btn ${tab === 'overspeed' ? 'active' : ''}`} onClick={() => setTab('overspeed')}>
+            🚨 Speed Violations ({speedItems.length})
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {tab === 'long_stay' ? (
+            <>
+              <select value={longStayDays} onChange={e => setLongStayDays(e.target.value)} style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>
+                <option value="1">Lookback: 24h</option>
+                <option value="3">Lookback: 3 Days</option>
+                <option value="7">Lookback: 7 Days</option>
+                <option value="14">Lookback: 14 Days</option>
+                <option value="30">Lookback: 30 Days (Max)</option>
+              </select>
+              <select value={longStayMinFilter} onChange={e => setLongStayMinFilter(e.target.value)} style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>
+                <option value="cam">Min Stay: Configured Limit</option>
+                <option value="30">Min Stay: &gt; 30 Mins</option>
+                <option value="60">Min Stay: &gt; 1 Hour</option>
+                <option value="360">Min Stay: &gt; 6 Hours</option>
+                <option value="1440">Min Stay: &gt; 24 Hours</option>
+                <option value="2880">Min Stay: &gt; 2 Days (48h)</option>
+                <option value="10080">Min Stay: &gt; 7 Days</option>
+                {!['cam', '30', '60', '360', '1440', '2880', '10080', 'custom'].includes(String(longStayMinFilter)) && (
+                  <option value={longStayMinFilter}>Custom: &gt; {formatMinsLabel(longStayMinFilter)}</option>
+                )}
+                <option value="custom">Custom Mins…</option>
+              </select>
+              {longStayMinFilter === 'custom' && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <input
+                    type="number"
+                    min={5}
+                    max={43200}
+                    value={customMinInput}
+                    onChange={e => setCustomMinInput(e.target.value)}
+                    style={{ width: 72, padding: '4px 6px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11 }}
+                  />
+                  <button type="button" className="btn sm" onClick={() => setLongStayMinFilter(String(Math.max(5, Number(customMinInput) || 60)))}>
+                    Apply
+                  </button>
+                </div>
+              )}
+              <select value={longStayStatus} onChange={e => setLongStayStatus(e.target.value)} style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>
+                <option value="on_site">🟢 On Site Only</option>
+                <option value="all">All Stays</option>
+                <option value="exited">🔵 Exited / Resolved</option>
+              </select>
+            </>
+          ) : (
+            <select value={alertStatusFilter} onChange={e => setAlertStatusFilter(e.target.value)} style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>
+              <option value="active">Active Only</option>
+              <option value="all">All Statuses</option>
+              <option value="cleared">Cleared / Moved</option>
+              <option value="resolved">Resolved</option>
+            </select>
+          )}
+          <input
+            placeholder="🔍 Filter plate / camera…"
+            value={plateSearch}
+            onChange={e => setPlateSearch(e.target.value)}
+            style={{ padding: '5px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, width: 150 }}
+          />
+          <button type="button" className="btn sm" onClick={onRefresh}>↻ Refresh</button>
+        </div>
+      </div>
+
+      {/* Scrollable Fixed-Height Table Body */}
+      <div className="loading-wrap">
+        <LoadingOverlay show={loading} text="Updating compliance data…" />
+        <div className="table-scroll fixed-scroll" style={{ maxHeight: 380 }}>
+          {tab === 'long_stay' && (
+            <table className="tbl">
+              <thead style={{ position: 'sticky', top: 0, background: '#fff', zIndex: 2, boxShadow: 'inset 0 -1px 0 #e2e8f0' }}>
+                <tr>
+                  <th>Plate</th>
+                  <th>Vehicle</th>
+                  <th>Stay Status</th>
+                  <th>Entry Gate &amp; Time</th>
+                  <th>Last Seen / Exit</th>
+                  <th>Total Duration</th>
+                  <th>Photo</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {lsItems.map(it => (
+                  <tr key={it.id}>
+                    <td>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span className="plate">{it.plate}</span>
+                        {it.over_2_days && (
+                          <span className="badge" style={{ background: '#fee2e2', color: '#b91c1c', fontSize: 8 }}>&gt; 2 DAYS</span>
+                        )}
+                      </div>
+                    </td>
+                    <td style={{ textTransform: 'capitalize', fontWeight: 700 }}>{it.vehicle_type}</td>
+                    <td>
+                      <span className={`badge ${it.status === 'on_site' ? 'on_site' : 'exited'}`}>
+                        {it.status === 'on_site' ? 'ON SITE' : it.status === 'exited' ? 'EXITED ✓' : String(it.status || '').toUpperCase()}
+                      </span>
+                      {it.exit_reason && <div style={{ fontSize: 9, color: '#64748b', marginTop: 2 }}>{it.exit_reason}</div>}
+                    </td>
+                    <td>
+                      <div style={{ fontWeight: 700, color: '#1e293b' }}>{it.entry_camera}</div>
+                      <small style={{ color: '#64748b', fontSize: 10 }}>{tsDate(it.entry_at)}</small>
+                    </td>
+                    <td>
+                      <div style={{ fontWeight: 700, color: '#1e293b' }}>{it.exit_camera || it.last_camera}</div>
+                      <small style={{ color: '#64748b', fontSize: 10 }}>{tsDate(it.exit_at || it.last_at)}</small>
+                    </td>
+                    <td>
+                      <b style={{ color: it.over_2_days ? '#b91c1c' : '#b45309', fontSize: 12 }}>{it.dwell_text}</b>
+                      <div style={{ fontSize: 9, color: '#64748b' }}>Limit: {formatMinsLabel(it.limit_min)}</div>
+                    </td>
+                    <td>
+                      {it.photo_url ? (
+                        <img
+                          src={`${API}${it.photo_url}`}
+                          alt={it.plate}
+                          className="thumb clickable-thumb"
+                          style={{ height: 36, width: 54, objectFit: 'cover', borderRadius: 5, cursor: 'pointer' }}
+                          onClick={() => onOpenPhoto({ id: it.entry_sighting_id, stream: it.entry_stream, plate: it.plate, ts: it.entry_at, photo_url: it.photo_url, plate_url: it.plate_url, vehicle_type: it.vehicle_type })}
+                        />
+                      ) : '—'}
+                    </td>
+                    <td>
+                      {it.status === 'on_site' ? (
+                        <button
+                          className="btn sm"
+                          style={{ fontSize: 10, padding: '4px 8px' }}
+                          onClick={() => onResolve({
+                            track_key: it.track_key,
+                            alert_type: 'long_stay',
+                            status: 'resolved',
+                            stream: it.entry_stream,
+                            camera_name: it.entry_camera,
+                            plate: it.plate,
+                            vehicle_type: it.vehicle_type,
+                            started_at: it.entry_at,
+                          })}
+                        >
+                          ✓ Mark Exited
+                        </button>
+                      ) : <span style={{ color: '#94a3b8', fontSize: 10 }}>Closed</span>}
+                    </td>
+                  </tr>
+                ))}
+                {lsItems.length === 0 && (
+                  <tr>
+                    <td colSpan={8} className="empty">
+                      No vehicles exceed the selected long-stay filter in this lookback window.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          )}
+
+          {tab === 'zone_violation' && (
+            <table className="tbl">
+              <thead style={{ position: 'sticky', top: 0, background: '#fff', zIndex: 2, boxShadow: 'inset 0 -1px 0 #e2e8f0' }}>
+                <tr>
+                  <th>Camera / Reserved Zone</th>
+                  <th>Allowed vs Parked</th>
+                  <th>Plate / Track</th>
+                  <th>Status / Email</th>
+                  <th>Parked Time</th>
+                  <th>Snapshot</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {zoneItems.map(a => {
+                  const det = a.details || {};
+                  const zName = det.zone_name || 'Reserved Zone';
+                  const allowedLbl = (det.allowed_types || []).map(x => String(x).toUpperCase()).join('/') || 'RESERVED';
+                  return (
+                    <tr key={a.id}>
+                      <td>
+                        <b>{a.camera_name}</b>
+                        <div style={{ fontSize: 10, color: '#475569', fontWeight: 700, marginTop: 2 }}>🚧 {zName}</div>
+                      </td>
+                      <td>
+                        <span className="badge" style={{ background: '#ecfdf5', color: '#047857', fontSize: 9 }}>
+                          ✓ {allowedLbl} ONLY
+                        </span>
+                        <div style={{ marginTop: 4 }}>
+                          <span className="badge err" style={{ fontSize: 9, fontWeight: 800 }}>
+                            ✕ {String(a.vehicle_type || 'car').toUpperCase()} PARKED
+                          </span>
+                        </div>
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span className="plate">{a.plate || 'UNPLATED'}</span>
+                          {det.track_id != null && (
+                            <span className="badge" style={{ background: '#e0e7ff', color: '#3730a3', fontSize: 8 }}>#T{det.track_id}</span>
+                          )}
+                        </div>
+                        <div style={{ marginTop: 3 }}>
+                          <span className="badge" style={{
+                            background: (a.plate || a.plate_url) ? '#dcfce7' : '#fef3c7',
+                            color: (a.plate || a.plate_url) ? '#166534' : '#92400e',
+                            fontSize: 8,
+                          }}>
+                            {(a.plate || a.plate_url) ? '🪪 Plate + Photo' : '📷 Car Photo Only'}
+                          </span>
+                        </div>
+                      </td>
+                      <td>
+                        <span className={`badge ${a.status === 'active' ? 'err' : 'exited'}`}>
+                          {a.status === 'active' ? 'WRONG ZONE' : String(a.status || '').toUpperCase()}
+                        </span>
+                        {det.last_email_at ? (
+                          <div
+                            title={`Emailed to ${det.last_email_to || ''} at ${tsDate(det.last_email_at)}`}
+                            style={{ fontSize: 9, color: '#0369a1', fontWeight: 700, marginTop: 3 }}
+                          >
+                            ✉️ Emailed {ts(det.last_email_at)}
+                          </div>
+                        ) : (
+                          <div style={{ fontSize: 9, color: '#94a3b8', marginTop: 3 }}>Not emailed yet</div>
+                        )}
+                      </td>
+                      <td>
+                        <b style={{ color: '#b91c1c', fontSize: 12 }}>{formatDurationSecs(det.elapsed_sec, a.measured_val)}</b>
+                        <div style={{ fontSize: 9, color: '#64748b' }}>Grace: {det.grace_sec || a.limit_val || 15}s</div>
+                        <small style={{ color: '#94a3b8', fontSize: 9 }}>{tsDate(a.started_at)}</small>
+                      </td>
+                      <td>
+                        {a.photo_url ? (
+                          <img
+                            src={`${API}${a.photo_url}`}
+                            alt={a.plate || 'Zone violation'}
+                            className="thumb clickable-thumb"
+                            style={{ height: 36, width: 54, objectFit: 'cover', borderRadius: 5, cursor: 'pointer' }}
+                            onClick={() => onOpenPhoto({
+                              id: a.id,
+                              source: 'alert',
+                              track_id: det.track_id,
+                              stream: a.stream,
+                              plate: a.plate || 'UNPLATED',
+                              ts: a.triggered_at,
+                              photo_url: a.photo_url,
+                              plate_url: a.plate_url,
+                              vehicle_type: a.vehicle_type,
+                            })}
+                          />
+                        ) : '—'}
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                          {onOpenDispatchEmail && (
+                            <button
+                              type="button"
+                              className="btn sm"
+                              style={{ fontSize: 10, padding: '4px 8px', background: '#e0f2fe', color: '#0369a1', borderColor: '#7dd3fc', fontWeight: 700 }}
+                              onClick={() => onOpenDispatchEmail(buildEmailPayload(a))}
+                            >
+                              📧 Email
+                            </button>
+                          )}
+                          {a.status === 'active' ? (
+                            <button type="button" className="btn sm" onClick={() => onResolve({ id: a.id, status: 'resolved' })}>✓ Clear</button>
+                          ) : <span style={{ color: '#94a3b8', fontSize: 10, alignSelf: 'center' }}>Closed</span>}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {zoneItems.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="empty">
+                      No reserved zone parking violations. Click Edit Camera → "🚧 Reserved Vehicle-Type Zones" to mark vehicle bays.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          )}
+
+          {tab === 'standing' && (
+            <table className="tbl">
+              <thead style={{ position: 'sticky', top: 0, background: '#fff', zIndex: 2, boxShadow: 'inset 0 -1px 0 #e2e8f0' }}>
+                <tr>
+                  <th>Camera</th>
+                  <th>Plate / Vehicle</th>
+                  <th>Status</th>
+                  <th>Standing Duration</th>
+                  <th>Started (IST)</th>
+                  <th>Snapshot</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {standingItems.map(a => (
+                  <tr key={a.id}>
+                    <td><b>{a.camera_name}</b></td>
+                    <td>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span className="plate">{a.plate || 'UNPLATED'}</span>
+                        {a.details?.track_id != null && (
+                          <span className="badge" style={{ background: '#e0e7ff', color: '#3730a3', fontSize: 8 }}>#T{a.details.track_id}</span>
+                        )}
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 2 }}>
+                        <span style={{ fontSize: 10, color: '#64748b', textTransform: 'capitalize' }}>{a.vehicle_type}</span>
+                        <span className="badge" style={{
+                          background: (a.plate || a.plate_url) ? '#dcfce7' : '#fef3c7',
+                          color: (a.plate || a.plate_url) ? '#166534' : '#92400e',
+                          fontSize: 8
+                        }}>
+                          {(a.plate || a.plate_url) ? '🪪 Plate + Photo' : '📷 Car Photo Only'}
+                        </span>
+                      </div>
+                    </td>
+                    <td>
+                      <span className={`badge ${a.status === 'active' ? 'err' : 'exited'}`}>
+                        {a.status === 'active' ? 'STILL STANDING' : String(a.status || '').toUpperCase()}
+                      </span>
+                    </td>
+                    <td>
+                      <b style={{ color: '#c2410c', fontSize: 12 }}>{formatMinsLabel(a.measured_val)}</b>
+                      <div style={{ fontSize: 9, color: '#64748b' }}>Limit: {formatMinsLabel(a.limit_val)}</div>
+                    </td>
+                    <td><small>{tsDate(a.started_at)}</small></td>
+                    <td>
+                      {a.photo_url ? (
+                        <img
+                          src={`${API}${a.photo_url}`}
+                          alt={a.plate || 'Standing vehicle'}
+                          className="thumb clickable-thumb"
+                          style={{ height: 36, width: 54, objectFit: 'cover', borderRadius: 5, cursor: 'pointer' }}
+                          onClick={() => onOpenPhoto({
+                            id: a.id,
+                            source: 'alert',
+                            track_id: a.details?.track_id,
+                            stream: a.stream,
+                            plate: a.plate || 'UNPLATED',
+                            ts: a.triggered_at,
+                            photo_url: a.photo_url,
+                            plate_url: a.plate_url,
+                            vehicle_type: a.vehicle_type
+                          })}
+                        />
+                      ) : '—'}
+                    </td>
+                    <td>
+                      <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                        {onOpenDispatchEmail && (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            style={{ fontSize: 10, padding: '4px 7px', background: '#e0f2fe', color: '#0369a1', borderColor: '#7dd3fc', fontWeight: 700 }}
+                            onClick={() => onOpenDispatchEmail(buildEmailPayload(a))}
+                          >
+                            📧
+                          </button>
+                        )}
+                        {a.status === 'active' ? (
+                          <button className="btn sm" onClick={() => onResolve({ id: a.id, status: 'resolved' })}>✓ Clear</button>
+                        ) : <span style={{ color: '#94a3b8', fontSize: 10, alignSelf: 'center' }}>Closed</span>}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+                {standingItems.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="empty">
+                      No standing vehicle alerts. Enable "⏸️ Standing in Frame" checkbox in Add/Edit Camera to monitor a camera.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          )}
+
+          {tab === 'overspeed' && (
+            <table className="tbl">
+              <thead style={{ position: 'sticky', top: 0, background: '#fff', zIndex: 2, boxShadow: 'inset 0 -1px 0 #e2e8f0' }}>
+                <tr>
+                  <th>Camera</th>
+                  <th>Plate / Vehicle</th>
+                  <th>Peak Speed</th>
+                  <th>Speed Limit</th>
+                  <th>Time (IST)</th>
+                  <th>Snapshot</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {speedItems.map(a => (
+                  <tr key={a.id}>
+                    <td><b>{a.camera_name}</b></td>
+                    <td>
+                      <span className="plate">{a.plate || 'UNPLATED'}</span>
+                      <div style={{ fontSize: 10, color: '#64748b', textTransform: 'capitalize' }}>{a.vehicle_type}</div>
+                    </td>
+                    <td>
+                      <span className="badge" style={{ background: '#fee2e2', color: '#b91c1c', fontSize: 11, fontWeight: 800 }}>
+                        🚨 {Number(a.peak_val || a.measured_val || 0).toFixed(1)} km/h
+                      </span>
+                    </td>
+                    <td><b>{Number(a.limit_val || 20).toFixed(0)} km/h</b></td>
+                    <td><small>{tsDate(a.triggered_at)}</small></td>
+                    <td>
+                      {a.photo_url ? (
+                        <img
+                          src={`${API}${a.photo_url}`}
+                          alt={a.plate || 'Overspeed'}
+                          className="thumb clickable-thumb"
+                          style={{ height: 36, width: 54, objectFit: 'cover', borderRadius: 5, cursor: 'pointer' }}
+                          onClick={() => onOpenPhoto({
+                            id: a.id,
+                            source: 'alert',
+                            stream: a.stream,
+                            plate: a.plate || 'UNPLATED',
+                            ts: a.triggered_at,
+                            photo_url: a.photo_url,
+                            plate_url: a.plate_url,
+                            vehicle_type: a.vehicle_type
+                          })}
+                        />
+                      ) : '—'}
+                    </td>
+                    <td>
+                      {a.status === 'active' ? (
+                        <button className="btn sm" onClick={() => onResolve({ id: a.id, status: 'resolved' })}>✓ Dismiss</button>
+                      ) : <span style={{ color: '#94a3b8', fontSize: 10 }}>Resolved</span>}
+                    </td>
+                  </tr>
+                ))}
+                {speedItems.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="empty">
+                      No speed limit violations recorded. Enable "🚨 Speed Limit Monitor" checkbox in Add/Edit Camera on road/driveway cameras.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -3053,6 +5189,19 @@ function App() {
   const [ambulanceData, setAmbulanceData] = useState(null);
   const [ambHours, setAmbHours] = useState('24');
   const [dispatchAmbulance, setDispatchAmbulance] = useState(null);
+  const [longStayData, setLongStayData] = useState(null);
+  const [alertsData, setAlertsData] = useState(null);
+  const [complianceTab, setComplianceTab] = useState('long_stay');
+  const [popups, setPopups] = useState([]);
+  const [popupHistory, setPopupHistory] = useState([]);
+  const [unreadPopups, setUnreadPopups] = useState(0);
+  const [soundEnabled, setSoundEnabled] = useState(() => {
+    try { return localStorage.getItem('vt_alert_sound') !== '0'; } catch { return true; }
+  });
+  const [longStayDays, setLongStayDays] = useState('30');
+  const [longStayMinFilter, setLongStayMinFilter] = useState('cam');
+  const [longStayStatus, setLongStayStatus] = useState('on_site');
+  const [compLoading, setCompLoading] = useState(true);
   const [vcLoading, setVcLoading] = useState(true);
   const [jtLoading, setJtLoading] = useState(true);
   const [ambLoading, setAmbLoading] = useState(true);
@@ -3060,7 +5209,12 @@ function App() {
   const vcReqRef = useRef(0);
   const jtReqRef = useRef(0);
   const ambReqRef = useRef(0);
+  const compReqRef = useRef(0);
+  const alReqRef = useRef(0);
+  const pollInFlightRef = useRef(false);
   const pollTickRef = useRef(0);
+  const seenPopupKeysRef = useRef(new Set());
+  const baselineReadyRef = useRef({ amb: false, alerts: false, longStay: false, mode: null });
 
   const devices = state?.devices || [];
   const rules = state?.rules;
@@ -3198,6 +5352,50 @@ function App() {
     }
   }, [ambHours]);
 
+  const fetchAlerts = useCallback(async () => {
+    const reqId = ++alReqRef.current;
+    try {
+      const alRes = await api('/alerts?hours=168&limit=500', null, 12000).catch(() => null);
+      if (alRes && reqId === alReqRef.current) setAlertsData(alRes);
+      return alRes;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const fetchCompliance = useCallback(async (showLoader = false, includeAlerts = true) => {
+    const reqId = ++compReqRef.current;
+    if (showLoader) setCompLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        days: String(longStayDays || '30'),
+        status: String(longStayStatus || 'on_site'),
+      });
+      if (longStayMinFilter && longStayMinFilter !== 'cam' && longStayMinFilter !== 'custom') {
+        qs.set('min_minutes', String(longStayMinFilter));
+      }
+      const lsPromise = api('/long-stay?' + qs.toString(), null, 20000).catch(() => null);
+      const [lsRes] = await Promise.all([
+        lsPromise,
+        includeAlerts ? fetchAlerts() : Promise.resolve(null),
+      ]);
+      if (reqId === compReqRef.current && lsRes) {
+        setLongStayData(lsRes);
+      }
+    } finally {
+      if (reqId === compReqRef.current) setCompLoading(false);
+    }
+  }, [longStayDays, longStayMinFilter, longStayStatus, fetchAlerts]);
+
+  const handleResolveAlert = useCallback(async (payload) => {
+    try {
+      await api('/alerts/resolve', payload);
+      fetchCompliance(false, true);
+    } catch (err) {
+      console.error('Resolve alert error:', err);
+    }
+  }, [fetchCompliance]);
+
   const fetchTodayKpis = useCallback(async () => {
     try {
       const [todayAn, todayVc] = await Promise.all([
@@ -3210,29 +5408,291 @@ function App() {
   }, []);
 
   const pollAll = useCallback(async (showLoaders = false, forceAll = false) => {
+    const isBgTick = !showLoaders && !forceAll;
+    if (isBgTick && typeof document !== 'undefined' && document.hidden) return;
+    if (isBgTick && pollInFlightRef.current) return;
+    if (isBgTick) pollInFlightRef.current = true;
     try {
-      const isBgTick = !showLoaders && !forceAll;
-      if (isBgTick && typeof document !== 'undefined' && document.hidden) return;
       const tick = isBgTick ? (++pollTickRef.current) : 0;
       const isJtHeavy = (timeFilter === '7d' || timeFilter === 'custom');
       const isVcHeavy = (vcRange === '7d' || vcRange === 'all' || vcRange === 'custom');
       const isAmbHeavy = (String(ambHours) === '168');
 
-      const tasks = [api('/state'), fetchTodayKpis()];
+      // Apply fast /state immediately so camera/rule edits reflect without waiting on heavy historical analytics
+      const statePromise = api('/state').then(stateData => {
+        if (stateData?.feed_mode) setFeedSource(stateData.feed_mode);
+        setState(stateData);
+        setError(null);
+        return stateData;
+      });
+
+      const tasks = [statePromise, fetchAlerts(), fetchTodayKpis()];
       if (!isBgTick || !isJtHeavy || (tick % 8 === 0)) tasks.push(fetchTrafficAndJourneys(showLoaders));
       if (!isBgTick || !isVcHeavy || (tick % 8 === 0)) tasks.push(fetchVehicleCounts(showLoaders));
       if (!isBgTick || !isAmbHeavy || (tick % 8 === 0)) tasks.push(fetchAmbulances(showLoaders));
+      if (!isBgTick || (tick % 2 === 0)) tasks.push(fetchCompliance(showLoaders, false));
 
-      const [stateData] = await Promise.all(tasks);
-      if (stateData?.feed_mode) setFeedSource(stateData.feed_mode);
-      setState(stateData);
-      setError(null);
+      await Promise.all(tasks);
     } catch (err) {
       setError(err.message);
+    } finally {
+      if (isBgTick) pollInFlightRef.current = false;
     }
-  }, [fetchTodayKpis, fetchTrafficAndJourneys, fetchVehicleCounts, fetchAmbulances, timeFilter, vcRange, ambHours]);
+  }, [fetchAlerts, fetchTodayKpis, fetchTrafficAndJourneys, fetchVehicleCounts, fetchAmbulances, fetchCompliance, timeFilter, vcRange, ambHours]);
 
   const loadState = useCallback(() => pollAll(false, true), [pollAll]);
+
+  const toggleAlertSound = useCallback(() => {
+    setSoundEnabled(prev => {
+      const next = !prev;
+      try { localStorage.setItem('vt_alert_sound', next ? '1' : '0'); } catch { }
+      if (next) playAlertChime('emergency');
+      return next;
+    });
+  }, []);
+
+  const dismissPopup = useCallback((key) => {
+    setPopups(prev => prev.filter(p => p.key !== key));
+  }, []);
+
+  const clearAllPopups = useCallback(() => {
+    setPopups([]);
+  }, []);
+
+  const enqueuePopup = useCallback((item) => {
+    const seen = seenPopupKeysRef.current;
+    if (seen.has(item.key) || (item.altKey && seen.has(item.altKey))) return;
+    seen.add(item.key);
+    if (item.altKey) seen.add(item.altKey);
+    if (seen.size > 1200) {
+      const dropList = Array.from(seen).slice(0, 300);
+      dropList.forEach(k => seen.delete(k));
+    }
+    setPopups(prev => [item, ...prev.filter(p => p.key !== item.key)].slice(0, 12));
+    setPopupHistory(prev => [item, ...prev.filter(p => p.key !== item.key)].slice(0, 40));
+    setUnreadPopups(n => n + 1);
+    if (soundEnabled) playAlertChime(item.severity);
+  }, [soundEnabled]);
+
+  const handleInspectPopup = useCallback((p) => {
+    if (p.section === 'ambulance') {
+      document.getElementById('ambulance-registry-section')?.scrollIntoView({ behavior: 'smooth' });
+      return;
+    }
+    if (p.tabTarget) setComplianceTab(p.tabTarget);
+    document.getElementById('compliance-alerts-section')?.scrollIntoView({ behavior: 'smooth' });
+  }, []);
+
+  useEffect(() => {
+    if (feedSource && baselineReadyRef.current.mode && baselineReadyRef.current.mode !== feedSource) {
+      baselineReadyRef.current = { amb: false, alerts: false, longStay: false, mode: feedSource };
+      seenPopupKeysRef.current.clear();
+    } else if (feedSource && !baselineReadyRef.current.mode) {
+      baselineReadyRef.current.mode = feedSource;
+    }
+  }, [feedSource]);
+
+  useEffect(() => {
+    const rows = ambulanceData?.ambulances;
+    if (!Array.isArray(rows)) return;
+    if (!baselineReadyRef.current.amb) {
+      rows.forEach(a => {
+        seenPopupKeysRef.current.add(`amb:${a.id}`);
+        if (a.plate) seenPopupKeysRef.current.add(`amb_p:${a.plate}:${a.first_at || ''}`);
+      });
+      baselineReadyRef.current.amb = true;
+      return;
+    }
+    const cutoff = Date.now() - 20 * 60000;
+    rows.forEach(a => {
+      if (a.status !== 'on_site') return;
+      const evTs = Number(a.entry?.at || a.first_at || 0);
+      if (evTs && evTs < cutoff) return;
+      const plateDisp = a.plate || 'Unplated Ambulance';
+      const camName = a.entry?.device || a.cameras?.[0]?.name || 'Gate Camera';
+      enqueuePopup({
+        key: `amb:${a.id}`,
+        altKey: a.plate ? `amb_p:${a.plate}:${a.first_at || ''}` : null,
+        severity: 'emergency',
+        badgeText: '🚑 AMBULANCE ENTERED',
+        badgeBg: '#e0f2fe',
+        badgeColor: '#0369a1',
+        badgeBorder: '#7dd3fc',
+        title: `${plateDisp} Entered Premises`,
+        message: `Detected on ${camName}${a.reads ? ` • ${a.reads} read(s)` : ''}`,
+        plate: a.plate || '',
+        ts: evTs || Date.now(),
+        section: 'ambulance',
+        photo_url: a.photo_url || null,
+        emailPayload: buildAmbulancePopupDispatch(a),
+        sightingModal: a.photo_url ? {
+          id: a.entry_sighting_id || a.id,
+          stream: a.entry?.stream,
+          plate: a.plate || 'UNPLATED',
+          ts: evTs || Date.now(),
+          photo_url: a.photo_url,
+          plate_url: a.plate_url || null,
+          vehicle_type: 'ambulance',
+        } : null,
+        expiresAt: Date.now() + 20000,
+      });
+    });
+  }, [ambulanceData, enqueuePopup]);
+
+  useEffect(() => {
+    const items = alertsData?.alerts;
+    if (!Array.isArray(items)) return;
+    if (!baselineReadyRef.current.alerts) {
+      const freshBootCutoff = Date.now() - 3 * 60000;
+      items.forEach(a => {
+        const trigTs = Number(a.triggered_at || a.started_at || 0);
+        const isFreshCritical = (
+          a.status === 'active'
+          && (a.alert_type === 'zone_violation' || a.alert_type === 'overspeed')
+          && (!trigTs || trigTs >= freshBootCutoff)
+        );
+        if (isFreshCritical) return;
+        const k = a.alert_type === 'long_stay' ? `ls:${a.track_key || a.plate || a.id}` : `al:${a.id}`;
+        seenPopupKeysRef.current.add(k);
+      });
+      baselineReadyRef.current.alerts = true;
+    }
+    const cutoff = Date.now() - 2 * 3600000;
+    items.forEach(a => {
+      if (a.status !== 'active') return;
+      const trigTs = Number(a.triggered_at || a.started_at || 0);
+      if (trigTs && trigTs < cutoff && a.alert_type !== 'long_stay') return;
+      const det = a.details || {};
+      const vType = String(a.vehicle_type || 'car').toUpperCase();
+      let meta;
+      if (a.alert_type === 'zone_violation') {
+        const zName = det.zone_name || 'Reserved Zone';
+        const allowedStr = (det.allowed_types || []).map(x => String(x).toUpperCase()).join('/') || 'RESERVED';
+        meta = {
+          key: `al:${a.id}`,
+          severity: 'critical',
+          badgeText: '🚧 WRONG VEHICLE PARKED',
+          badgeBg: '#fef2f2',
+          badgeColor: '#b91c1c',
+          badgeBorder: '#fca5a5',
+          title: `${vType} parked in ${zName}`,
+          message: `Allowed: ${allowedStr} ONLY • ${a.camera_name} (${formatDurationSecs(det.elapsed_sec, a.measured_val)})`,
+          tabTarget: 'zone_violation',
+          resolvePayload: { id: a.id, status: 'resolved' },
+          resolveLabel: 'Clear',
+        };
+      } else if (a.alert_type === 'overspeed') {
+        meta = {
+          key: `al:${a.id}`,
+          severity: 'critical',
+          badgeText: '🚨 SPEED VIOLATION',
+          badgeBg: '#fee2e2',
+          badgeColor: '#b91c1c',
+          badgeBorder: '#fca5a5',
+          title: `${Number(a.peak_val || a.measured_val || 0).toFixed(1)} km/h (Limit ${Number(a.limit_val || 20).toFixed(0)})`,
+          message: `${vType} speeding on ${a.camera_name}`,
+          tabTarget: 'overspeed',
+          resolvePayload: { id: a.id, status: 'resolved' },
+          resolveLabel: 'Dismiss',
+        };
+      } else if (a.alert_type === 'long_stay') {
+        meta = {
+          key: `ls:${a.track_key || a.plate || a.id}`,
+          severity: 'warning',
+          badgeText: '🕒 LONG-STAY ALERT',
+          badgeBg: '#fef3c7',
+          badgeColor: '#b45309',
+          badgeBorder: '#fcd34d',
+          title: `Campus Stay: ${formatMinsLabel(a.measured_val)}`,
+          message: `Entry: ${a.camera_name} • Limit: ${formatMinsLabel(a.limit_val)}`,
+          tabTarget: 'long_stay',
+          resolvePayload: { id: a.id, status: 'resolved' },
+          resolveLabel: 'Mark Exited',
+        };
+      } else {
+        meta = {
+          key: `al:${a.id}`,
+          severity: 'high',
+          badgeText: '⏸️ STANDING TOO LONG',
+          badgeBg: '#ffedd5',
+          badgeColor: '#c2410c',
+          badgeBorder: '#fdba74',
+          title: `${vType} Standing > ${formatMinsLabel(a.limit_val)}`,
+          message: `Stationary on ${a.camera_name} for ${formatMinsLabel(a.measured_val)}`,
+          tabTarget: 'standing',
+          resolvePayload: { id: a.id, status: 'resolved' },
+          resolveLabel: 'Clear',
+        };
+      }
+      enqueuePopup({
+        ...meta,
+        plate: a.plate || '',
+        ts: trigTs || Date.now(),
+        photo_url: a.photo_url || null,
+        emailPayload: buildViolationDispatchPayload(a, rules),
+        sightingModal: a.photo_url ? {
+          id: a.id,
+          source: 'alert',
+          track_id: det.track_id,
+          stream: a.stream,
+          plate: a.plate || 'UNPLATED',
+          ts: a.triggered_at,
+          photo_url: a.photo_url,
+          plate_url: a.plate_url,
+          vehicle_type: a.vehicle_type,
+        } : null,
+        expiresAt: Date.now() + ((a.alert_type === 'zone_violation' || a.alert_type === 'overspeed') ? 25000 : 14000),
+      });
+    });
+  }, [alertsData, rules, enqueuePopup]);
+
+  useEffect(() => {
+    const lsRows = longStayData?.items;
+    if (!Array.isArray(lsRows)) return;
+    if (!baselineReadyRef.current.longStay) {
+      lsRows.forEach(it => seenPopupKeysRef.current.add(`ls:${it.track_key || it.plate}`));
+      baselineReadyRef.current.longStay = true;
+      return;
+    }
+    lsRows.forEach(it => {
+      if (it.status !== 'on_site') return;
+      enqueuePopup({
+        key: `ls:${it.track_key || it.plate}`,
+        severity: 'warning',
+        badgeText: it.over_2_days ? '🕒 LONG-STAY (> 2 DAYS)' : '🕒 LONG-STAY ALERT',
+        badgeBg: '#fef3c7',
+        badgeColor: '#b45309',
+        badgeBorder: '#fcd34d',
+        title: `Vehicle On Site: ${it.dwell_text || formatMinsLabel(it.dwell_min)}`,
+        message: `Entry: ${it.entry_camera} • Last seen: ${it.last_camera || it.entry_camera}`,
+        plate: it.plate || '',
+        ts: it.last_at || it.entry_at || Date.now(),
+        tabTarget: 'long_stay',
+        photo_url: it.photo_url || null,
+        sightingModal: it.photo_url ? {
+          id: it.entry_sighting_id,
+          stream: it.entry_stream,
+          plate: it.plate,
+          ts: it.entry_at,
+          photo_url: it.photo_url,
+          plate_url: it.plate_url,
+          vehicle_type: it.vehicle_type,
+        } : null,
+        resolvePayload: {
+          track_key: it.track_key,
+          alert_type: 'long_stay',
+          status: 'resolved',
+          stream: it.entry_stream,
+          camera_name: it.entry_camera,
+          plate: it.plate,
+          vehicle_type: it.vehicle_type,
+          started_at: it.entry_at,
+        },
+        resolveLabel: 'Mark Exited',
+        expiresAt: Date.now() + 14000,
+      });
+    });
+  }, [longStayData, enqueuePopup]);
 
   const handleToggleFeedSource = async () => {
     const nextMode = feedSource === 'demo' ? 'live' : 'demo';
@@ -3277,6 +5737,12 @@ function App() {
     if (!ambMountRef.current) { ambMountRef.current = true; return; }
     fetchAmbulances(true);
   }, [fetchAmbulances]);
+
+  const compMountRef = useRef(false);
+  useEffect(() => {
+    if (!compMountRef.current) { compMountRef.current = true; return; }
+    if (longStayMinFilter !== 'custom') fetchCompliance(true);
+  }, [fetchCompliance, longStayMinFilter]);
 
   // Filter journeys in real-time in front of the user
   const filteredJourneys = useMemo(() => {
@@ -3452,6 +5918,15 @@ function App() {
               (Switch)
             </span>
           </button>
+          <AlertBellControl
+            history={popupHistory}
+            unreadCount={unreadPopups}
+            soundEnabled={soundEnabled}
+            onToggleSound={toggleAlertSound}
+            onOpenMenu={() => setUnreadPopups(0)}
+            onInspect={handleInspectPopup}
+            onClearHistory={() => { setPopupHistory([]); setUnreadPopups(0); }}
+          />
           <span className={`status-pill ${engine?.running ? 'live' : 'down'}`}>
             <span className="dot" />
             GPU ANPR Engine • {engine?.running ? 'ACTIVE' : 'OFFLINE'}
@@ -3472,6 +5947,18 @@ function App() {
         <BasementInKpiCard vehicleCounts={todayVehicleCounts} loading={!todayVehicleCounts} />
         <KpiCard label="UNIQUE PLATES" value={todayAnalytics?.unique_plates ?? '—'} sub="Today's unique plates" color="var(--purple)" />
         <KpiCard label="AVG DWELL TIME" value={todayAnalytics?.avg_dwell_ms ? dwell(todayAnalytics.avg_dwell_ms) : '—'} sub="Today's entry to exit" color="var(--gold)" />
+        <div
+          style={{ cursor: 'pointer' }}
+          onClick={() => document.getElementById('compliance-alerts-section')?.scrollIntoView({ behavior: 'smooth' })}
+          title="Jump to Long-Stay, Standing & Speed Compliance Alerts"
+        >
+          <KpiCard
+            label="COMPLIANCE ALERTS"
+            value={(longStayData?.summary?.on_site ?? 0) + (alertsData?.summary?.standing_active ?? 0) + (alertsData?.summary?.overspeed_active ?? 0) + (alertsData?.summary?.zone_active ?? 0)}
+            sub={`${longStayData?.summary?.over_2_days ?? 0} >2d • ${alertsData?.summary?.zone_active ?? 0} zone • ${alertsData?.summary?.standing_active ?? 0} stand`}
+            color="var(--rose)"
+          />
+        </div>
       </div>
 
       {/* ── Live Camera Grid Card with Dynamic Add/Remove & Auto-Enlarge ── */}
@@ -3540,14 +6027,17 @@ function App() {
         </div>
 
         {/* Dynamic Video Grid */}
-        <div style={{
-          display: 'grid',
-          gridTemplateColumns: gridColumns,
-          gap: 12,
-          padding: 14,
-          background: 'linear-gradient(180deg, #0f1925, #101e2e)',
-          borderRadius: '0 0 14px 14px'
-        }}>
+        <div
+          className="video-grid-scroll fixed-scroll"
+          style={{
+            display: 'grid',
+            gridTemplateColumns: gridColumns,
+            gap: 12,
+            padding: 14,
+            background: 'linear-gradient(180deg, #0f1925, #101e2e)',
+            borderRadius: '0 0 14px 14px'
+          }}
+        >
           {activeSlots.map((stream, i) => (
             <CameraSlot
               key={i + '-' + (stream || 'empty') + '-' + feedSource}
@@ -3806,9 +6296,9 @@ function App() {
             {/* Compact Scrollable Table Container */}
             <div className="loading-wrap">
               <LoadingOverlay show={jtLoading} text="Loading journeys…" />
-              <div style={{ overflowX: 'auto', maxHeight: 520, overflowY: 'auto' }}>
+              <div className="table-scroll fixed-scroll">
                 <table className="tbl">
-                  <thead style={{ position: 'sticky', top: 0, background: '#fff', zIndex: 2 }}>
+                  <thead style={{ position: 'sticky', top: 0, background: '#fff', zIndex: 2, boxShadow: 'inset 0 -1px 0 #e2e8f0' }}>
                     <tr>
                       <th>Plate</th>
                       <th>Vehicle Type</th>
@@ -3943,7 +6433,16 @@ function App() {
           <div className="card">
             <div className="head"><h3>🔧 Journey Rules</h3></div>
             <div className="body">
-              <RulesPanel rules={rules} onUpdate={loadState} />
+              <RulesPanel
+                rules={rules}
+                onUpdate={(savedRules) => {
+                  if (savedRules && !savedRules.error) {
+                    setState(prev => (prev ? { ...prev, rules: savedRules } : prev));
+                  }
+                  fetchCompliance(true);
+                  loadState();
+                }}
+              />
             </div>
           </div>
 
@@ -3976,6 +6475,26 @@ function App() {
         </div>
       </div>
 
+      {/* ── Long-Stay, Standing & Speed Compliance Section ── */}
+      <ComplianceAlertsCard
+        longStayData={longStayData}
+        alertsData={alertsData}
+        rules={rules}
+        activeTab={complianceTab}
+        setActiveTab={setComplianceTab}
+        longStayDays={longStayDays}
+        setLongStayDays={setLongStayDays}
+        longStayMinFilter={longStayMinFilter}
+        setLongStayMinFilter={setLongStayMinFilter}
+        longStayStatus={longStayStatus}
+        setLongStayStatus={setLongStayStatus}
+        loading={compLoading}
+        onRefresh={() => fetchCompliance(true)}
+        onOpenPhoto={(info) => setSelectedSightingModal(info)}
+        onOpenDispatchEmail={(payload) => setDispatchAmbulance(payload)}
+        onResolve={handleResolveAlert}
+      />
+
       {/* ── Bottom Full-Width Ambulance Registry & Email Dispatch ── */}
       <AmbulanceRegistryCard
         data={ambulanceData}
@@ -3991,7 +6510,7 @@ function App() {
       <AmbulanceEmailDispatchModal
         alertData={dispatchAmbulance}
         onClose={() => setDispatchAmbulance(null)}
-        onDispatched={() => loadState()}
+        onDispatched={() => { loadState(); fetchCompliance(false); }}
       />
       <VehicleHistoryModal
         open={!!historyScope}
@@ -4015,16 +6534,47 @@ function App() {
 
       <AddCameraModal
         open={addOpen}
+        rules={rules}
         onClose={() => setAddOpen(false)}
-        onAdd={() => loadState()}
+        onAdd={(res) => {
+          if (res?.devices) {
+            setState(prev => (prev ? { ...prev, devices: res.devices } : prev));
+          }
+          loadState();
+        }}
       />
 
       <EditCameraModal
+        key={editDevice?.stream || 'none'}
         device={editDevice}
         open={!!editDevice}
+        rules={rules}
         onClose={() => setEditDevice(null)}
-        onSave={() => { setEditDevice(null); loadState(); }}
-        onDelete={() => { setEditDevice(null); loadState(); }}
+        onSave={(res) => {
+          if (res?.devices) {
+            setState(prev => (prev ? { ...prev, devices: res.devices } : prev));
+          }
+          setEditDevice(null);
+          loadState();
+        }}
+        onDelete={(res) => {
+          if (res?.devices) {
+            setState(prev => (prev ? { ...prev, devices: res.devices } : prev));
+          }
+          setEditDevice(null);
+          loadState();
+        }}
+      />
+
+      {/* ── Live Security Alert Popups ── */}
+      <AlertPopupStack
+        popups={popups}
+        onDismiss={dismissPopup}
+        onClearAll={clearAllPopups}
+        onInspect={handleInspectPopup}
+        onOpenPhoto={(info) => setSelectedSightingModal(info)}
+        onDispatchEmail={(payload) => setDispatchAmbulance(payload)}
+        onResolve={handleResolveAlert}
       />
     </div>
   );
