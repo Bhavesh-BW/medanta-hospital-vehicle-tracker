@@ -991,6 +991,98 @@ function LoadingOverlay({ show, text = 'Loading data…' }) {
   );
 }
 
+function TablePaginator({
+  page,
+  pageSize,
+  totalItems,
+  onPageChange,
+  onPageSizeChange,
+  pageSizeOptions = [15, 25, 50, 100],
+  itemLabel = 'records',
+  extraInfo = null,
+  showWhenEmpty = false,
+}) {
+  const safeSize = Math.max(1, Number(pageSize) || 25);
+  const total = Math.max(0, Number(totalItems) || 0);
+  const totalPages = Math.max(1, Math.ceil(total / safeSize));
+  const curPage = Math.min(Math.max(1, Number(page) || 1), totalPages);
+  const startIdx = total > 0 ? (curPage - 1) * safeSize + 1 : 0;
+  const endIdx = Math.min(curPage * safeSize, total);
+
+  const pageNumbers = useMemo(() => {
+    if (totalPages <= 7) {
+      return Array.from({ length: totalPages }, (_, i) => i + 1);
+    }
+    const nums = [1];
+    const lo = Math.max(2, curPage - 1);
+    const hi = Math.min(totalPages - 1, curPage + 1);
+    if (lo > 2) nums.push('ellipsis-l');
+    for (let p = lo; p <= hi; p += 1) nums.push(p);
+    if (hi < totalPages - 1) nums.push('ellipsis-r');
+    nums.push(totalPages);
+    return nums;
+  }, [curPage, totalPages]);
+
+  if (total === 0 && !showWhenEmpty) return null;
+
+  return (
+    <div className="pagination-bar">
+      <div style={{ fontSize: 11, color: '#5d7089', fontWeight: 600 }}>
+        Showing <b>{startIdx}–{endIdx}</b> of <b>{total.toLocaleString('en-IN')}</b> {itemLabel}
+        {extraInfo && <span style={{ color: '#8ca0bc', marginLeft: 5 }}>{extraInfo}</span>}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        {onPageSizeChange && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span style={{ fontSize: 10, color: '#8ca0bc', fontWeight: 700 }}>Rows:</span>
+            <select
+              value={safeSize}
+              onChange={e => onPageSizeChange(Number(e.target.value))}
+              style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 10, fontWeight: 700, background: '#fff' }}
+            >
+              {pageSizeOptions.map(opt => (
+                <option key={opt} value={opt}>{opt >= 10000 ? 'All' : opt}</option>
+              ))}
+            </select>
+          </div>
+        )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <button
+            type="button"
+            className="page-btn"
+            disabled={curPage <= 1}
+            onClick={() => onPageChange(Math.max(1, curPage - 1))}
+          >
+            ‹ Prev
+          </button>
+          {pageNumbers.map((p, idx) => (
+            typeof p === 'number' ? (
+              <button
+                key={p}
+                type="button"
+                className={`page-btn ${p === curPage ? 'active' : ''}`}
+                onClick={() => onPageChange(p)}
+              >
+                {p}
+              </button>
+            ) : (
+              <span key={`${p}-${idx}`} style={{ fontSize: 11, color: '#94a3b8', padding: '0 3px', fontWeight: 700 }}>…</span>
+            )
+          ))}
+          <button
+            type="button"
+            className="page-btn"
+            disabled={curPage >= totalPages}
+            onClick={() => onPageChange(Math.min(totalPages, curPage + 1))}
+          >
+            Next ›
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function KpiCard({ label, value, sub, color }) {
   return (
     <div className="kpi" style={{ '--kpi': color }}>
@@ -2933,13 +3025,24 @@ function VehicleHistoryModal({ open, scope = 'main', onClose, initialData }) {
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportMsg, setExportMsg] = useState(null);
+  const [histPage, setHistPage] = useState(1);
+  const [histPageSize, setHistPageSize] = useState(15);
+  const [evPage, setEvPage] = useState(1);
+  const [evPageSize, setEvPageSize] = useState(15);
 
   useEffect(() => {
     if (!open) return;
     setDirFilter('all');
     setTypeFilter('all');
+    setHistPage(1);
+    setEvPage(1);
     setHistData(initialData || null);
   }, [open, scope]);
+
+  useEffect(() => {
+    setHistPage(1);
+    setEvPage(1);
+  }, [histRange, fromStr, toStr, granularity, dirFilter, typeFilter]);
 
   const buildQuery = useCallback((limitVal = 200, includeTypeFilter = false) => {
     let qs = `granularity=${granularity}&limit=${limitVal}`;
@@ -3004,6 +3107,10 @@ function VehicleHistoryModal({ open, scope = 'main', onClose, initialData }) {
     if (!isBasement && typeFilter !== 'all' && ev.vehicle_type !== typeFilter) return false;
     return true;
   });
+  const histSafePage = Math.min(histPage, Math.max(1, Math.ceil(historyRows.length / histPageSize)));
+  const pagedHistoryRows = historyRows.slice((histSafePage - 1) * histPageSize, histSafePage * histPageSize);
+  const evSafePage = Math.min(evPage, Math.max(1, Math.ceil(events.length / evPageSize)));
+  const pagedEvents = events.slice((evSafePage - 1) * evPageSize, evSafePage * evPageSize);
   const inModalTotal = isBasement ? (incoming.car || 0) : (incoming.total || 0);
   const outModalTotal = isBasement ? (outgoing.car || 0) : (outgoing.total || 0);
   const hasAnyRecords = inModalTotal > 0 || outModalTotal > 0 || historyRows.length > 0 || events.length > 0;
@@ -3217,7 +3324,7 @@ function VehicleHistoryModal({ open, scope = 'main', onClose, initialData }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {historyRows.map(b => {
+                    {pagedHistoryRows.map(b => {
                       const d = new Date(b.bucket);
                       const lbl = histData?.window?.granularity === 'daily'
                         ? d.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' })
@@ -3237,6 +3344,15 @@ function VehicleHistoryModal({ open, scope = 'main', onClose, initialData }) {
                     })}
                   </tbody>
                 </table>
+                <TablePaginator
+                  page={histSafePage}
+                  pageSize={histPageSize}
+                  totalItems={historyRows.length}
+                  onPageChange={setHistPage}
+                  onPageSizeChange={sz => { setHistPage(1); setHistPageSize(sz); }}
+                  pageSizeOptions={[10, 15, 25, 50]}
+                  itemLabel="periods"
+                />
               </div>
             ) : (
               <div className="empty" style={{ border: '1px solid #eef2f7', borderRadius: 8 }}>
@@ -3251,7 +3367,7 @@ function VehicleHistoryModal({ open, scope = 'main', onClose, initialData }) {
               Recent Tracked Gate Events ({events.length})
             </h4>
             {events.length > 0 ? (
-              <div className="fixed-scroll" style={{ maxHeight: 220, overflowY: 'auto', border: '1px solid #eef2f7', borderRadius: 8 }}>
+              <div className="fixed-scroll" style={{ maxHeight: 280, overflowY: 'auto', border: '1px solid #eef2f7', borderRadius: 8 }}>
                 <table className="vc-matrix" style={{ marginTop: 0 }}>
                   <thead style={{ position: 'sticky', top: 0, background: '#f8fafd' }}>
                     <tr>
@@ -3264,7 +3380,7 @@ function VehicleHistoryModal({ open, scope = 'main', onClose, initialData }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {events.map(ev => {
+                    {pagedEvents.map(ev => {
                       const extraCams = (ev.merged_cameras && ev.merged_cameras.length > 1) ? ev.merged_cameras.length - 1 : 0;
                       const dm = getDirectionMeta(ev.direction);
                       return (
@@ -3294,6 +3410,15 @@ function VehicleHistoryModal({ open, scope = 'main', onClose, initialData }) {
                     })}
                   </tbody>
                 </table>
+                <TablePaginator
+                  page={evSafePage}
+                  pageSize={evPageSize}
+                  totalItems={events.length}
+                  onPageChange={setEvPage}
+                  onPageSizeChange={sz => { setEvPage(1); setEvPageSize(sz); }}
+                  pageSizeOptions={[10, 15, 25, 50]}
+                  itemLabel="events"
+                />
               </div>
             ) : (
               <div className="empty" style={{ border: '1px solid #eef2f7', borderRadius: 8 }}>No tracked events matching filter.</div>
@@ -3624,6 +3749,8 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
 function AmbulanceRegistryCard({ data, rangeHours, setRangeHours, onRefresh, onOpenSightingPhoto, onOpenDispatch, loading = false }) {
   const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'on_site' | 'exited'
   const [searchText, setSearchText] = useState('');
+  const [pageSize, setPageSize] = useState(25);
+  const [currentPage, setCurrentPage] = useState(1);
 
   const rows = data?.ambulances || [];
   const summary = data?.summary || { total: 0, on_site: 0, exited: 0, plated: 0, unplated: 0, dispatched: 0 };
@@ -3640,6 +3767,16 @@ function AmbulanceRegistryCard({ data, rangeHours, setRangeHours, onRefresh, onO
       return true;
     });
   }, [rows, statusFilter, searchText]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [statusFilter, searchText, rangeHours, pageSize]);
+
+  const ambSafePage = Math.min(currentPage, Math.max(1, Math.ceil(filtered.length / pageSize)));
+  const paginatedAmbulances = useMemo(() => {
+    const start = (ambSafePage - 1) * pageSize;
+    return filtered.slice(start, start + pageSize);
+  }, [filtered, ambSafePage, pageSize]);
 
   const buildDispatchPayload = (amb) => {
     const isOnSite = amb.status === 'on_site';
@@ -3782,7 +3919,7 @@ function AmbulanceRegistryCard({ data, rangeHours, setRangeHours, onRefresh, onO
             </tr>
           </thead>
           <tbody>
-            {filtered.map(amb => {
+            {paginatedAmbulances.map(amb => {
               const isOnSite = amb.status === 'on_site';
               const plateStr = amb.plate || 'PLATE NOT READ';
               return (
@@ -3807,7 +3944,7 @@ function AmbulanceRegistryCard({ data, rangeHours, setRangeHours, onRefresh, onO
                         title={amb.photo_url ? 'Click to view ambulance capture' : 'No snapshot'}
                       >
                         {amb.photo_url ? (
-                          <img src={`${API}${amb.photo_url}`} alt={plateStr} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                          <img loading="lazy" src={`${API}${amb.photo_url}`} alt={plateStr} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                         ) : (
                           <span style={{ fontSize: 17 }}>🚑</span>
                         )}
@@ -3948,6 +4085,15 @@ function AmbulanceRegistryCard({ data, rangeHours, setRangeHours, onRefresh, onO
           </tbody>
         </table>
         </div>
+        <TablePaginator
+          page={ambSafePage}
+          pageSize={pageSize}
+          totalItems={filtered.length}
+          onPageChange={setCurrentPage}
+          onPageSizeChange={sz => { setCurrentPage(1); setPageSize(sz); }}
+          itemLabel="ambulances"
+          extraInfo={filtered.length !== rows.length ? `(filtered from ${rows.length} total)` : null}
+        />
       </div>
     </div>
   );
@@ -4678,6 +4824,12 @@ function ComplianceAlertsCard({
   setLongStayMinFilter,
   longStayStatus,
   setLongStayStatus,
+  longStayPage = 1,
+  setLongStayPage,
+  longStayPageSize = 25,
+  setLongStayPageSize,
+  longStaySearch = '',
+  onLongStaySearchChange,
   crowdStreamFilter,
   setCrowdStreamFilter,
   loading = false,
@@ -4691,16 +4843,47 @@ function ComplianceAlertsCard({
   const [localTab, setLocalTab] = useState('long_stay'); // 'long_stay' | 'zone_violation' | 'standing' | 'overspeed' | 'overcrowding'
   const tab = activeTab || localTab;
   const setTab = setActiveTab || setLocalTab;
-  const [plateSearch, setPlateSearch] = useState('');
+  const [plateSearch, setPlateSearch] = useState(longStaySearch || '');
   const [customMinInput, setCustomMinInput] = useState('2880');
   const [alertStatusFilter, setAlertStatusFilter] = useState('active');
+  const [alertTabPages, setAlertTabPages] = useState({
+    zone_violation: 1,
+    standing: 1,
+    overspeed: 1,
+    overcrowding: 1,
+  });
+  const [alertPageSize, setAlertPageSize] = useState(25);
+  const [exportingTab, setExportingTab] = useState(false);
+
+  const lastSentSearchRef = useRef(String(longStaySearch || '').trim());
+  useEffect(() => {
+    if (!onLongStaySearchChange) return;
+    const trimmed = plateSearch.trim();
+    if (trimmed === lastSentSearchRef.current) return;
+    const delay = trimmed ? 300 : 0;
+    const tid = setTimeout(() => {
+      lastSentSearchRef.current = trimmed;
+      onLongStaySearchChange(trimmed);
+    }, delay);
+    return () => clearTimeout(tid);
+  }, [plateSearch, onLongStaySearchChange]);
+
+  useEffect(() => {
+    setAlertTabPages({
+      zone_violation: 1,
+      standing: 1,
+      overspeed: 1,
+      overcrowding: 1,
+    });
+  }, [alertStatusFilter, plateSearch, crowdStreamFilter, alertPageSize]);
 
   const lsItems = useMemo(() => {
     const raw = longStayData?.items || [];
+    if (onLongStaySearchChange) return raw;
     const q = plateSearch.trim().toUpperCase();
     if (!q) return raw;
     return raw.filter(it => (it.plate || '').includes(q) || (it.entry_camera || '').toLowerCase().includes(q.toLowerCase()));
-  }, [longStayData, plateSearch]);
+  }, [longStayData, plateSearch, onLongStaySearchChange]);
 
   const standingItems = useMemo(() => {
     const raw = (alertsData?.alerts || []).filter(a => a.alert_type === 'standing');
@@ -4754,20 +4937,66 @@ function ComplianceAlertsCard({
   }, [overcrowdingData, crowdStreamFilter, alertStatusFilter, plateSearch]);
 
   const lsSummary = longStayData?.summary || {};
+  const lsPagination = longStayData?.pagination || {};
+  const lsTotalCount = lsPagination.total ?? lsSummary.total ?? lsItems.length;
   const zoneActiveCnt = (alertsData?.alerts || []).filter(a => a.alert_type === 'zone_violation' && a.status === 'active').length;
   const standActiveCnt = (alertsData?.alerts || []).filter(a => a.alert_type === 'standing' && a.status === 'active').length;
   const speedActiveCnt = (alertsData?.alerts || []).filter(a => a.alert_type === 'overspeed' && a.status === 'active').length;
   const crowdActiveCnt = overcrowdingData?.active_count ?? (overcrowdingData?.events || []).filter(e => e.status === 'active').length;
   const crowdCameras = useMemo(() => (devices || []).filter(d => d.crowd_detection), [devices]);
 
+  const zoneSafePage = Math.min(alertTabPages.zone_violation || 1, Math.max(1, Math.ceil(zoneItems.length / alertPageSize)));
+  const standSafePage = Math.min(alertTabPages.standing || 1, Math.max(1, Math.ceil(standingItems.length / alertPageSize)));
+  const speedSafePage = Math.min(alertTabPages.overspeed || 1, Math.max(1, Math.ceil(speedItems.length / alertPageSize)));
+  const crowdSafePage = Math.min(alertTabPages.overcrowding || 1, Math.max(1, Math.ceil(crowdItems.length / alertPageSize)));
+
+  const pagedZoneItems = useMemo(
+    () => zoneItems.slice((zoneSafePage - 1) * alertPageSize, zoneSafePage * alertPageSize),
+    [zoneItems, zoneSafePage, alertPageSize]
+  );
+  const pagedStandingItems = useMemo(
+    () => standingItems.slice((standSafePage - 1) * alertPageSize, standSafePage * alertPageSize),
+    [standingItems, standSafePage, alertPageSize]
+  );
+  const pagedSpeedItems = useMemo(
+    () => speedItems.slice((speedSafePage - 1) * alertPageSize, speedSafePage * alertPageSize),
+    [speedItems, speedSafePage, alertPageSize]
+  );
+  const pagedCrowdItems = useMemo(
+    () => crowdItems.slice((crowdSafePage - 1) * alertPageSize, crowdSafePage * alertPageSize),
+    [crowdItems, crowdSafePage, alertPageSize]
+  );
+
   const buildEmailPayload = (a) => buildViolationDispatchPayload(a, rules);
 
-  const handleExportTabExcel = () => {
+  const handleExportTabExcel = async () => {
     let rows = [];
     let sheetName = 'Compliance';
     if (tab === 'long_stay') {
+      let exportSource = lsItems;
+      if (lsTotalCount > lsItems.length) {
+        setExportingTab(true);
+        try {
+          const eqs = new URLSearchParams({
+            days: String(longStayDays || '30'),
+            status: String(longStayStatus || 'on_site'),
+            limit: '20000',
+            offset: '0',
+          });
+          if (longStayMinFilter && longStayMinFilter !== 'cam' && longStayMinFilter !== 'custom') {
+            eqs.set('min_minutes', String(longStayMinFilter));
+          }
+          if (plateSearch.trim()) {
+            eqs.set('q', plateSearch.trim());
+          }
+          const fullRes = await api('/long-stay?' + eqs.toString(), null, 30000).catch(() => null);
+          if (Array.isArray(fullRes?.items)) exportSource = fullRes.items;
+        } finally {
+          setExportingTab(false);
+        }
+      }
       sheetName = 'Long Stay Vehicles';
-      rows = lsItems.map((it, idx) => ({
+      rows = exportSource.map((it, idx) => ({
         'S.No': idx + 1,
         'Plate': it.plate,
         'Vehicle Type': String(it.vehicle_type || 'car').toUpperCase(),
@@ -4891,8 +5120,8 @@ function ComplianceAlertsCard({
           <span className="badge" style={{ background: crowdActiveCnt > 0 ? '#fee2e2' : '#f1f5f9', color: crowdActiveCnt > 0 ? '#b91c1c' : '#475569', fontSize: 10, fontWeight: 800 }}>
             🚦 {crowdActiveCnt} Overcrowding
           </span>
-          <button className="btn sm" onClick={handleExportTabExcel} style={{ background: '#17835c', color: '#fff', borderColor: '#17835c', fontWeight: 700 }}>
-            📥 Download Excel
+          <button className="btn sm" disabled={exportingTab} onClick={handleExportTabExcel} style={{ background: '#17835c', color: '#fff', borderColor: '#17835c', fontWeight: 700, opacity: exportingTab ? 0.7 : 1 }}>
+            {exportingTab ? '⏳ Exporting…' : '📥 Download Excel'}
           </button>
         </div>
       </div>
@@ -4904,7 +5133,7 @@ function ComplianceAlertsCard({
       }}>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
           <button type="button" className={`vc-range-btn ${tab === 'long_stay' ? 'active' : ''}`} onClick={() => setTab('long_stay')}>
-            🕒 Campus Long-Stay ({lsItems.length})
+            🕒 Campus Long-Stay ({lsTotalCount})
           </button>
           <button type="button" className={`vc-range-btn ${tab === 'zone_violation' ? 'active' : ''}`} onClick={() => setTab('zone_violation')}>
             🚧 Reserved Zone Alerts ({zoneItems.length})
@@ -4953,7 +5182,7 @@ function ComplianceAlertsCard({
                     onChange={e => setCustomMinInput(e.target.value)}
                     style={{ width: 72, padding: '4px 6px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11 }}
                   />
-                  <button type="button" className="btn sm" onClick={() => setLongStayMinFilter(String(Math.max(5, Number(customMinInput) || 60)))}>
+                  <button type="button" className="btn sm" onClick={() => { if (setLongStayPage) setLongStayPage(1); setLongStayMinFilter(String(Math.max(5, Number(customMinInput) || 60))); }}>
                     Apply
                   </button>
                 </div>
@@ -5061,6 +5290,7 @@ function ComplianceAlertsCard({
                     <td>
                       {it.photo_url ? (
                         <img
+                          loading="lazy"
                           src={`${API}${it.photo_url}`}
                           alt={it.plate}
                           className="thumb clickable-thumb"
@@ -5116,7 +5346,7 @@ function ComplianceAlertsCard({
                 </tr>
               </thead>
               <tbody>
-                {zoneItems.map(a => {
+                {pagedZoneItems.map(a => {
                   const det = a.details || {};
                   const zName = det.zone_name || 'Reserved Zone';
                   const allowedLbl = (det.allowed_types || []).map(x => String(x).toUpperCase()).join('/') || 'RESERVED';
@@ -5176,6 +5406,7 @@ function ComplianceAlertsCard({
                       <td>
                         {a.photo_url ? (
                           <img
+                            loading="lazy"
                             src={`${API}${a.photo_url}`}
                             alt={a.plate || 'Zone violation'}
                             className="thumb clickable-thumb"
@@ -5239,7 +5470,7 @@ function ComplianceAlertsCard({
                 </tr>
               </thead>
               <tbody>
-                {standingItems.map(a => (
+                {pagedStandingItems.map(a => (
                   <tr key={a.id}>
                     <td><b>{a.camera_name}</b></td>
                     <td>
@@ -5273,6 +5504,7 @@ function ComplianceAlertsCard({
                     <td>
                       {a.photo_url ? (
                         <img
+                          loading="lazy"
                           src={`${API}${a.photo_url}`}
                           alt={a.plate || 'Standing vehicle'}
                           className="thumb clickable-thumb"
@@ -5335,7 +5567,7 @@ function ComplianceAlertsCard({
                 </tr>
               </thead>
               <tbody>
-                {speedItems.map(a => (
+                {pagedSpeedItems.map(a => (
                   <tr key={a.id}>
                     <td><b>{a.camera_name}</b></td>
                     <td>
@@ -5352,6 +5584,7 @@ function ComplianceAlertsCard({
                     <td>
                       {a.photo_url ? (
                         <img
+                          loading="lazy"
                           src={`${API}${a.photo_url}`}
                           alt={a.plate || 'Overspeed'}
                           className="thumb clickable-thumb"
@@ -5400,7 +5633,7 @@ function ComplianceAlertsCard({
                 </tr>
               </thead>
               <tbody>
-                {crowdItems.map(ev => {
+                {pagedCrowdItems.map(ev => {
                   const isActive = ev.status === 'active';
                   const bd = ev.breakdown || {};
                   const shownCount = Math.max(ev.peak_count || 0, ev.vehicle_count || 0);
@@ -5452,6 +5685,7 @@ function ComplianceAlertsCard({
                       <td>
                         {ev.photo_url ? (
                           <img
+                            loading="lazy"
                             src={`${API}${ev.photo_url}`}
                             alt="Overcrowding snapshot"
                             className="thumb clickable-thumb"
@@ -5501,6 +5735,25 @@ function ComplianceAlertsCard({
             </table>
           )}
         </div>
+        {(() => {
+          const tabMeta = {
+            long_stay: { page: longStayPage, pageSize: longStayPageSize, total: lsTotalCount, onPage: p => setLongStayPage && setLongStayPage(p), onSize: setLongStayPageSize || undefined, label: 'long-stay vehicles' },
+            zone_violation: { page: zoneSafePage, pageSize: alertPageSize, total: zoneItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, zone_violation: p })), onSize: sz => setAlertPageSize(sz), label: 'zone alerts' },
+            standing: { page: standSafePage, pageSize: alertPageSize, total: standingItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, standing: p })), onSize: sz => setAlertPageSize(sz), label: 'standing alerts' },
+            overspeed: { page: speedSafePage, pageSize: alertPageSize, total: speedItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, overspeed: p })), onSize: sz => setAlertPageSize(sz), label: 'speed violations' },
+            overcrowding: { page: crowdSafePage, pageSize: alertPageSize, total: crowdItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, overcrowding: p })), onSize: sz => setAlertPageSize(sz), label: 'overcrowding events' },
+          }[tab];
+          return tabMeta ? (
+            <TablePaginator
+              page={tabMeta.page}
+              pageSize={tabMeta.pageSize}
+              totalItems={tabMeta.total}
+              onPageChange={tabMeta.onPage}
+              onPageSizeChange={tabMeta.onSize}
+              itemLabel={tabMeta.label}
+            />
+          ) : null;
+        })()}
       </div>
     </div>
   );
@@ -5686,6 +5939,14 @@ function App() {
   const [longStayDays, setLongStayDays] = useState('30');
   const [longStayMinFilter, setLongStayMinFilter] = useState('cam');
   const [longStayStatus, setLongStayStatus] = useState('on_site');
+  const [longStayPage, setLongStayPage] = useState(1);
+  const [longStayPageSize, setLongStayPageSize] = useState(25);
+  const [longStaySearch, setLongStaySearch] = useState('');
+  const handleSetLongStayDays = useCallback((v) => { setLongStayPage(1); setLongStayDays(v); }, []);
+  const handleSetLongStayMinFilter = useCallback((v) => { if (v !== 'custom') setLongStayPage(1); setLongStayMinFilter(v); }, []);
+  const handleSetLongStayStatus = useCallback((v) => { setLongStayPage(1); setLongStayStatus(v); }, []);
+  const handleSetLongStayPageSize = useCallback((sz) => { setLongStayPage(1); setLongStayPageSize(sz); }, []);
+  const handleSetLongStaySearch = useCallback((q) => { setLongStayPage(1); setLongStaySearch(q); }, []);
   const [compLoading, setCompLoading] = useState(true);
   const [vcLoading, setVcLoading] = useState(true);
   const [jtLoading, setJtLoading] = useState(true);
@@ -5868,9 +6129,14 @@ function App() {
       const qs = new URLSearchParams({
         days: String(longStayDays || '30'),
         status: String(longStayStatus || 'on_site'),
+        page: String(longStayPage || 1),
+        limit: String(longStayPageSize || 25),
       });
       if (longStayMinFilter && longStayMinFilter !== 'cam' && longStayMinFilter !== 'custom') {
         qs.set('min_minutes', String(longStayMinFilter));
+      }
+      if (longStaySearch && longStaySearch.trim()) {
+        qs.set('q', longStaySearch.trim());
       }
       const lsPromise = api('/long-stay?' + qs.toString(), null, 20000).catch(() => null);
       const [lsRes] = await Promise.all([
@@ -5883,7 +6149,14 @@ function App() {
     } finally {
       if (reqId === compReqRef.current) setCompLoading(false);
     }
-  }, [longStayDays, longStayMinFilter, longStayStatus, fetchAlerts]);
+  }, [longStayDays, longStayMinFilter, longStayStatus, longStayPage, longStayPageSize, longStaySearch, fetchAlerts]);
+
+  useEffect(() => {
+    const maxP = longStayData?.pagination?.total_pages;
+    if (maxP && longStayPage > maxP) {
+      setLongStayPage(Math.max(1, maxP));
+    }
+  }, [longStayData, longStayPage]);
 
   const handleResolveAlert = useCallback(async (payload) => {
     try {
@@ -6234,7 +6507,7 @@ function App() {
   const compMountRef = useRef(false);
   useEffect(() => {
     if (!compMountRef.current) { compMountRef.current = true; return; }
-    if (longStayMinFilter !== 'custom') fetchCompliance(true);
+    if (longStayMinFilter !== 'custom') fetchCompliance(true, false);
   }, [fetchCompliance, longStayMinFilter]);
 
   const crowdMountRef = useRef(false);
@@ -6839,52 +7112,17 @@ function App() {
             </div>
 
             {/* Pagination Controls */}
-            <div className="pagination-bar">
-              <div style={{ fontSize: 11, color: '#5d7089', fontWeight: 600 }}>
-                Showing {filteredJourneys.length > 0 ? (currentPage - 1) * pageSize + 1 : 0}–{Math.min(currentPage * pageSize, filteredJourneys.length)} of {filteredJourneys.length} journeys
-                {filteredJourneys.length !== journeyData.length && (
-                  <span style={{ color: '#8ca0bc', marginLeft: 4 }}>
-                    (filtered from {journeyData.length} total)
-                  </span>
-                )}
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <span style={{ fontSize: 10, color: '#8ca0bc', fontWeight: 700 }}>Rows:</span>
-                  <select
-                    value={pageSize}
-                    onChange={e => setPageSize(Number(e.target.value))}
-                    style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 10, fontWeight: 700 }}
-                  >
-                    <option value={15}>15</option>
-                    <option value={25}>25</option>
-                    <option value={50}>50</option>
-                    <option value={100}>100</option>
-                  </select>
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                  <button
-                    className="page-btn"
-                    disabled={currentPage <= 1}
-                    onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
-                  >
-                    ‹ Prev
-                  </button>
-                  <span style={{ fontSize: 11, fontWeight: 700, padding: '0 6px', color: '#37465e' }}>
-                    {currentPage} / {totalPages}
-                  </span>
-                  <button
-                    className="page-btn"
-                    disabled={currentPage >= totalPages}
-                    onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
-                  >
-                    Next ›
-                  </button>
-                </div>
-              </div>
-            </div>
+            <TablePaginator
+              page={currentPage}
+              pageSize={pageSize}
+              totalItems={filteredJourneys.length}
+              onPageChange={setCurrentPage}
+              onPageSizeChange={setPageSize}
+              pageSizeOptions={[15, 25, 50, 100]}
+              itemLabel="journeys"
+              extraInfo={filteredJourneys.length !== journeyData.length ? `(filtered from ${journeyData.length} total)` : null}
+              showWhenEmpty
+            />
           </div>
 
           {/* ── Inflow Volume Timeline Card ── */}
@@ -6990,11 +7228,17 @@ function App() {
         activeTab={complianceTab}
         setActiveTab={setComplianceTab}
         longStayDays={longStayDays}
-        setLongStayDays={setLongStayDays}
+        setLongStayDays={handleSetLongStayDays}
         longStayMinFilter={longStayMinFilter}
-        setLongStayMinFilter={setLongStayMinFilter}
+        setLongStayMinFilter={handleSetLongStayMinFilter}
         longStayStatus={longStayStatus}
-        setLongStayStatus={setLongStayStatus}
+        setLongStayStatus={handleSetLongStayStatus}
+        longStayPage={longStayPage}
+        setLongStayPage={setLongStayPage}
+        longStayPageSize={longStayPageSize}
+        setLongStayPageSize={handleSetLongStayPageSize}
+        longStaySearch={longStaySearch}
+        onLongStaySearchChange={handleSetLongStaySearch}
         crowdStreamFilter={crowdStreamFilter}
         setCrowdStreamFilter={setCrowdStreamFilter}
         loading={compLoading || crowdLoading}

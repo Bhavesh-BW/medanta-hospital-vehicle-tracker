@@ -3704,7 +3704,8 @@ def _compute_long_stay_sessions(store, lookback_days=30):
     return compact
 
 def build_long_stay_vehicles(store, lookback_days=30, min_minutes=None, scope='all', status_filter='all',
-                             vtype_filter='all', plate_filter=None, limit=500, fresh=False, sort_by='dwell'):
+                             vtype_filter='all', plate_filter=None, search_q=None, limit=500, offset=0,
+                             fresh=False, sort_by='dwell'):
     """Build multi-hour & multi-day (up to 30+ days) long-stay list automatically across every camera."""
     now_ms = int(time.time() * 1000)
     days = min(30.0, max(0.04, float(lookback_days or 30.0)))
@@ -3728,6 +3729,16 @@ def build_long_stay_vehicles(store, lookback_days=30, min_minutes=None, scope='a
     norm_filter = _CLEAN_PLATE_RE.sub('', plate_filter.strip().upper()) if plate_filter else None
     conf_filter = norm_filter.translate(_VC_CONFUSABLE) if norm_filter else None
     norm_vt = normalize_vehicle_type(vtype_filter) if (vtype_filter and vtype_filter != 'all') else None
+    q_raw = str(search_q or '').strip()
+    q_lower = q_raw.lower()
+    q_norm = _CLEAN_PLATE_RE.sub('', q_raw.upper()) if q_raw else ''
+    q_conf = q_norm.translate(_VC_CONFUSABLE) if q_norm else ''
+
+    sum_total = 0
+    sum_on_site = 0
+    sum_over_2_days = 0
+    sum_exited = 0
+    sum_resolved = 0
 
     out = []
     for sess in base_sessions:
@@ -3752,12 +3763,34 @@ def build_long_stay_vehicles(store, lookback_days=30, min_minutes=None, scope='a
             continue
         if status_filter == 'exited' and st_cur not in ('exited', 'auto_closed', 'resolved'):
             continue
+
+        is_over_2d = stay_ms >= 2 * 86400000
+        sum_total += 1
+        if st_cur == 'on_site':
+            sum_on_site += 1
+        if is_over_2d:
+            sum_over_2_days += 1
+        if st_cur == 'exited':
+            sum_exited += 1
+        if st_cur in ('resolved', 'auto_closed'):
+            sum_resolved += 1
+
         entry_r = sess['entry_read'] or {}
         exit_r = sess['exit_read'] or {}
         last_r = sess['last_read'] or {}
         entry_dev = devices.get(sess['entry_stream'], {})
         last_dev = devices.get(sess['last_stream'], {})
         exit_dev = devices.get(exit_r.get('stream', ''), {}) if exit_r else {}
+        entry_cam_name = entry_dev.get('name', sess['entry_stream'])
+        last_cam_name = last_dev.get('name', sess['last_stream'])
+        exit_cam_name = exit_dev.get('name') if exit_r else None
+
+        if q_lower:
+            cam_blob = f"{entry_cam_name} {last_cam_name} {exit_cam_name or ''} {sess['entry_stream']} {sess['last_stream']}".lower()
+            plate_hit = (q_norm and _matches_plate_filter(sess['plates'], plate, q_norm, q_conf)) or (q_lower in str(plate or '').lower())
+            if not (plate_hit or q_lower in cam_blob):
+                continue
+
         cams = [devices.get(st, {}).get('name', st) for st in sess['cam_order']]
         out.append({
             'id': sess['track_key'],
@@ -3768,18 +3801,18 @@ def build_long_stay_vehicles(store, lookback_days=30, min_minutes=None, scope='a
             'exit_confirmed': st_cur == 'exited',
             'exit_reason': exit_reason or ('Still on premises (no exit gate seen)' if st_cur == 'on_site' else ''),
             'entry_stream': sess['entry_stream'],
-            'entry_camera': entry_dev.get('name', sess['entry_stream']),
+            'entry_camera': entry_cam_name,
             'entry_at': sess['entry_ts'],
             'last_stream': sess['last_stream'],
-            'last_camera': last_dev.get('name', sess['last_stream']),
+            'last_camera': last_cam_name,
             'last_at': sess['last_ts'],
-            'exit_camera': exit_dev.get('name') if exit_r else None,
+            'exit_camera': exit_cam_name,
             'exit_at': exit_r.get('ts') if exit_r else None,
             'dwell_ms': stay_ms,
             'dwell_min': stay_min,
             'dwell_text': format_duration_human(stay_ms),
             'limit_min': effective_limit_min,
-            'over_2_days': stay_ms >= 2 * 86400000,
+            'over_2_days': is_over_2d,
             'reads': sess['reads_count'],
             'cameras_path': cams,
             'photo_url': exit_r.get('photo_url') or last_r.get('photo_url') or entry_r.get('photo_url'),
@@ -3792,17 +3825,30 @@ def build_long_stay_vehicles(store, lookback_days=30, min_minutes=None, scope='a
         out.sort(key=lambda x: (0 if x['status'] == 'on_site' else 1, -x['breach_at'], -x['last_at']))
     else:
         out.sort(key=lambda x: (0 if x['status'] == 'on_site' else 1, -x['dwell_ms']))
+    eff_limit = max(1, min(20000, int(limit or 500)))
+    eff_offset = max(0, int(offset or 0))
+    total_filtered = len(out)
+    page_items = out[eff_offset:eff_offset + eff_limit]
     return {
-        'items': out[:max(1, int(limit))],
+        'items': page_items,
         'summary': {
-            'total': len(out),
-            'on_site': sum(1 for x in out if x['status'] == 'on_site'),
-            'over_2_days': sum(1 for x in out if x['over_2_days']),
-            'exited': sum(1 for x in out if x['status'] == 'exited'),
-            'resolved': sum(1 for x in out if x['status'] in ('resolved', 'auto_closed')),
+            'total': sum_total,
+            'filtered_total': total_filtered,
+            'on_site': sum_on_site,
+            'over_2_days': sum_over_2_days,
+            'exited': sum_exited,
+            'resolved': sum_resolved,
             'limit_min_default': global_limit_min,
             'auto_all_cameras': True,
-        }
+        },
+        'pagination': {
+            'offset': eff_offset,
+            'limit': eff_limit,
+            'page': (eff_offset // eff_limit) + 1,
+            'total': total_filtered,
+            'total_pages': max(1, (total_filtered + eff_limit - 1) // eff_limit),
+            'returned': len(page_items),
+        },
     }
 
 def build_violation_email_html(subject, alert_type, title, summary, metadata=None, has_plate_crop=False, has_vehicle_photo=False):
@@ -6425,6 +6471,22 @@ class Handler(BaseHTTPRequestHandler):
                 status_q = query.get('status', ['all'])[0]
                 vtype_q = query.get('vtype', ['all'])[0]
                 plate_q = query.get('plate', [None])[0]
+                search_q = query.get('q', [None])[0]
+                try:
+                    limit_q = min(20000, max(1, int(query.get('limit', ['500'])[0] or 500)))
+                except (TypeError, ValueError):
+                    limit_q = 500
+                offset_raw = query.get('offset', [None])[0]
+                page_raw = query.get('page', [None])[0]
+                try:
+                    if offset_raw not in (None, ''):
+                        offset_q = max(0, int(offset_raw))
+                    elif page_raw not in (None, ''):
+                        offset_q = max(0, (max(1, int(page_raw)) - 1) * limit_q)
+                    else:
+                        offset_q = 0
+                except (TypeError, ValueError):
+                    offset_q = 0
                 fresh_q = query.get('fresh', ['0'])[0] == '1'
                 res = build_long_stay_vehicles(
                     self.store,
@@ -6433,6 +6495,9 @@ class Handler(BaseHTTPRequestHandler):
                     status_filter=status_q,
                     vtype_filter=vtype_q,
                     plate_filter=plate_q,
+                    search_q=search_q,
+                    limit=limit_q,
+                    offset=offset_q,
                     fresh=fresh_q,
                 )
                 return self.send_json(200, res)
