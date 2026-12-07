@@ -787,6 +787,11 @@ function CameraComplianceFields({
   const defStand = rules?.standing_limit_min ?? 10;
   const defSpeed = rules?.speed_limit_kmh ?? 20;
   const rzList = useMemo(() => parseReservedZonesSafe(reservedZones), [reservedZones]);
+  const rzActive = rzList.some(z => z.enabled !== false);
+  const [rzExpanded, setRzExpanded] = useState(rzActive);
+  useEffect(() => {
+    setRzExpanded(rzActive);
+  }, [stream, rzActive]);
 
   return (
     <div style={{ padding: '10px 12px', background: '#f8fafd', border: '1px solid #dbe4f0', borderRadius: 8, marginBottom: 12, display: 'grid', gap: 10 }}>
@@ -856,36 +861,52 @@ function CameraComplianceFields({
       </div>
 
       {/* 3. Reserved Vehicle-Type Parking Zones */}
-      <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7, display: 'grid', gap: 6 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-          <span style={{ fontSize: 11, fontWeight: 700, color: '#1e293b' }}>
+      <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
+        <label className="check" style={{ paddingBottom: rzExpanded ? 6 : 0 }}>
+          <input
+            type="checkbox"
+            checked={rzExpanded}
+            onChange={e => {
+              const checked = e.target.checked;
+              setRzExpanded(checked);
+              if (setReservedZones && rzList.length > 0) {
+                setReservedZones(rzList.map(z => ({ ...z, enabled: checked })));
+              }
+            }}
+          />
+          <span>
             🚧 Reserved Vehicle-Type Zones ({rzList.length})
           </span>
-          <button type="button" className="btn sm" onClick={() => setRzModalOpen(true)}>
-            {rzList.length > 0 ? `🎯 Edit Reserved Zones (${rzList.length})` : '+ Add Reserved Zone'}
-          </button>
-        </div>
-        {rzList.length > 0 ? (
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            {rzList.map(z => (
-              <span
-                key={z.id}
-                className="badge"
-                style={{
-                  background: z.enabled ? '#ecfdf5' : '#f1f5f9',
-                  color: z.enabled ? '#047857' : '#64748b',
-                  border: `1px solid ${z.enabled ? '#a7f3d0' : '#cbd5e1'}`,
-                  fontSize: 9,
-                }}
-              >
-                {z.name}: {z.allowed_types.map(t => t.toUpperCase()).join('/')} ONLY • {z.grace_sec}s{z.email_to ? ' • ✉️' : ''}
-              </span>
-            ))}
+        </label>
+        {rzExpanded && (
+          <div style={{ display: 'grid', gap: 6, paddingLeft: 24 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <small style={{ color: '#64748b', fontSize: 10 }}>
+                Draw reserved bays (e.g. Ambulance Only) to alert &amp; email if any other vehicle type parks inside.
+              </small>
+              <button type="button" className="btn sm" onClick={() => setRzModalOpen(true)}>
+                {rzList.length > 0 ? `🎯 Edit Reserved Zones (${rzList.length})` : '+ Add Reserved Zone'}
+              </button>
+            </div>
+            {rzList.length > 0 && (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {rzList.map(z => (
+                  <span
+                    key={z.id}
+                    className="badge"
+                    style={{
+                      background: z.enabled ? '#ecfdf5' : '#f1f5f9',
+                      color: z.enabled ? '#047857' : '#64748b',
+                      border: `1px solid ${z.enabled ? '#a7f3d0' : '#cbd5e1'}`,
+                      fontSize: 9,
+                    }}
+                  >
+                    {z.name}: {z.allowed_types.map(t => t.toUpperCase()).join('/')} ONLY • {z.grace_sec}s{z.email_to ? ' • ✉️' : ''}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
-        ) : (
-          <small style={{ color: '#64748b', fontSize: 10 }}>
-            Draw reserved bays (e.g. Ambulance Only) to alert &amp; email if any other vehicle type parks inside.
-          </small>
         )}
       </div>
 
