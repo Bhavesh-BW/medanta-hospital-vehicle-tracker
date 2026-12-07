@@ -2525,6 +2525,41 @@ class Store:
                 self.db.execute('DELETE FROM overcrowding_events')
             self.db.commit()
         self._bump_version('crowd')
+    def resolve_overcrowding_event(self, eid=None, stream=None, status='resolved', resolved_ts=None):
+        """Mark active overcrowding event(s) resolved/cleared and return (count, affected_streams)."""
+        now_ms = int(resolved_ts if resolved_ts is not None else time.time() * 1000)
+        st_lbl = 'cleared' if status == 'cleared' else 'resolved'
+        affected_streams = []
+        changed = 0
+        with self.lock:
+            if eid:
+                rows = self.db.execute(
+                    'SELECT id, stream, ts, status FROM overcrowding_events WHERE id=?',
+                    (str(eid),)
+                ).fetchall()
+            elif stream and stream != 'all':
+                rows = self.db.execute(
+                    "SELECT id, stream, ts, status FROM overcrowding_events WHERE stream=? AND status='active'",
+                    (str(stream),)
+                ).fetchall()
+            else:
+                rows = self.db.execute(
+                    "SELECT id, stream, ts, status FROM overcrowding_events WHERE status='active'"
+                ).fetchall()
+            for r_id, r_stream, r_ts, r_stat in rows:
+                if r_stream and r_stream not in affected_streams:
+                    affected_streams.append(r_stream)
+                dur_s = round(max(0.0, (now_ms - int(r_ts or now_ms)) / 1000.0), 1)
+                self.db.execute(
+                    'UPDATE overcrowding_events SET status=?, resolved_ts=?, duration_sec=CASE WHEN duration_sec>0 THEN duration_sec ELSE ? END WHERE id=?',
+                    (st_lbl, now_ms, dur_s, r_id)
+                )
+                changed += 1
+            if changed:
+                self.db.commit()
+        if changed:
+            self._bump_version('crowd')
+        return changed, affected_streams
     @staticmethod
     def _pick_upgraded_type(existing_type, candidate_type, existing_conf=0.0, candidate_conf=0.0, trust_candidate=False):
         e = normalize_vehicle_type(existing_type)
@@ -3669,7 +3704,7 @@ def _compute_long_stay_sessions(store, lookback_days=30):
     return compact
 
 def build_long_stay_vehicles(store, lookback_days=30, min_minutes=None, scope='all', status_filter='all',
-                             vtype_filter='all', plate_filter=None, limit=500, fresh=False):
+                             vtype_filter='all', plate_filter=None, limit=500, fresh=False, sort_by='dwell'):
     """Build multi-hour & multi-day (up to 30+ days) long-stay list automatically across every camera."""
     now_ms = int(time.time() * 1000)
     days = min(30.0, max(0.04, float(lookback_days or 30.0)))
@@ -3751,8 +3786,12 @@ def build_long_stay_vehicles(store, lookback_days=30, min_minutes=None, scope='a
             'entry_photo_url': entry_r.get('photo_url'),
             'plate_url': entry_r.get('plate_url') or exit_r.get('plate_url') or last_r.get('plate_url'),
             'entry_sighting_id': entry_r.get('id'),
+            'breach_at': int(sess['entry_ts'] + effective_limit_min * 60000),
         })
-    out.sort(key=lambda x: (0 if x['status'] == 'on_site' else 1, -x['dwell_ms']))
+    if sort_by == 'recent_breach':
+        out.sort(key=lambda x: (0 if x['status'] == 'on_site' else 1, -x['breach_at'], -x['last_at']))
+    else:
+        out.sort(key=lambda x: (0 if x['status'] == 'on_site' else 1, -x['dwell_ms']))
     return {
         'items': out[:max(1, int(limit))],
         'summary': {
@@ -4023,6 +4062,29 @@ class Engine:
                 pass
             st['active'] = False
             st['event_id'] = None
+    def clear_worker_crowd_state(self, stream=None):
+        """Reset active overcrowding state & HUD alert on target worker(s) after manual clear."""
+        now_m = time.monotonic()
+        with self.lock:
+            targets = [self.workers.get(stream)] if stream else list(self.workers.values())
+            for w in targets:
+                if not w:
+                    continue
+                st = w.get('crowd_state')
+                prev_cnt = 0
+                if isinstance(st, dict):
+                    prev_cnt = max(int(st.get('peak_count', 0)), int(st.get('last_count', 0)))
+                    st.update(
+                        active=False, over_hits=0, under_hits=0,
+                        over_start_mono=None, started_ms=0, last_db_sync_ms=0,
+                        event_id=None, peak_count=0, last_count=0,
+                        manual_clear_mono=now_m if prev_cnt > 0 else 0.0,
+                        manual_clear_peak=prev_cnt,
+                    )
+                w['crowd_alert'] = None
+                meta = w.get('meta')
+                if isinstance(meta, dict):
+                    meta['crowd_active'] = False
     def drop(self, stream):
         w = None
         with self.lock:
@@ -4778,6 +4840,13 @@ class Engine:
             return op, False
 
         if total > max_vehicles:
+            mc_ts = float(st.get('manual_clear_mono') or 0.0)
+            if not st['active'] and mc_ts > 0.0:
+                if (now_mono - mc_ts) < 60.0 and total <= (int(st.get('manual_clear_peak') or 0) + 1):
+                    worker['crowd_alert'] = None
+                    return None, False
+                st['manual_clear_mono'] = 0.0
+                st['manual_clear_peak'] = 0
             st['under_hits'] = 0
             st['over_hits'] += 1
             if st['over_start_mono'] is None:
@@ -4820,9 +4889,12 @@ class Engine:
                     return op, False
                 worker['crowd_alert'] = {'count': total, 'threshold': max_vehicles}
                 return None, True
-            elif st['under_hits'] >= 3:
-                st['over_hits'] = 0
-                st['over_start_mono'] = None
+            elif st['under_hits'] >= 2:
+                st['manual_clear_mono'] = 0.0
+                st['manual_clear_peak'] = 0
+                if st['under_hits'] >= 3:
+                    st['over_hits'] = 0
+                    st['over_start_mono'] = None
 
         worker['crowd_alert'] = None
         return None, False
@@ -5584,9 +5656,14 @@ class Engine:
                                 "FROM vehicle_alerts WHERE alert_type='long_stay' AND status='active' AND track_key!=''"
                             ).fetchall()
                         }
-                    res = build_long_stay_vehicles(cur_store, lookback_days=30, status_filter='on_site', limit=200)
+                    res_breach = build_long_stay_vehicles(cur_store, lookback_days=30, status_filter='on_site', limit=100, sort_by='recent_breach')
+                    res_dwell = build_long_stay_vehicles(cur_store, lookback_days=30, status_filter='on_site', limit=100, sort_by='dwell')
+                    sync_items = {}
+                    for it_ls in (res_breach.get('items', []) + res_dwell.get('items', [])):
+                        if it_ls['track_key'] not in sync_items:
+                            sync_items[it_ls['track_key']] = it_ls
                     now_sync_ms = int(time.time() * 1000)
-                    for item in res.get('items', []):
+                    for item in sync_items.values():
                         tkey = item['track_key']
                         prev_info = existing_ls.get(tkey)
                         if prev_info and (now_sync_ms - prev_info[0]) < 300000:
@@ -5596,6 +5673,8 @@ class Engine:
                         sid = item.get('entry_sighting_id')
                         ph = None if (prev_info and prev_info[1]) else (cur_store.sighting_photo(sid, 'photo') if sid else None)
                         pl = None if (prev_info and prev_info[2]) else (cur_store.sighting_photo(sid, 'plate') if sid else None)
+                        lim_ls = item.get('limit_min', rules_cfg.get('long_stay_campus_min', 2880))
+                        breach_ms = min(now_sync_ms, int(item.get('breach_at') or ((item.get('entry_at') or now_sync_ms) + float(lim_ls) * 60000)))
                         ar = cur_store.upsert_vehicle_alert(
                             alert_type='long_stay',
                             stream=st,
@@ -5605,10 +5684,10 @@ class Engine:
                             track_key=tkey,
                             status='active',
                             measured_val=item.get('dwell_min', 0.0),
-                            limit_val=item.get('limit_min', rules_cfg.get('long_stay_campus_min', 2880)),
+                            limit_val=lim_ls,
                             peak_val=item.get('dwell_min', 0.0),
                             started_at=item.get('entry_at'),
-                            triggered_at=item.get('entry_at'),
+                            triggered_at=breach_ms,
                             updated_at=now_sync_ms,
                             details={'dwell_text': item.get('dwell_text', ''), 'over_2_days': item.get('over_2_days', False)},
                             photo=ph,
@@ -6547,8 +6626,21 @@ class Handler(BaseHTTPRequestHandler):
                     self.engine.sync()
                 return self.send_json(200, {'device': device, 'devices': self.store.devices()})
             if path_str == '/overcrowding/clear':
-                self.store.clear_overcrowding_events(data.get('stream'))
+                stream_clr = data.get('stream')
+                self.store.clear_overcrowding_events(stream_clr)
+                self.engine.clear_worker_crowd_state(None if (not stream_clr or stream_clr == 'all') else stream_clr)
                 return self.send_json(200, {'ok': True})
+            if path_str == '/overcrowding/resolve':
+                changed, affected = self.store.resolve_overcrowding_event(
+                    eid=data.get('id') or data.get('event_id'),
+                    stream=data.get('stream'),
+                    status=data.get('status', 'resolved'),
+                )
+                for s_aff in affected:
+                    self.engine.clear_worker_crowd_state(s_aff)
+                if not affected and data.get('stream'):
+                    self.engine.clear_worker_crowd_state(data.get('stream'))
+                return self.send_json(200, {'ok': changed > 0, 'resolved': changed})
             if path_str == '/devices/toggle':
                 devices = self.store.set_device_enabled(data.get('stream', ''), bool(data.get('enabled', True)))
                 self.engine.sync()
@@ -6667,6 +6759,17 @@ class Handler(BaseHTTPRequestHandler):
                     'images_attached': {'plate_crop': bool(plate_b64), 'vehicle_photo': bool(veh_b64)},
                 })
             if path_str == '/alerts/resolve':
+                if str(data.get('alert_type') or '').lower() == 'overcrowding':
+                    changed, affected = self.store.resolve_overcrowding_event(
+                        eid=data.get('id') or data.get('event_id'),
+                        stream=data.get('stream'),
+                        status=data.get('status', 'resolved'),
+                    )
+                    for s_aff in affected:
+                        self.engine.clear_worker_crowd_state(s_aff)
+                    if not affected and data.get('stream'):
+                        self.engine.clear_worker_crowd_state(data.get('stream'))
+                    return self.send_json(200, {'ok': changed > 0})
                 ok = self.store.resolve_vehicle_alert(
                     alert_id=data.get('id'),
                     track_key=data.get('track_key'),

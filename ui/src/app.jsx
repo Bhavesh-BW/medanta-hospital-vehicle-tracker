@@ -4300,264 +4300,6 @@ function CrowdSnapshotModal({ event, onClose, onOpenDispatch }) {
   );
 }
 
-function OvercrowdingEventsCard({
-  data,
-  devices,
-  range,
-  setRange,
-  streamFilter,
-  setStreamFilter,
-  loading,
-  onRefresh,
-  onClear,
-  onOpenSnapshot,
-  onOpenDispatch
-}) {
-  const events = data?.events || [];
-  const activeCount = data?.active_count ?? events.filter(e => e.status === 'active').length;
-  const rules = data?.rules || {};
-  const crowdCameras = (devices || []).filter(d => d.crowd_detection);
-
-  return (
-    <div id="overcrowding-events-section" className="card" style={{ marginTop: 18, border: activeCount > 0 ? '1.5px solid #fca5a5' : '1px solid #e2e8f0' }}>
-      <div className="head" style={{ flexWrap: 'wrap', gap: 12, padding: '14px 18px', background: activeCount > 0 ? 'linear-gradient(90deg, #fef2f2 0%, #ffffff 65%)' : 'linear-gradient(90deg, #fffbeb 0%, #ffffff 65%)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <div style={{
-            width: 36, height: 36, borderRadius: 10,
-            background: activeCount > 0 ? '#fee2e2' : '#fef3c7',
-            border: `1px solid ${activeCount > 0 ? '#fca5a5' : '#fde68a'}`,
-            display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18
-          }}>
-            🚨
-          </div>
-          <div>
-            <h3 style={{ margin: 0, fontSize: 16, color: '#1e293b', display: 'flex', alignItems: 'center', gap: 8 }}>
-              Vehicle Overcrowding Triggers
-            </h3>
-            <small style={{ color: '#64748b' }}>
-              Triggered whenever total vehicles in a Crowd-Detection camera exceed{' '}
-              <b>&gt; {rules.crowd_max_vehicles ?? 5}</b>
-              {(rules.crowd_min_seconds ?? 0) > 0 ? ` for ${rules.crowd_min_seconds}s` : ' (instant count-based trigger)'}
-            </small>
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <LoadingPill show={loading} text="Loading…" />
-          {activeCount > 0 ? (
-            <span className="badge" style={{ background: '#fee2e2', color: '#b91c1c', border: '1px solid #fca5a5', fontSize: 10, fontWeight: 800 }}>
-              ● {activeCount} Active Alert{activeCount !== 1 ? 's' : ''}
-            </span>
-          ) : (
-            <span className="badge" style={{ background: '#dcfce7', color: '#15803d', border: '1px solid #86efac', fontSize: 10, fontWeight: 800 }}>
-              ✓ All Clear
-            </span>
-          )}
-          <span className="badge" style={{ background: '#f1f5f9', color: '#334155', fontSize: 10, fontWeight: 700 }}>
-            Cameras Active: {crowdCameras.length}
-          </span>
-          <span className="badge" style={{ background: '#f1f5f9', color: '#334155', fontSize: 10, fontWeight: 700 }}>
-            Events: {events.length}
-          </span>
-        </div>
-      </div>
-
-      {/* Filter Bar */}
-      <div style={{
-        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10,
-        padding: '10px 18px', background: '#fafbfc', borderBottom: '1px solid #eef2f7', flexWrap: 'wrap'
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', gap: 4 }}>
-            {[
-              { k: '1', label: '1h' },
-              { k: 'today', label: 'Today' },
-              { k: '24', label: '24h' },
-              { k: '168', label: '7 Days' },
-              { k: 'all', label: 'All' },
-            ].map(r => (
-              <button
-                key={r.k}
-                type="button"
-                className={`vc-range-btn ${String(range) === r.k ? 'active' : ''}`}
-                onClick={() => setRange(r.k)}
-              >
-                {r.label}
-              </button>
-            ))}
-          </div>
-
-          <select
-            value={streamFilter}
-            onChange={e => setStreamFilter(e.target.value)}
-            style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700, background: '#fff' }}
-          >
-            <option value="all">All Cameras</option>
-            {(devices || []).map(d => (
-              <option key={d.stream} value={d.stream}>
-                {d.name}{d.crowd_detection ? ' 🚨' : ''}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          {events.length > 0 && (
-            <button type="button" className="btn sm" onClick={onClear} style={{ fontSize: 11, color: '#b91c1c', borderColor: '#fecaca', background: '#fff5f5' }}>
-              🗑️ Clear Log
-            </button>
-          )}
-          <button type="button" className="btn sm" onClick={onRefresh} disabled={loading} style={{ fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            {loading ? <span className="spin-ring" /> : <span>🔄</span>}
-            <span>{loading ? 'Refreshing…' : 'Refresh'}</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Table */}
-      <div className="loading-wrap">
-        <LoadingOverlay show={loading} text="Loading overcrowding triggers…" />
-        <div style={{ overflowX: 'auto', maxHeight: 380, overflowY: 'auto' }}>
-          <table className="tbl">
-            <thead style={{ position: 'sticky', top: 0, background: '#fff', zIndex: 2 }}>
-              <tr>
-                <th>Snapshot</th>
-                <th>Timestamp (IST)</th>
-                <th>Camera</th>
-                <th>Vehicles Detected</th>
-                <th>Status &amp; Dispatch</th>
-                <th style={{ textAlign: 'right' }}>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {events.map(ev => {
-                const isActive = ev.status === 'active';
-                const bd = ev.breakdown || {};
-                const shownCount = Math.max(ev.peak_count || 0, ev.vehicle_count || 0);
-                return (
-                  <tr key={ev.id} style={isActive ? { background: '#fff5f5' } : undefined}>
-                    <td style={{ width: 92 }}>
-                      <div
-                        className={ev.photo_url ? 'clickable-thumb' : undefined}
-                        onClick={() => ev.photo_url && onOpenSnapshot(ev)}
-                        style={{
-                          width: 76, height: 46, borderRadius: 7, overflow: 'hidden',
-                          border: isActive ? '1.5px solid #ef4444' : '1.5px solid #cbd5e1',
-                          background: '#0b1220', display: 'flex', alignItems: 'center', justifyContent: 'center'
-                        }}
-                        title={ev.photo_url ? 'Click to view full snapshot' : 'No snapshot'}
-                      >
-                        {ev.photo_url ? (
-                          <img src={`${API}${ev.photo_url}`} alt="Overcrowding snapshot" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                        ) : (
-                          <span style={{ fontSize: 16 }}>📷</span>
-                        )}
-                      </div>
-                    </td>
-
-                    <td style={{ whiteSpace: 'nowrap' }}>
-                      <div style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>{tsDate(ev.ts)}</div>
-                      <div style={{ fontSize: 10, color: '#64748b' }}>
-                        {isActive ? 'Ongoing trigger' : (ev.resolved_ts ? `Cleared: ${ts(ev.resolved_ts)}` : 'Resolved')}
-                      </div>
-                    </td>
-
-                    <td>
-                      <div style={{ fontSize: 12, fontWeight: 700, color: '#1e293b' }}>{ev.camera_name || ev.stream}</div>
-                      <div style={{ fontSize: 10, color: '#8ca0bc' }}>{ev.stream}</div>
-                    </td>
-
-                    <td>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span style={{
-                          padding: '2px 8px', borderRadius: 6, fontSize: 12, fontWeight: 800,
-                          background: isActive ? '#fee2e2' : '#fef3c7',
-                          color: isActive ? '#b91c1c' : '#92400e',
-                          border: `1px solid ${isActive ? '#fca5a5' : '#fcd34d'}`
-                        }}>
-                          {shownCount} Vehicle{shownCount !== 1 ? 's' : ''}
-                        </span>
-                        <span style={{ fontSize: 10, color: '#64748b', fontWeight: 600 }}>
-                          (Limit &gt; {ev.threshold}{ev.peak_count > ev.vehicle_count ? ` • start: ${ev.vehicle_count}` : ''})
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 10, color: '#475569', marginTop: 3 }}>
-                        🚗 {bd.car || 0} &nbsp;•&nbsp; 🏍️ {bd.bike || 0} &nbsp;•&nbsp; 🛺 {bd.auto || 0} &nbsp;•&nbsp; 🚑 {bd.ambulance || 0}
-                      </div>
-                    </td>
-
-                    <td style={{ whiteSpace: 'nowrap' }}>
-                      <div>
-                        <span className={`badge ${isActive ? 'err' : 'on_site'}`} style={{ fontSize: 10, fontWeight: 800 }}>
-                          {isActive ? '🔴 OVERCROWDED' : '✓ CLEARED'}
-                        </span>
-                      </div>
-                      {ev.last_dispatch ? (
-                        <div
-                          style={{
-                            display: 'inline-flex', alignItems: 'center', gap: 4, marginTop: 4,
-                            padding: '1px 6px', borderRadius: 4, background: '#dcfce7', color: '#166534',
-                            border: '1px solid #86efac', fontSize: 9, fontWeight: 800
-                          }}
-                          title={`Last emailed to ${ev.last_dispatch.recipients} at ${tsDate(ev.last_dispatch.ts)}`}
-                        >
-                          ✓ Emailed • {ts(ev.last_dispatch.ts)}
-                        </div>
-                      ) : (
-                        <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 3 }}>No alert email sent yet</div>
-                      )}
-                    </td>
-
-                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                        {ev.photo_url && (
-                          <button
-                            type="button"
-                            className="btn sm"
-                            onClick={() => onOpenSnapshot(ev)}
-                            style={{ fontSize: 11, padding: '4px 9px' }}
-                            title="Inspect captured overcrowding snapshot"
-                          >
-                            📷 Photo
-                          </button>
-                        )}
-                        {onOpenDispatch && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenDispatch(buildCrowdDispatchPayload(ev))}
-                            style={{
-                              padding: '4px 11px', borderRadius: 6, backgroundColor: '#fff7ed',
-                              border: '1px solid #fdba74', fontSize: 11, cursor: 'pointer',
-                              color: '#c2410c', fontWeight: 800, display: 'inline-flex',
-                              alignItems: 'center', gap: 4
-                            }}
-                            title="Dispatch AWS SES email alert for this overcrowding trigger"
-                          >
-                            ✉ Dispatch Email
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-              {events.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="empty" style={{ padding: 24 }}>
-                    {crowdCameras.length === 0
-                      ? 'No cameras have Crowd detection enabled. Edit a camera and check "Crowd detection" to start monitoring.'
-                      : 'No vehicle overcrowding triggers recorded for the selected window.'}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 /* ── Live Security Alert Popups, Audio Chime & Bell Drawer ──── */
 
 let _alertAudioCtx = null;
@@ -4691,7 +4433,7 @@ function buildAmbulancePopupDispatch(amb) {
   };
 }
 
-function AlertPopupStack({ popups, onDismiss, onClearAll, onInspect, onOpenPhoto, onDispatchEmail, onResolve }) {
+function AlertPopupStack({ popups, onDismiss, onClearAll, onInspect, onOpenPhoto, onOpenCrowdSnapshot, onDispatchEmail, onResolve }) {
   const [paused, setPaused] = useState(false);
 
   useEffect(() => {
@@ -4706,7 +4448,7 @@ function AlertPopupStack({ popups, onDismiss, onClearAll, onInspect, onOpenPhoto
   }, [popups, paused, onDismiss]);
 
   if (!popups || popups.length === 0) return null;
-  const visible = popups.slice(0, 4);
+  const visible = popups.slice(0, 6);
 
   return (
     <div
@@ -4753,10 +4495,13 @@ function AlertPopupStack({ popups, onDismiss, onClearAll, onInspect, onOpenPhoto
               <img
                 src={`${API}${p.photo_url}`}
                 alt={p.plate || p.title}
-                onClick={() => p.sightingModal && onOpenPhoto(p.sightingModal)}
+                onClick={() => {
+                  if (p.crowdModal && onOpenCrowdSnapshot) onOpenCrowdSnapshot(p.crowdModal);
+                  else if (p.sightingModal) onOpenPhoto(p.sightingModal);
+                }}
                 style={{
                   width: 68, height: 50, objectFit: 'cover', borderRadius: 7,
-                  border: '1px solid #cbd5e1', cursor: p.sightingModal ? 'pointer' : 'default', flexShrink: 0,
+                  border: '1px solid #cbd5e1', cursor: (p.crowdModal || p.sightingModal) ? 'pointer' : 'default', flexShrink: 0,
                 }}
               />
             )}
@@ -4843,7 +4588,7 @@ function AlertBellControl({ history, unreadCount, soundEnabled, onToggleSound, o
           if (next && onOpenMenu) onOpenMenu();
         }}
         className="btn sm"
-        title="Live Alert Notifications (Ambulance, Wrong Zone, Long-Stay, Standing, Speed)"
+        title="Live Alert Notifications (Ambulance, Wrong Zone, Long-Stay, Standing, Speed, Overcrowding)"
         style={{
           position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 5,
           padding: '6px 10px', fontSize: 12, fontWeight: 700,
@@ -4873,7 +4618,7 @@ function AlertBellControl({ history, unreadCount, soundEnabled, onToggleSound, o
           <div style={{ maxHeight: 310, overflowY: 'auto' }}>
             {history.length === 0 ? (
               <div style={{ padding: 18, textAlign: 'center', fontSize: 11, color: '#64748b' }}>
-                No new popup alerts yet in this session. Popups trigger live for Ambulance Arrivals, Wrong Vehicle Parked, Long-Stay, Standing &amp; Speeding.
+                No new popup alerts yet in this session. Popups trigger live for Ambulance Arrivals, Wrong Vehicle Parked, Long-Stay, Standing, Speeding &amp; Overcrowding.
               </div>
             ) : history.map(h => (
               <div
@@ -4901,6 +4646,8 @@ function AlertBellControl({ history, unreadCount, soundEnabled, onToggleSound, o
 function ComplianceAlertsCard({
   longStayData,
   alertsData,
+  overcrowdingData,
+  devices,
   rules,
   activeTab,
   setActiveTab,
@@ -4910,13 +4657,17 @@ function ComplianceAlertsCard({
   setLongStayMinFilter,
   longStayStatus,
   setLongStayStatus,
+  crowdStreamFilter,
+  setCrowdStreamFilter,
   loading = false,
   onRefresh,
+  onClearOvercrowding,
   onOpenPhoto,
+  onOpenCrowdSnapshot,
   onOpenDispatchEmail,
   onResolve,
 }) {
-  const [localTab, setLocalTab] = useState('long_stay'); // 'long_stay' | 'zone_violation' | 'standing' | 'overspeed'
+  const [localTab, setLocalTab] = useState('long_stay'); // 'long_stay' | 'zone_violation' | 'standing' | 'overspeed' | 'overcrowding'
   const tab = activeTab || localTab;
   const setTab = setActiveTab || setLocalTab;
   const [plateSearch, setPlateSearch] = useState('');
@@ -4961,10 +4712,32 @@ function ComplianceAlertsCard({
     });
   }, [alertsData, alertStatusFilter, plateSearch]);
 
+  const crowdItems = useMemo(() => {
+    const raw = overcrowdingData?.events || [];
+    const q = plateSearch.trim().toLowerCase();
+    return raw.filter(ev => {
+      if (crowdStreamFilter && crowdStreamFilter !== 'all' && ev.stream !== crowdStreamFilter) return false;
+      if (alertStatusFilter !== 'all') {
+        if (alertStatusFilter === 'cleared') {
+          if (ev.status !== 'cleared' && ev.status !== 'resolved') return false;
+        } else if (ev.status !== alertStatusFilter) {
+          return false;
+        }
+      }
+      if (q) {
+        const cam = String(ev.camera_name || ev.stream || '').toLowerCase();
+        if (!cam.includes(q) && !String(ev.stream || '').toLowerCase().includes(q)) return false;
+      }
+      return true;
+    });
+  }, [overcrowdingData, crowdStreamFilter, alertStatusFilter, plateSearch]);
+
   const lsSummary = longStayData?.summary || {};
   const zoneActiveCnt = (alertsData?.alerts || []).filter(a => a.alert_type === 'zone_violation' && a.status === 'active').length;
   const standActiveCnt = (alertsData?.alerts || []).filter(a => a.alert_type === 'standing' && a.status === 'active').length;
   const speedActiveCnt = (alertsData?.alerts || []).filter(a => a.alert_type === 'overspeed' && a.status === 'active').length;
+  const crowdActiveCnt = overcrowdingData?.active_count ?? (overcrowdingData?.events || []).filter(e => e.status === 'active').length;
+  const crowdCameras = useMemo(() => (devices || []).filter(d => d.crowd_detection), [devices]);
 
   const buildEmailPayload = (a) => buildViolationDispatchPayload(a, rules);
 
@@ -5018,6 +4791,25 @@ function ComplianceAlertsCard({
         'Started (IST)': tsDate(a.started_at),
         'Last Updated (IST)': tsDate(a.updated_at),
       }));
+    } else if (tab === 'overcrowding') {
+      sheetName = 'Overcrowding Triggers';
+      rows = crowdItems.map((ev, idx) => {
+        const bd = ev.breakdown || {};
+        return {
+          'S.No': idx + 1,
+          'Camera': ev.camera_name || ev.stream,
+          'Stream': ev.stream,
+          'Status': String(ev.status || '').toUpperCase(),
+          'Peak Vehicles': Math.max(ev.peak_count || 0, ev.vehicle_count || 0),
+          'Initial Vehicles': ev.vehicle_count || 0,
+          'Threshold (> Limit)': ev.threshold,
+          'Breakdown': `Cars:${bd.car || 0} Bikes:${bd.bike || 0} Autos:${bd.auto || 0} Amb:${bd.ambulance || 0}`,
+          'Triggered (IST)': tsDate(ev.ts),
+          'Resolved (IST)': ev.resolved_ts ? tsDate(ev.resolved_ts) : 'Active',
+          'Duration (s)': ev.duration_sec || 0,
+          'Last Email To': ev.last_dispatch?.recipients || '—',
+        };
+      });
     } else {
       sheetName = 'Speed Violations';
       rows = speedItems.map((a, idx) => ({
@@ -5057,7 +4849,7 @@ function ComplianceAlertsCard({
               Long-Stay Vehicles, Standing &amp; Speed Compliance
             </h3>
             <small style={{ color: '#64748b' }}>
-              Automatically tracks all cameras until Exit Gate departure (up to 30+ days / &gt;2 days), single-frame standing alerts &amp; calibrated speed log
+              Automatically tracks all cameras until Exit Gate departure (up to 30+ days / &gt;2 days), reserved zones, standing, speeding &amp; overcrowding alerts
             </small>
           </div>
         </div>
@@ -5074,6 +4866,9 @@ function ComplianceAlertsCard({
           </span>
           <span className="badge" style={{ background: '#fee2e2', color: '#b91c1c', fontSize: 10, fontWeight: 800 }}>
             🚨 {speedActiveCnt} Speed
+          </span>
+          <span className="badge" style={{ background: crowdActiveCnt > 0 ? '#fee2e2' : '#f1f5f9', color: crowdActiveCnt > 0 ? '#b91c1c' : '#475569', fontSize: 10, fontWeight: 800 }}>
+            🚦 {crowdActiveCnt} Overcrowding
           </span>
           <button className="btn sm" onClick={handleExportTabExcel} style={{ background: '#17835c', color: '#fff', borderColor: '#17835c', fontWeight: 700 }}>
             📥 Download Excel
@@ -5098,6 +4893,9 @@ function ComplianceAlertsCard({
           </button>
           <button type="button" className={`vc-range-btn ${tab === 'overspeed' ? 'active' : ''}`} onClick={() => setTab('overspeed')}>
             🚨 Speed Violations ({speedItems.length})
+          </button>
+          <button type="button" className={`vc-range-btn ${tab === 'overcrowding' ? 'active' : ''}`} onClick={() => setTab('overcrowding')}>
+            🚦 Overcrowding ({crowdItems.length})
           </button>
         </div>
 
@@ -5146,12 +4944,40 @@ function ComplianceAlertsCard({
               </select>
             </>
           ) : (
-            <select value={alertStatusFilter} onChange={e => setAlertStatusFilter(e.target.value)} style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>
-              <option value="active">Active Only</option>
-              <option value="all">All Statuses</option>
-              <option value="cleared">Cleared / Moved</option>
-              <option value="resolved">Resolved</option>
-            </select>
+            <>
+              <select value={alertStatusFilter} onChange={e => setAlertStatusFilter(e.target.value)} style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>
+                <option value="active">Active Only</option>
+                <option value="all">All Statuses</option>
+                <option value="cleared">Cleared / Moved</option>
+                <option value="resolved">Resolved</option>
+              </select>
+              {tab === 'overcrowding' && (
+                <>
+                  <select
+                    value={crowdStreamFilter || 'all'}
+                    onChange={e => setCrowdStreamFilter && setCrowdStreamFilter(e.target.value)}
+                    style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700, background: '#fff' }}
+                  >
+                    <option value="all">All Cameras</option>
+                    {(devices || []).map(d => (
+                      <option key={d.stream} value={d.stream}>
+                        {d.name}{d.crowd_detection ? ' 🚨' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  {onClearOvercrowding && (overcrowdingData?.events || []).length > 0 && (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={onClearOvercrowding}
+                      style={{ fontSize: 11, color: '#b91c1c', borderColor: '#fecaca', background: '#fff5f5' }}
+                    >
+                      🗑️ Clear Log
+                    </button>
+                  )}
+                </>
+              )}
+            </>
           )}
           <input
             placeholder="🔍 Filter plate / camera…"
@@ -5539,6 +5365,120 @@ function ComplianceAlertsCard({
               </tbody>
             </table>
           )}
+
+          {tab === 'overcrowding' && (
+            <table className="tbl">
+              <thead style={{ position: 'sticky', top: 0, background: '#fff', zIndex: 2, boxShadow: 'inset 0 -1px 0 #e2e8f0' }}>
+                <tr>
+                  <th>Camera</th>
+                  <th>Vehicles Detected</th>
+                  <th>Status &amp; Dispatch</th>
+                  <th>Triggered (IST)</th>
+                  <th>Snapshot</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {crowdItems.map(ev => {
+                  const isActive = ev.status === 'active';
+                  const bd = ev.breakdown || {};
+                  const shownCount = Math.max(ev.peak_count || 0, ev.vehicle_count || 0);
+                  return (
+                    <tr key={ev.id} style={isActive ? { background: '#fff5f5' } : undefined}>
+                      <td>
+                        <b>{ev.camera_name || ev.stream}</b>
+                        <div style={{ fontSize: 10, color: '#8ca0bc' }}>{ev.stream}</div>
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span style={{
+                            padding: '2px 8px', borderRadius: 6, fontSize: 11, fontWeight: 800,
+                            background: isActive ? '#fee2e2' : '#fef3c7',
+                            color: isActive ? '#b91c1c' : '#92400e',
+                            border: `1px solid ${isActive ? '#fca5a5' : '#fcd34d'}`
+                          }}>
+                            {shownCount} Vehicle{shownCount !== 1 ? 's' : ''}
+                          </span>
+                          <span style={{ fontSize: 10, color: '#64748b', fontWeight: 600 }}>
+                            (Limit &gt; {ev.threshold}{ev.peak_count > ev.vehicle_count ? ` • start: ${ev.vehicle_count}` : ''})
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 10, color: '#475569', marginTop: 3 }}>
+                          🚗 {bd.car || 0} &nbsp;•&nbsp; 🏍️ {bd.bike || 0} &nbsp;•&nbsp; 🛺 {bd.auto || 0} &nbsp;•&nbsp; 🚑 {bd.ambulance || 0}
+                        </div>
+                      </td>
+                      <td>
+                        <span className={`badge ${isActive ? 'err' : 'exited'}`}>
+                          {isActive ? 'OVERCROWDED' : String(ev.status || 'RESOLVED').toUpperCase()}
+                        </span>
+                        {ev.last_dispatch ? (
+                          <div
+                            title={`Emailed to ${ev.last_dispatch.recipients || ''} at ${tsDate(ev.last_dispatch.ts)}`}
+                            style={{ fontSize: 9, color: '#0369a1', fontWeight: 700, marginTop: 3 }}
+                          >
+                            ✉️ Emailed {ts(ev.last_dispatch.ts)}
+                          </div>
+                        ) : (
+                          <div style={{ fontSize: 9, color: '#94a3b8', marginTop: 3 }}>Not emailed yet</div>
+                        )}
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, color: '#0f172a' }}>{tsDate(ev.ts)}</div>
+                        <div style={{ fontSize: 9, color: '#64748b' }}>
+                          {isActive ? 'Ongoing trigger' : (ev.resolved_ts ? `Cleared: ${ts(ev.resolved_ts)}` : 'Resolved')}
+                        </div>
+                      </td>
+                      <td>
+                        {ev.photo_url ? (
+                          <img
+                            src={`${API}${ev.photo_url}`}
+                            alt="Overcrowding snapshot"
+                            className="thumb clickable-thumb"
+                            style={{ height: 36, width: 54, objectFit: 'cover', borderRadius: 5, cursor: 'pointer' }}
+                            onClick={() => onOpenCrowdSnapshot && onOpenCrowdSnapshot(ev)}
+                          />
+                        ) : '—'}
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                          {onOpenDispatchEmail && (
+                            <button
+                              type="button"
+                              className="btn sm"
+                              style={{ fontSize: 10, padding: '4px 8px', background: '#e0f2fe', color: '#0369a1', borderColor: '#7dd3fc', fontWeight: 700 }}
+                              onClick={() => onOpenDispatchEmail(buildCrowdDispatchPayload(ev))}
+                            >
+                              📧 Email
+                            </button>
+                          )}
+                          {isActive ? (
+                            <button
+                              type="button"
+                              className="btn sm"
+                              onClick={() => onResolve({ id: ev.id, alert_type: 'overcrowding', stream: ev.stream, status: 'resolved' })}
+                            >
+                              ✓ Clear
+                            </button>
+                          ) : <span style={{ color: '#94a3b8', fontSize: 10, alignSelf: 'center' }}>Closed</span>}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {crowdItems.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="empty">
+                      {crowdCameras.length === 0
+                        ? 'No cameras have Crowd detection enabled. Edit a camera and check "Crowd detection" to start monitoring.'
+                        : (alertStatusFilter === 'active'
+                            ? 'No active overcrowding triggers right now. Cleared events are automatically removed from Active Only view.'
+                            : 'No vehicle overcrowding triggers recorded for this filter.')}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
     </div>
@@ -5709,7 +5649,7 @@ function App() {
   const [ambHours, setAmbHours] = useState('24');
   const [dispatchAmbulance, setDispatchAmbulance] = useState(null);
   const [overcrowdingData, setOvercrowdingData] = useState(null);
-  const [crowdRange, setCrowdRange] = useState('today');
+  const [crowdRange, setCrowdRange] = useState('168');
   const [crowdStreamFilter, setCrowdStreamFilter] = useState('all');
   const [selectedCrowdModal, setSelectedCrowdModal] = useState(null);
   const [crowdLoading, setCrowdLoading] = useState(true);
@@ -5739,7 +5679,7 @@ function App() {
   const pollInFlightRef = useRef(false);
   const pollTickRef = useRef(0);
   const seenPopupKeysRef = useRef(new Set());
-  const baselineReadyRef = useRef({ amb: false, alerts: false, longStay: false, mode: null });
+  const baselineReadyRef = useRef({ amb: false, alerts: false, longStay: false, crowd: false, mode: null });
 
   const devices = state?.devices || [];
   const rules = state?.rules;
@@ -5892,7 +5832,7 @@ function App() {
   const fetchAlerts = useCallback(async () => {
     const reqId = ++alReqRef.current;
     try {
-      const alRes = await api('/alerts?hours=168&limit=500', null, 12000).catch(() => null);
+      const alRes = await api('/alerts?hours=168&limit=1000', null, 12000).catch(() => null);
       if (alRes && reqId === alReqRef.current) setAlertsData(alRes);
       return alRes;
     } catch {
@@ -5926,12 +5866,17 @@ function App() {
 
   const handleResolveAlert = useCallback(async (payload) => {
     try {
-      await api('/alerts/resolve', payload);
-      fetchCompliance(false, true);
+      if (payload?.alert_type === 'overcrowding') {
+        await api('/overcrowding/resolve', payload);
+        fetchOvercrowding(false);
+      } else {
+        await api('/alerts/resolve', payload);
+        fetchCompliance(false, true);
+      }
     } catch (err) {
       console.error('Resolve alert error:', err);
     }
-  }, [fetchCompliance]);
+  }, [fetchCompliance, fetchOvercrowding]);
 
   const fetchTodayKpis = useCallback(async () => {
     try {
@@ -6022,7 +5967,7 @@ function App() {
 
   useEffect(() => {
     if (feedSource && baselineReadyRef.current.mode && baselineReadyRef.current.mode !== feedSource) {
-      baselineReadyRef.current = { amb: false, alerts: false, longStay: false, mode: feedSource };
+      baselineReadyRef.current = { amb: false, alerts: false, longStay: false, crowd: false, mode: feedSource };
       seenPopupKeysRef.current.clear();
     } else if (feedSource && !baselineReadyRef.current.mode) {
       baselineReadyRef.current.mode = feedSource;
@@ -6079,22 +6024,30 @@ function App() {
   useEffect(() => {
     const items = alertsData?.alerts;
     if (!Array.isArray(items)) return;
+    const activeAlertKeys = new Set(
+      items
+        .filter(a => a.status === 'active')
+        .map(a => (a.alert_type === 'long_stay' ? `ls:${a.track_key || a.plate || a.id}` : `al:${a.id}`))
+    );
+    setPopups(prev => prev.filter(p => !String(p.key).startsWith('al:') || activeAlertKeys.has(p.key)));
     if (!baselineReadyRef.current.alerts) {
-      const freshBootCutoff = Date.now() - 3 * 60000;
+      const freshBootCutoff = Date.now() - 5 * 60000;
+      const showcasedTypes = new Set();
       items.forEach(a => {
         const trigTs = Number(a.triggered_at || a.started_at || 0);
-        const isFreshCritical = (
-          a.status === 'active'
-          && (a.alert_type === 'zone_violation' || a.alert_type === 'overspeed')
-          && (!trigTs || trigTs >= freshBootCutoff)
-        );
-        if (isFreshCritical) return;
-        const k = a.alert_type === 'long_stay' ? `ls:${a.track_key || a.plate || a.id}` : `al:${a.id}`;
+        const atype = a.alert_type || 'standing';
+        const isFirstOfType = a.status === 'active' && !showcasedTypes.has(atype);
+        const isFreshActive = a.status === 'active' && trigTs && trigTs >= freshBootCutoff;
+        if (isFirstOfType || isFreshActive) {
+          showcasedTypes.add(atype);
+          return;
+        }
+        const k = atype === 'long_stay' ? `ls:${a.track_key || a.plate || a.id}` : `al:${a.id}`;
         seenPopupKeysRef.current.add(k);
       });
       baselineReadyRef.current.alerts = true;
     }
-    const cutoff = Date.now() - 2 * 3600000;
+    const cutoff = Date.now() - 24 * 3600000;
     items.forEach(a => {
       if (a.status !== 'active') return;
       const trigTs = Number(a.triggered_at || a.started_at || 0);
@@ -6143,7 +6096,7 @@ function App() {
           title: `Campus Stay: ${formatMinsLabel(a.measured_val)}`,
           message: `Entry: ${a.camera_name} • Limit: ${formatMinsLabel(a.limit_val)}`,
           tabTarget: 'long_stay',
-          resolvePayload: { id: a.id, status: 'resolved' },
+          resolvePayload: { id: a.id, track_key: a.track_key, alert_type: 'long_stay', status: 'resolved' },
           resolveLabel: 'Mark Exited',
         };
       } else {
@@ -6178,7 +6131,7 @@ function App() {
           plate_url: a.plate_url,
           vehicle_type: a.vehicle_type,
         } : null,
-        expiresAt: Date.now() + ((a.alert_type === 'zone_violation' || a.alert_type === 'overspeed') ? 25000 : 14000),
+        expiresAt: Date.now() + ((a.alert_type === 'zone_violation' || a.alert_type === 'overspeed') ? 25000 : 18000),
       });
     });
   }, [alertsData, rules, enqueuePopup]);
@@ -6186,13 +6139,14 @@ function App() {
   useEffect(() => {
     const lsRows = longStayData?.items;
     if (!Array.isArray(lsRows)) return;
+    const onSiteRows = lsRows.filter(it => it.status === 'on_site');
     if (!baselineReadyRef.current.longStay) {
-      lsRows.forEach(it => seenPopupKeysRef.current.add(`ls:${it.track_key || it.plate}`));
+      onSiteRows.forEach((it, idx) => {
+        if (idx > 0) seenPopupKeysRef.current.add(`ls:${it.track_key || it.plate}`);
+      });
       baselineReadyRef.current.longStay = true;
-      return;
     }
-    lsRows.forEach(it => {
-      if (it.status !== 'on_site') return;
+    onSiteRows.forEach(it => {
       enqueuePopup({
         key: `ls:${it.track_key || it.plate}`,
         severity: 'warning',
@@ -6226,10 +6180,53 @@ function App() {
           started_at: it.entry_at,
         },
         resolveLabel: 'Mark Exited',
-        expiresAt: Date.now() + 14000,
+        expiresAt: Date.now() + 18000,
       });
     });
   }, [longStayData, enqueuePopup]);
+
+  useEffect(() => {
+    const rows = overcrowdingData?.events;
+    if (!Array.isArray(rows)) return;
+    const activeIds = new Set(rows.filter(e => e.status === 'active').map(e => `crowd:${e.id}`));
+    setPopups(prev => prev.filter(p => !String(p.key).startsWith('crowd:') || activeIds.has(p.key)));
+    if (!baselineReadyRef.current.crowd) {
+      const firstActive = rows.find(e => e.status === 'active');
+      rows.forEach(ev => {
+        if (ev.status !== 'active' || (firstActive && ev.id !== firstActive.id)) {
+          seenPopupKeysRef.current.add(`crowd:${ev.id}`);
+        }
+      });
+      baselineReadyRef.current.crowd = true;
+    }
+    const cutoff = Date.now() - 24 * 3600000;
+    rows.forEach(ev => {
+      if (ev.status !== 'active') return;
+      if (ev.ts && Number(ev.ts) < cutoff) return;
+      const camName = ev.camera_name || ev.stream;
+      const bd = ev.breakdown || {};
+      const shownCount = Math.max(ev.peak_count || 0, ev.vehicle_count || 0);
+      enqueuePopup({
+        key: `crowd:${ev.id}`,
+        severity: 'critical',
+        badgeText: '🚦 OVERCROWDING ALERT',
+        badgeBg: '#fef2f2',
+        badgeColor: '#b91c1c',
+        badgeBorder: '#fca5a5',
+        title: `${shownCount} Vehicles Detected (Limit > ${ev.threshold})`,
+        message: `${camName} • 🚗 ${bd.car || 0} • 🏍️ ${bd.bike || 0} • 🛺 ${bd.auto || 0} • 🚑 ${bd.ambulance || 0}`,
+        plate: '',
+        ts: ev.ts || Date.now(),
+        tabTarget: 'overcrowding',
+        photo_url: ev.photo_url || null,
+        emailPayload: buildCrowdDispatchPayload(ev),
+        crowdModal: ev,
+        resolvePayload: { id: ev.id, alert_type: 'overcrowding', stream: ev.stream, status: 'resolved' },
+        resolveLabel: 'Clear',
+        expiresAt: Date.now() + 25000,
+      });
+    });
+  }, [overcrowdingData, enqueuePopup]);
 
   const handleToggleFeedSource = async () => {
     const nextMode = feedSource === 'demo' ? 'live' : 'demo';
@@ -6503,8 +6500,8 @@ function App() {
         >
           <KpiCard
             label="COMPLIANCE ALERTS"
-            value={(longStayData?.summary?.on_site ?? 0) + (alertsData?.summary?.standing_active ?? 0) + (alertsData?.summary?.overspeed_active ?? 0) + (alertsData?.summary?.zone_active ?? 0)}
-            sub={`${longStayData?.summary?.over_2_days ?? 0} >2d • ${alertsData?.summary?.zone_active ?? 0} zone • ${alertsData?.summary?.standing_active ?? 0} stand`}
+            value={(longStayData?.summary?.on_site ?? 0) + (alertsData?.summary?.standing_active ?? 0) + (alertsData?.summary?.overspeed_active ?? 0) + (alertsData?.summary?.zone_active ?? 0) + (overcrowdingData?.active_count ?? 0)}
+            sub={`${longStayData?.summary?.over_2_days ?? 0} >2d • ${alertsData?.summary?.zone_active ?? 0} zone • ${alertsData?.summary?.standing_active ?? 0} stand • ${overcrowdingData?.active_count ?? 0} crowd`}
             color="var(--rose)"
           />
         </div>
@@ -7028,6 +7025,8 @@ function App() {
       <ComplianceAlertsCard
         longStayData={longStayData}
         alertsData={alertsData}
+        overcrowdingData={overcrowdingData}
+        devices={devices}
         rules={rules}
         activeTab={complianceTab}
         setActiveTab={setComplianceTab}
@@ -7037,26 +7036,15 @@ function App() {
         setLongStayMinFilter={setLongStayMinFilter}
         longStayStatus={longStayStatus}
         setLongStayStatus={setLongStayStatus}
-        loading={compLoading}
-        onRefresh={() => fetchCompliance(true)}
+        crowdStreamFilter={crowdStreamFilter}
+        setCrowdStreamFilter={setCrowdStreamFilter}
+        loading={compLoading || crowdLoading}
+        onRefresh={() => { fetchCompliance(true); fetchOvercrowding(true); }}
+        onClearOvercrowding={handleClearOvercrowding}
         onOpenPhoto={(info) => setSelectedSightingModal(info)}
+        onOpenCrowdSnapshot={(ev) => setSelectedCrowdModal(ev)}
         onOpenDispatchEmail={(payload) => setDispatchAmbulance(payload)}
         onResolve={handleResolveAlert}
-      />
-
-      {/* ── Vehicle Overcrowding Triggers Table ── */}
-      <OvercrowdingEventsCard
-        data={overcrowdingData}
-        devices={devices}
-        range={crowdRange}
-        setRange={setCrowdRange}
-        streamFilter={crowdStreamFilter}
-        setStreamFilter={setCrowdStreamFilter}
-        loading={crowdLoading}
-        onRefresh={() => fetchOvercrowding(true)}
-        onClear={handleClearOvercrowding}
-        onOpenSnapshot={(ev) => setSelectedCrowdModal(ev)}
-        onOpenDispatch={(payload) => setDispatchAmbulance(payload)}
       />
 
       {/* ── Bottom Full-Width Ambulance Registry & Email Dispatch ── */}
@@ -7142,6 +7130,7 @@ function App() {
         onClearAll={clearAllPopups}
         onInspect={handleInspectPopup}
         onOpenPhoto={(info) => setSelectedSightingModal(info)}
+        onOpenCrowdSnapshot={(ev) => setSelectedCrowdModal(ev)}
         onDispatchEmail={(payload) => setDispatchAmbulance(payload)}
         onResolve={handleResolveAlert}
       />
