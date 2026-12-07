@@ -6730,19 +6730,6 @@ function App() {
         <KpiCard label="ON SITE NOW" value={todayAnalytics?.on_site ?? '—'} sub="Currently in premises" color="var(--blue)" />
         <BasementInKpiCard vehicleCounts={todayVehicleCounts} loading={!todayVehicleCounts} />
         <KpiCard label="UNIQUE PLATES" value={todayAnalytics?.unique_plates ?? '—'} sub="Today's unique plates" color="var(--purple)" />
-        <KpiCard label="AVG DWELL TIME" value={todayAnalytics?.avg_dwell_ms ? dwell(todayAnalytics.avg_dwell_ms) : '—'} sub="Today's entry to exit" color="var(--gold)" />
-        <div
-          style={{ cursor: 'pointer' }}
-          onClick={() => document.getElementById('compliance-alerts-section')?.scrollIntoView({ behavior: 'smooth' })}
-          title="Jump to Long-Stay, Standing & Speed Compliance Alerts"
-        >
-          <KpiCard
-            label="COMPLIANCE ALERTS"
-            value={(longStayData?.summary?.on_site ?? 0) + (alertsData?.summary?.standing_active ?? 0) + (alertsData?.summary?.overspeed_active ?? 0) + (alertsData?.summary?.zone_active ?? 0) + (overcrowdingData?.active_count ?? 0)}
-            sub={`${longStayData?.summary?.over_2_days ?? 0} >2d • ${alertsData?.summary?.zone_active ?? 0} zone • ${alertsData?.summary?.standing_active ?? 0} stand • ${overcrowdingData?.active_count ?? 0} crowd`}
-            color="var(--rose)"
-          />
-        </div>
       </div>
 
       {/* ── Live Camera Grid Card with Dynamic Add/Remove & Auto-Enlarge ── */}
