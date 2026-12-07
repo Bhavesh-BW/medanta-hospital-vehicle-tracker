@@ -4609,7 +4609,7 @@ function AlertBellControl({ history, unreadCount, soundEnabled, onToggleSound, o
           if (next && onOpenMenu) onOpenMenu();
         }}
         className="btn sm"
-        title="Live Alert Notifications (Ambulance, Wrong Zone, Long-Stay, Standing, Speed, Overcrowding)"
+        title="Live Alert Notifications (Ambulance, Wrong Zone, Standing, Speed, Overcrowding)"
         style={{
           position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 5,
           padding: '6px 10px', fontSize: 12, fontWeight: 700,
@@ -4639,7 +4639,7 @@ function AlertBellControl({ history, unreadCount, soundEnabled, onToggleSound, o
           <div style={{ maxHeight: 310, overflowY: 'auto' }}>
             {history.length === 0 ? (
               <div style={{ padding: 18, textAlign: 'center', fontSize: 11, color: '#64748b' }}>
-                No new popup alerts yet in this session. Popups trigger live for Ambulance Arrivals, Wrong Vehicle Parked, Long-Stay, Standing, Speeding &amp; Overcrowding.
+                No new popup alerts yet in this session. Popups trigger live for Ambulance Arrivals, Wrong Vehicle Parked, Standing, Speeding &amp; Overcrowding.
               </div>
             ) : history.map(h => (
               <div
@@ -6047,32 +6047,32 @@ function App() {
     if (!Array.isArray(items)) return;
     const activeAlertKeys = new Set(
       items
-        .filter(a => a.status === 'active')
-        .map(a => (a.alert_type === 'long_stay' ? `ls:${a.track_key || a.plate || a.id}` : `al:${a.id}`))
+        .filter(a => a.status === 'active' && a.alert_type !== 'long_stay')
+        .map(a => `al:${a.id}`)
     );
-    setPopups(prev => prev.filter(p => !String(p.key).startsWith('al:') || activeAlertKeys.has(p.key)));
+    setPopups(prev => prev.filter(p => !String(p.key).startsWith('ls:') && (!String(p.key).startsWith('al:') || activeAlertKeys.has(p.key))));
     if (!baselineReadyRef.current.alerts) {
       const freshBootCutoff = Date.now() - 5 * 60000;
       const showcasedTypes = new Set();
       items.forEach(a => {
-        const trigTs = Number(a.triggered_at || a.started_at || 0);
         const atype = a.alert_type || 'standing';
+        if (atype === 'long_stay') return;
+        const trigTs = Number(a.triggered_at || a.started_at || 0);
         const isFirstOfType = a.status === 'active' && !showcasedTypes.has(atype);
         const isFreshActive = a.status === 'active' && trigTs && trigTs >= freshBootCutoff;
         if (isFirstOfType || isFreshActive) {
           showcasedTypes.add(atype);
           return;
         }
-        const k = atype === 'long_stay' ? `ls:${a.track_key || a.plate || a.id}` : `al:${a.id}`;
-        seenPopupKeysRef.current.add(k);
+        seenPopupKeysRef.current.add(`al:${a.id}`);
       });
       baselineReadyRef.current.alerts = true;
     }
     const cutoff = Date.now() - 24 * 3600000;
     items.forEach(a => {
-      if (a.status !== 'active') return;
+      if (a.status !== 'active' || a.alert_type === 'long_stay') return;
       const trigTs = Number(a.triggered_at || a.started_at || 0);
-      if (trigTs && trigTs < cutoff && a.alert_type !== 'long_stay') return;
+      if (trigTs && trigTs < cutoff) return;
       const det = a.details || {};
       const vType = String(a.vehicle_type || 'car').toUpperCase();
       let meta;
@@ -6105,20 +6105,6 @@ function App() {
           tabTarget: 'overspeed',
           resolvePayload: { id: a.id, status: 'resolved' },
           resolveLabel: 'Dismiss',
-        };
-      } else if (a.alert_type === 'long_stay') {
-        meta = {
-          key: `ls:${a.track_key || a.plate || a.id}`,
-          severity: 'warning',
-          badgeText: '🕒 LONG-STAY ALERT',
-          badgeBg: '#fef3c7',
-          badgeColor: '#b45309',
-          badgeBorder: '#fcd34d',
-          title: `Campus Stay: ${formatMinsLabel(a.measured_val)}`,
-          message: `Entry: ${a.camera_name} • Limit: ${formatMinsLabel(a.limit_val)}`,
-          tabTarget: 'long_stay',
-          resolvePayload: { id: a.id, track_key: a.track_key, alert_type: 'long_stay', status: 'resolved' },
-          resolveLabel: 'Mark Exited',
         };
       } else {
         meta = {
@@ -6157,54 +6143,6 @@ function App() {
     });
   }, [alertsData, rules, enqueuePopup]);
 
-  useEffect(() => {
-    const lsRows = longStayData?.items;
-    if (!Array.isArray(lsRows)) return;
-    const onSiteRows = lsRows.filter(it => it.status === 'on_site');
-    if (!baselineReadyRef.current.longStay) {
-      onSiteRows.forEach((it, idx) => {
-        if (idx > 0) seenPopupKeysRef.current.add(`ls:${it.track_key || it.plate}`);
-      });
-      baselineReadyRef.current.longStay = true;
-    }
-    onSiteRows.forEach(it => {
-      enqueuePopup({
-        key: `ls:${it.track_key || it.plate}`,
-        severity: 'warning',
-        badgeText: it.over_2_days ? '🕒 LONG-STAY (> 2 DAYS)' : '🕒 LONG-STAY ALERT',
-        badgeBg: '#fef3c7',
-        badgeColor: '#b45309',
-        badgeBorder: '#fcd34d',
-        title: `Vehicle On Site: ${it.dwell_text || formatMinsLabel(it.dwell_min)}`,
-        message: `Entry: ${it.entry_camera} • Last seen: ${it.last_camera || it.entry_camera}`,
-        plate: it.plate || '',
-        ts: it.last_at || it.entry_at || Date.now(),
-        tabTarget: 'long_stay',
-        photo_url: it.photo_url || null,
-        sightingModal: it.photo_url ? {
-          id: it.entry_sighting_id,
-          stream: it.entry_stream,
-          plate: it.plate,
-          ts: it.entry_at,
-          photo_url: it.photo_url,
-          plate_url: it.plate_url,
-          vehicle_type: it.vehicle_type,
-        } : null,
-        resolvePayload: {
-          track_key: it.track_key,
-          alert_type: 'long_stay',
-          status: 'resolved',
-          stream: it.entry_stream,
-          camera_name: it.entry_camera,
-          plate: it.plate,
-          vehicle_type: it.vehicle_type,
-          started_at: it.entry_at,
-        },
-        resolveLabel: 'Mark Exited',
-        expiresAt: Date.now() + 18000,
-      });
-    });
-  }, [longStayData, enqueuePopup]);
 
   useEffect(() => {
     const rows = overcrowdingData?.events;
