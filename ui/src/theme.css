@@ -1167,23 +1167,25 @@ table.tbl {
 }
 
 .vc-live-row {
-  padding: 10px 12px;
+  padding: 12px 14px;
   border: 1px solid #e7ecf4;
   border-radius: 10px;
   background: #fbfcfe;
   display: grid;
-  gap: 7px
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden
 }
 
 .vc-live-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 10px
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 12px
 }
 
 .vc-mini-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px
 }
 
@@ -1191,15 +1193,19 @@ table.tbl {
   background: #fff;
   border: 1px solid #e7ecf4;
   border-radius: 7px;
-  padding: 5px 6px;
-  text-align: center
+  padding: 6px 4px;
+  text-align: center;
+  min-width: 0
 }
 
 .vc-mini-chip span {
   display: block;
   font-size: 9px;
   color: #7c8fa8;
-  font-weight: 700
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis
 }
 
 .vc-mini-chip b {
@@ -1678,19 +1684,17 @@ table.tbl {
 }
 
 .vc-live-grid {
-  max-height: 300px;
-  overflow-y: auto;
+  max-height: none;
+  overflow: visible;
   align-content: start;
-  grid-auto-rows: max-content;
-  padding-right: 4px
+  grid-auto-rows: max-content
 }
 
 .vc-mini-grid {
-  max-height: 155px;
-  overflow-y: auto;
+  max-height: none;
+  overflow: visible;
   align-content: start;
-  grid-auto-rows: max-content;
-  padding-right: 4px
+  grid-auto-rows: max-content
 }
 
 .gantt {

@@ -2772,15 +2772,21 @@ function SecurityVehicleCountsCard({
 /* ── Other Cameras — Live Only (Never Saved to DB) ─────────── */
 
 function OtherCamerasLiveCard({ remaining = [] }) {
+  const onlineCount = remaining.filter(c => c.online).length;
   return (
-    <div className="card">
+    <div className="card" style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
       <div className="head" style={{ flexWrap: 'wrap', gap: 8 }}>
         <div>
           <h3>📡 Other Cameras (Live Only)</h3>
           <small>Checkpoint &amp; internal live detections (in memory only)</small>
         </div>
+        {remaining.length > 0 && (
+          <span className="badge" style={{ background: '#f1f5f9', color: '#475569', fontSize: 10, fontWeight: 700 }}>
+            {onlineCount}/{remaining.length} online
+          </span>
+        )}
       </div>
-      <div className="body" style={{ padding: '12px 16px' }}>
+      <div className="body" style={{ padding: '14px 16px', flex: 1, display: 'flex', flexDirection: 'column' }}>
         {remaining.length > 0 ? (
           <div className="vc-live-grid">
             {remaining.map(cam => {
@@ -6838,7 +6844,7 @@ function App() {
       {/* ── Main Content Grid ── */}
       <div className="grid">
         {/* Left: Gate Checkpoints + Journeys + Inflow Volume Timeline + Remaining Live Cameras */}
-        <div className="span8" style={{ display: 'grid', gap: 16, alignContent: 'start' }}>
+        <div className="span8" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {/* ── Gate Traffic & Camera Flow Analysis Card (Checkpoints) ── */}
           <GateAnalyticsCard
             analytics={analytics}
