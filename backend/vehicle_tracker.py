@@ -781,98 +781,137 @@ class VehicleDetector:
         boxes = out[:, :4]
         scores = out[:, 4:]
 
-        v_cls = self.v_cls
-        if scores.shape[1] == 5 and not self.is_custom:
-            v_cls = [0, 1, 2, 3, 4]
+        is_custom_5 = (scores.shape[1] == 5)
+        if is_custom_5:
+            # Decode vehicle classes separately from direct 'no_plate' (cls=1) so plate anchors cannot suppress vehicles
+            v_cls = [0, 2, 3, 4]
             self.cls_names = {0: 'car', 1: 'no_plate', 2: 'auto', 3: 'bike', 4: 'ambulance'}
-        elif scores.shape[1] > 10 and self.is_custom:
+        else:
             v_cls = [2, 3, 5, 7]
             self.cls_names = {2: 'car', 3: 'motorcycle', 5: 'bus', 7: 'truck'}
 
         max_scores = np.max(scores[:, v_cls], axis=1)
         mask = max_scores >= conf_thresh
-        if not np.any(mask):
-            return []
 
-        v_boxes = boxes[mask]
-        filtered_scores = scores[mask]
-
-        candidate_boxes = []
-        scores_list = []
-        v_cls_chosen = []
-        cls_scores_list = []
-        check_special = (scores.shape[1] == 5)
-        for b, s_row in zip(v_boxes, filtered_scores):
-            sub_idx = int(np.argmax(s_row[v_cls]))
-            chosen_cid = v_cls[sub_idx]
-            chosen_score = float(s_row[chosen_cid])
-            # Preserve direct 'car' winner without biased overrides; require clear margins for specialized classes
-            v_probs = None
-            if check_special and chosen_cid != 1:
-                car_s = float(s_row[0])
-                amb_s = float(s_row[4])
-                auto_s = float(s_row[2])
-                bike_s = float(s_row[3])
-                v_probs = {'car': car_s, 'auto': auto_s, 'bike': bike_s, 'ambulance': amb_s}
-                amb_strong = (amb_s >= 0.65 and amb_s >= car_s * 1.45 and amb_s >= auto_s * 1.45)
-                if chosen_cid == 4 and not amb_strong:
-                    chosen_cid = 0
-                    chosen_score = max(car_s, amb_s * 0.80)
-                    v_probs['car'] = max(car_s, chosen_score)
-                elif chosen_cid in (2, 3) and ((chosen_score < 0.35 and car_s >= 0.15) or (car_s >= 0.20 and chosen_score < car_s * 1.25)):
-                    spec_key = 'auto' if chosen_cid == 2 else 'bike'
-                    chosen_cid = 0
-                    chosen_score = max(car_s, chosen_score * 0.85)
-                    v_probs['car'] = max(car_s, chosen_score)
-                    v_probs[spec_key] = min(v_probs[spec_key], max(0.0, float(v_probs['car']) * 0.70))
-                if not amb_strong:
-                    v_probs['ambulance'] = min(amb_s, max(0.0, float(v_probs['car']) * 0.50))
-            elif chosen_cid != 1:
-                v_name = normalize_vehicle_type(self.cls_names.get(chosen_cid, 'car'))
-                v_probs = {v_name: chosen_score}
-
-            cx, cy, bw, bh = b
-            x1 = max(0, int(((cx - bw / 2.0) - dw) / r))
-            y1 = max(0, int(((cy - bh / 2.0) - dh) / r))
-            x2 = min(w, int(((cx + bw / 2.0) - dw) / r))
-            y2 = min(h, int(((cy + bh / 2.0) - dh) / r))
-            candidate_boxes.append([x1, y1, max(1, x2 - x1), max(1, y2 - y1)])
-            scores_list.append(chosen_score)
-            v_cls_chosen.append(chosen_cid)
-            cls_scores_list.append(v_probs)
-
-        indices = cv2.dnn.NMSBoxes(candidate_boxes, scores_list, conf_thresh, 0.45)
         results = []
-        for i in indices:
-            idx = i[0] if isinstance(i, (list, tuple, np.ndarray)) else i
-            bx, by, bw, bh = candidate_boxes[idx]
-            cid = v_cls_chosen[idx]
-            score_val = scores_list[idx]
-            cls_scores_val = cls_scores_list[idx]
-            if cid == 4 and frame is not None and bw > 10 and bh > 10:
-                rx1 = max(0, bx + int(bw * 0.15))
-                rx2 = min(w, bx + int(bw * 0.85))
-                ry1 = max(0, by + int(bh * 0.12))
-                ry2 = min(h, by + int(bh * 0.70))
-                body = frame[ry1:ry2, rx1:rx2]
-                if body.size > 0:
-                    v_chan = cv2.cvtColor(body, cv2.COLOR_BGR2HSV)[:, :, 2]
-                    body_bright_min = min(130.0, max(58.0, float(ambient_p75) * 0.88)) if (ambient_p75 is not None and ambient_p75 < 125.0) else 130.0
-                    if float(np.percentile(v_chan, 75)) < body_bright_min:
-                        cid = 0
-                        if cls_scores_val is not None:
-                            cls_scores_val = dict(cls_scores_val)
-                            cls_scores_val['car'] = max(float(cls_scores_val.get('car', 0.0)), float(score_val))
-                            cls_scores_val['ambulance'] = 0.0
-            item = {
-                "bbox": [bx, by, bx + bw, by + bh],
-                "score": round(score_val, 3),
-                "cls": cid,
-                "name": self.cls_names.get(cid, 'vehicle')
-            }
-            if cls_scores_val is not None:
-                item["cls_scores"] = cls_scores_val
-            results.append(item)
+        if np.any(mask):
+            v_boxes = boxes[mask]
+            filtered_scores = scores[mask]
+
+            candidate_boxes = []
+            scores_list = []
+            v_cls_chosen = []
+            cls_scores_list = []
+            for b, s_row in zip(v_boxes, filtered_scores):
+                sub_idx = int(np.argmax(s_row[v_cls]))
+                chosen_cid = v_cls[sub_idx]
+                chosen_score = float(s_row[chosen_cid])
+                # Preserve direct 'car' winner without biased overrides; require clear margins for specialized classes
+                v_probs = None
+                if is_custom_5:
+                    car_s = float(s_row[0])
+                    amb_s = float(s_row[4])
+                    auto_s = float(s_row[2])
+                    bike_s = float(s_row[3])
+                    v_probs = {'car': car_s, 'auto': auto_s, 'bike': bike_s, 'ambulance': amb_s}
+                    amb_strong = (amb_s >= 0.65 and amb_s >= car_s * 1.45 and amb_s >= auto_s * 1.45)
+                    if chosen_cid == 4 and not amb_strong:
+                        chosen_cid = 0
+                        chosen_score = max(car_s, amb_s * 0.80)
+                        v_probs['car'] = max(car_s, chosen_score)
+                    elif chosen_cid in (2, 3) and ((chosen_score < 0.35 and car_s >= 0.15) or (car_s >= 0.20 and chosen_score < car_s * 1.25)):
+                        spec_key = 'auto' if chosen_cid == 2 else 'bike'
+                        chosen_cid = 0
+                        chosen_score = max(car_s, chosen_score * 0.85)
+                        v_probs['car'] = max(car_s, chosen_score)
+                        v_probs[spec_key] = min(v_probs[spec_key], max(0.0, float(v_probs['car']) * 0.70))
+                    if not amb_strong:
+                        v_probs['ambulance'] = min(amb_s, max(0.0, float(v_probs['car']) * 0.50))
+                else:
+                    v_name = normalize_vehicle_type(self.cls_names.get(chosen_cid, 'car'))
+                    v_probs = {v_name: chosen_score}
+
+                cx, cy, bw, bh = b
+                x1 = max(0, int(((cx - bw / 2.0) - dw) / r))
+                y1 = max(0, int(((cy - bh / 2.0) - dh) / r))
+                x2 = min(w, int(((cx + bw / 2.0) - dw) / r))
+                y2 = min(h, int(((cy + bh / 2.0) - dh) / r))
+                candidate_boxes.append([x1, y1, max(1, x2 - x1), max(1, y2 - y1)])
+                scores_list.append(chosen_score)
+                v_cls_chosen.append(chosen_cid)
+                cls_scores_list.append(v_probs)
+
+            indices = cv2.dnn.NMSBoxes(candidate_boxes, scores_list, conf_thresh, 0.45)
+            for i in indices:
+                idx = i[0] if isinstance(i, (list, tuple, np.ndarray)) else i
+                bx, by, bw, bh = candidate_boxes[idx]
+                cid = v_cls_chosen[idx]
+                score_val = scores_list[idx]
+                cls_scores_val = cls_scores_list[idx]
+                if cid == 4 and frame is not None and bw > 10 and bh > 10:
+                    rx1 = max(0, bx + int(bw * 0.15))
+                    rx2 = min(w, bx + int(bw * 0.85))
+                    ry1 = max(0, by + int(bh * 0.12))
+                    ry2 = min(h, by + int(bh * 0.72))
+                    body = frame[ry1:ry2, rx1:rx2]
+                    if body.size > 0:
+                        hsv_body = cv2.cvtColor(body, cv2.COLOR_BGR2HSV)
+                        v_chan = hsv_body[:, :, 2]
+                        body_bright_min = min(130.0, max(58.0, float(ambient_p75) * 0.88)) if (ambient_p75 is not None and ambient_p75 < 125.0) else 130.0
+                        is_dark_body = float(np.percentile(v_chan, 75)) < body_bright_min
+                        is_saturated_auto_color = False
+                        if not is_dark_body and is_custom_5 and float(np.percentile(v_chan, 75)) >= 135.0 and (ambient_p75 is None or ambient_p75 >= 100.0):
+                            s_chan = hsv_body[:, :, 1]
+                            pure_white_frac = float(np.mean((s_chan < 48) & (v_chan >= 175)))
+                            sat_mean = float(np.mean(s_chan))
+                            is_saturated_auto_color = (pure_white_frac < 0.14 and sat_mean >= 45.0)
+                        if is_dark_body or is_saturated_auto_color:
+                            demote_to_auto = False
+                            if is_saturated_auto_color and cls_scores_val is not None:
+                                auto_v = float(cls_scores_val.get('auto', 0.0))
+                                car_v = float(cls_scores_val.get('car', 0.0))
+                                demote_to_auto = (auto_v >= car_v and (auto_v >= 0.08 or (bw / max(1.0, float(bh))) < 1.15))
+                            cid = 2 if demote_to_auto else 0
+                            if cls_scores_val is not None:
+                                cls_scores_val = dict(cls_scores_val)
+                                if demote_to_auto:
+                                    cls_scores_val['auto'] = max(float(cls_scores_val.get('auto', 0.0)), float(score_val))
+                                else:
+                                    cls_scores_val['car'] = max(float(cls_scores_val.get('car', 0.0)), float(score_val))
+                                cls_scores_val['ambulance'] = 0.0
+                item = {
+                    "bbox": [bx, by, bx + bw, by + bh],
+                    "score": round(score_val, 3),
+                    "cls": cid,
+                    "name": self.cls_names.get(cid, 'vehicle')
+                }
+                if cls_scores_val is not None:
+                    item["cls_scores"] = cls_scores_val
+                results.append(item)
+
+        # Preserve direct 'no_plate' predictions unchanged for ANPR Stage 1B
+        if is_custom_5:
+            p_scores = scores[:, 1]
+            p_mask = p_scores >= conf_thresh
+            if np.any(p_mask):
+                p_cands, p_sc = [], []
+                for b, ps in zip(boxes[p_mask], p_scores[p_mask]):
+                    cx, cy, bw, bh = b
+                    x1 = max(0, int(((cx - bw / 2.0) - dw) / r))
+                    y1 = max(0, int(((cy - bh / 2.0) - dh) / r))
+                    x2 = min(w, int(((cx + bw / 2.0) - dw) / r))
+                    y2 = min(h, int(((cy + bh / 2.0) - dh) / r))
+                    p_cands.append([x1, y1, max(1, x2 - x1), max(1, y2 - y1)])
+                    p_sc.append(float(ps))
+                for pi in cv2.dnn.NMSBoxes(p_cands, p_sc, conf_thresh, 0.45):
+                    pidx = pi[0] if isinstance(pi, (list, tuple, np.ndarray)) else pi
+                    bx, by, bw, bh = p_cands[pidx]
+                    results.append({
+                        "bbox": [bx, by, bx + bw, by + bh],
+                        "score": round(p_sc[pidx], 3),
+                        "cls": 1,
+                        "name": "no_plate",
+                    })
 
         # Suppress weak partial bumper/sub-box false positives wholly contained inside a high-confidence car
         if len(results) > 1:
@@ -1013,6 +1052,11 @@ class CocoPersonGuard:
 
     def _is_person_false_positive(self, v, persons, coco_v, raw_pairs):
         vb = v['bbox']
+        bw = max(1.0, float(vb[2] - vb[0]))
+        bh = max(1.0, float(vb[3] - vb[1]))
+        aspect = bw / bh
+        v_score = float(v.get('score', 0.0))
+
         max_cv = 0.0
         for cv_det in coco_v:
             iv, cov_v, _ = self._box_metrics(vb, cv_det['bbox'])
@@ -1027,15 +1071,9 @@ class CocoPersonGuard:
             if ip > 0 or cov_v > 0:
                 total_p_cov = min(1.0, total_p_cov + cov_v)
                 max_p_iou = max(max_p_iou, ip)
-                if cov_v >= 0.35 or ip >= 0.25:
+                if cov_v >= 0.30 or ip >= 0.25:
                     max_p_score = max(max_p_score, p['score'])
 
-        if v.get('name') == 'bike' and max_cv >= 0.18:
-            return False
-        if max_p_score >= 0.28 and (max_p_iou >= 0.30 or total_p_cov >= 0.45):
-            return True
-
-        # Catch pedestrians and seated wheelchair occupants misclassified as car/bike when COCO sees no vehicle
         raw_p, raw_cv, raw_p_cov = 0.0, 0.0, 0.0
         for rb, ps, cvs in raw_pairs:
             iv, cov_v, _ = self._box_metrics(vb, rb)
@@ -1045,11 +1083,27 @@ class CocoPersonGuard:
                 if ps >= 0.08 and cvs < 0.08:
                     raw_p_cov = max(raw_p_cov, cov_v)
 
-        if v.get('score', 0.0) < 0.70 and raw_p >= 0.10 and raw_cv < 0.10 and raw_p >= raw_cv * 2.0:
-            return True
-        if v.get('name') == 'bike' and max_cv == 0.0 and raw_cv < 0.08:
-            if (raw_p >= 0.08 and raw_p >= raw_cv * 2.0) or (total_p_cov + raw_p_cov) >= 0.45:
+        if v.get('name') == 'bike':
+            if max_cv >= 0.18 or raw_cv >= 0.12 or (v_score >= 0.68 and aspect >= 0.68 and total_p_cov < 0.75):
+                return False
+            if max_p_score >= 0.28 and (max_p_iou >= 0.30 or total_p_cov >= 0.45):
                 return True
+            if raw_cv < 0.08 and ((raw_p >= 0.10 and raw_p >= raw_cv * 2.0) or (total_p_cov + raw_p_cov) >= 0.45):
+                return True
+            return False
+
+        if aspect >= 1.15 and v_score >= 0.25:
+            # Wide vehicle boxes overlapped at one edge by a guard or post (cov ~0.30) must stay intact
+            if total_p_cov >= 0.48 or (max_p_score >= 0.42 and (max_p_iou >= 0.36 or total_p_cov >= 0.42)):
+                return True
+            if v_score < 0.55 and raw_p >= 0.18 and raw_cv < 0.06 and (total_p_cov >= 0.42 or raw_p_cov >= 0.45):
+                return True
+            return False
+
+        if max_p_score >= 0.28 and (max_p_iou >= 0.30 or total_p_cov >= 0.45):
+            return True
+        if v_score < 0.70 and raw_p >= 0.10 and raw_cv < 0.10 and raw_p >= raw_cv * 2.0:
+            return True
         return False
 
     def filter_and_merge(self, vehicles, frame, include_coco_vehicles=False):
@@ -1057,18 +1111,31 @@ class CocoPersonGuard:
             return vehicles
         if not vehicles and not include_coco_vehicles:
             return vehicles
+        fh, fw = frame.shape[:2]
+        frame_area = max(1.0, float(fw * fh))
         persons, coco_v, raw_pairs = self._scan_coco(frame)
         kept = [v for v in vehicles if not self._is_person_false_positive(v, persons, coco_v, raw_pairs)]
         if not include_coco_vehicles:
             return kept
         for cv_det in coco_v:
-            if cv_det['score'] < 0.26:
+            cb = cv_det['bbox']
+            cw, ch = cb[2] - cb[0], cb[3] - cb[1]
+            c_area = max(1, cw * ch)
+            min_coco_s = 0.26 if cv_det.get('name') == 'bike' else 0.27
+            if cv_det['score'] < min_coco_s or cw < 22 or ch < 20 or c_area < 550:
+                continue
+            if is_watermark_zone(int((cb[0] + cb[2]) * 0.5), int((cb[1] + cb[3]) * 0.5), fw, fh):
+                continue
+            # Reject top-edge ceiling/pillar hallucinations at moderate COCO confidence
+            if cb[1] <= 4 and (c_area / frame_area) >= 0.045 and cv_det['score'] < 0.55:
                 continue
             if self._is_person_false_positive(cv_det, persons, coco_v, raw_pairs):
                 continue
-            if any((lambda m: m[0] >= 0.30 or m[2] >= 0.60)(self._box_metrics(cv_det['bbox'], kv['bbox'])) for kv in kept):
+            if any((lambda m: m[0] >= 0.30 or m[2] >= 0.60)(self._box_metrics(cb, kv['bbox'])) for kv in kept):
                 continue
-            kept.append(cv_det)
+            recovered = dict(cv_det)
+            recovered['cls_scores'] = {cv_det['name']: cv_det['score']}
+            kept.append(recovered)
         return kept
 
 
@@ -4289,14 +4356,15 @@ class Engine:
                     r_cfg = self.store.rules()
                     anpr_enabled = bool(d_cfg.get('anpr', True))
                     crowd_enabled_cap = bool(d_cfg.get('crowd_detection', False))
-                    speed_enabled = anpr_enabled and bool(d_cfg.get('speed_enabled'))
+                    speed_enabled = bool(d_cfg.get('speed_enabled'))
                     speed_limit_kmh = float(d_cfg.get('speed_limit_kmh') or r_cfg.get('speed_limit_kmh', 20.0))
                     speed_buffer_kmh = float(r_cfg.get('speed_buffer_kmh', 2.0))
                     speed_calib_str = str(d_cfg.get('speed_calib') or '')
                     speed_calib_obj = parse_speed_calib(speed_calib_str) if speed_enabled else None
-                    standing_enabled = anpr_enabled and bool(d_cfg.get('standing_enabled'))
+                    standing_enabled = bool(d_cfg.get('standing_enabled'))
                     standing_zone_rect = parse_zone_rect(d_cfg.get('standing_zone')) if standing_enabled else None
-                    reserved_zones_list = [z for z in parse_reserved_zones(d_cfg.get('reserved_zones')) if z.get('enabled', True)] if anpr_enabled else []
+                    reserved_zones_list = [z for z in parse_reserved_zones(d_cfg.get('reserved_zones')) if z.get('enabled', True)]
+                    has_vehicle_features = anpr_enabled or crowd_enabled_cap or speed_enabled or standing_enabled or bool(reserved_zones_list)
                     speed_H = None
                     speed_poly = None
                     speed_shape = None
@@ -4311,7 +4379,7 @@ class Engine:
                         return
                     w['latest'] = (frame, now)
                     w['meta']['error'] = None
-                    active_v, active_d = w.get('active_boxes', ([], [])) if (anpr_enabled or crowd_enabled_cap) else ([], [])
+                    active_v, active_d = w.get('active_boxes', ([], [])) if has_vehicle_features else ([], [])
                     crowd_alert = w.get('crowd_alert') if crowd_enabled_cap else None
                     cur_scan_seq = w.get('scan_seq', 0)
                     has_viewers = w.get('viewers', 0) > 0
@@ -4789,7 +4857,8 @@ class Engine:
 
         in_frame = Store._empty_vtype_bucket()
         for tid, tr in tracks.items():
-            if tr['misses'] == 0 and (tr['hits'] >= 2 or tr['best_score'] >= 0.35):
+            visible_now = (tr['misses'] == 0) or (tr['misses'] == 1 and tr['hits'] >= 3 and not tr.get('last_edge_clipped', False))
+            if visible_now and (tr['hits'] >= 2 or tr['best_score'] >= 0.35):
                 vt = tr.get('resolved_type') or 'car'
                 in_frame[vt] += 1
                 in_frame['total'] += 1
@@ -5753,10 +5822,18 @@ class Engine:
             dev_map = {d['stream']: d for d in self.store.devices()}
             with self.lock:
                 items = [(stream, w['latest'], w) for stream, w in self.workers.items()]
-            # Skip inference only when both ANPR and Crowd Detection are disabled (live-only cameras)
+            # Skip inference only when ANPR and all vehicle monitoring features are disabled (live-only cameras)
+            def _needs_veh_scan(dc):
+                return bool(
+                    dc.get('anpr', True)
+                    or dc.get('crowd_detection', False)
+                    or dc.get('standing_enabled', False)
+                    or dc.get('speed_enabled', False)
+                    or any(z.get('enabled', True) for z in parse_reserved_zones(dc.get('reserved_zones')))
+                )
             items = [
                 (s, latest, w) for s, latest, w in items
-                if (dev_map.get(s, {}).get('anpr', True) or dev_map.get(s, {}).get('crowd_detection', False))
+                if _needs_veh_scan(dev_map.get(s, {}))
                 and latest and last_frame.get(s) != latest[1] and (now - last_infer_time.get(s, 0)) >= 0.20
             ]
             if not items:
@@ -5792,7 +5869,7 @@ class Engine:
                             frame,
                             skip_bboxes=skip_bboxes,
                             run_anpr=dev_anpr,
-                            include_coco_vehicles=dev_crowd,
+                            include_coco_vehicles=True,
                         )
                         scan_ms = (time.monotonic() - scan_start) * 1000
 
@@ -5820,10 +5897,10 @@ class Engine:
                         tracks = worker.get('tracks', {})
                         standing_ops = self._update_standing_alerts(
                             worker, stream, dev_cfg, tracks, frame.shape, now, now_ms, rules_cfg
-                        ) if dev_anpr else []
+                        )
                         zone_ops = self._update_reserved_zone_alerts(
                             worker, stream, dev_cfg, tracks, frame.shape, now, now_ms
-                        ) if dev_anpr else []
+                        )
                         crowd_op, crowd_active = self._evaluate_overcrowding(
                             worker, in_frame, dev_crowd, crowd_max_vehicles, crowd_min_seconds, now, now_ms
                         )
@@ -5837,7 +5914,8 @@ class Engine:
                             if dev_anpr and tr.get('best_crop_stale') and tr.get('best_plate_det') and not tr.get('sighting_id'):
                                 stale_crops.append((tid, tr['bbox'], tr['best_plate_det']['bbox']))
                                 tr['best_crop_stale'] = False
-                            if tr['misses'] == 0 and (tr['hits'] >= 2 or tr['best_score'] >= 0.42):
+                            visible_hud = (tr['misses'] == 0) or (tr['misses'] == 1 and tr['hits'] >= 3 and not tr.get('last_edge_clipped', False))
+                            if visible_hud and (tr['hits'] >= 2 or tr['best_score'] >= 0.42):
                                 pdet_tr = tr.get('best_plate_det') or {}
                                 hud_vehicles.append({
                                     'tid': tid,
