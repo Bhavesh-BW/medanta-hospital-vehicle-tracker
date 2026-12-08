@@ -943,28 +943,98 @@ function CameraComplianceFields({
   );
 }
 
-async function api(path, body, timeoutMs = 15000) {
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const tid = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-  const options = body
-    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
-    : {};
-  if (controller) options.signal = controller.signal;
-  try {
-    const res = await fetch(`${API}${path}`, options);
-    let data = null;
-    try {
-      data = await res.json();
-    } catch {
-      data = null;
-    }
-    if (!res.ok) {
-      throw new Error(data?.error || `Request failed (${res.status})`);
-    }
-    return data || {};
-  } finally {
-    if (tid) clearTimeout(tid);
+const _apiQueue = [];
+let _apiActiveCount = 0;
+const MAX_CONCURRENT_API_BG = 2;
+const MAX_CONCURRENT_API_HIGH = 3;
+let _bgTrafficInFlight = false;
+
+function _pumpApiQueue() {
+  while (_apiQueue.length > 0) {
+    const next = _apiQueue[0];
+    const limit = next.priority === 0 ? MAX_CONCURRENT_API_HIGH : MAX_CONCURRENT_API_BG;
+    if (_apiActiveCount >= limit) break;
+    _apiQueue.shift();
+    _apiActiveCount++;
+    Promise.resolve()
+      .then(next.run)
+      .then(
+        (val) => { _apiActiveCount--; _pumpApiQueue(); next.resolve(val); },
+        (err) => { _apiActiveCount--; _pumpApiQueue(); next.reject(err); }
+      );
   }
+}
+
+function _enqueueApi(priority, run) {
+  return new Promise((resolve, reject) => {
+    const item = { priority: priority === 'high' ? 0 : 1, run, resolve, reject };
+    if (item.priority === 0) {
+      let insertIdx = _apiQueue.findIndex((q) => q.priority > 0);
+      if (insertIdx === -1) insertIdx = _apiQueue.length;
+      _apiQueue.splice(insertIdx, 0, item);
+    } else {
+      _apiQueue.push(item);
+    }
+    _pumpApiQueue();
+  });
+}
+
+async function api(path, body, timeoutOrOpts) {
+  const optsObj = (timeoutOrOpts && typeof timeoutOrOpts === 'object')
+    ? timeoutOrOpts
+    : { timeoutMs: timeoutOrOpts };
+  const hasBody = body !== undefined && body !== null;
+  const isHeavyPath =
+    path.startsWith('/journeys') ||
+    path.startsWith('/long-stay') ||
+    path.startsWith('/export') ||
+    path.includes('hours=168') ||
+    path.includes('from_ts=');
+  const timeoutMs = optsObj.timeoutMs || (isHeavyPath ? 45000 : 25000);
+  const priority = optsObj.priority || (hasBody || path === '/state' ? 'high' : 'normal');
+
+  return _enqueueApi(priority, async () => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timedOut = false;
+    const tid = controller
+      ? setTimeout(() => {
+          timedOut = true;
+          try {
+            controller.abort(new Error('Request timed out'));
+          } catch {
+            controller.abort();
+          }
+        }, timeoutMs)
+      : null;
+    const options = hasBody
+      ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+      : {};
+    if (controller) options.signal = controller.signal;
+    try {
+      const res = await fetch(`${API}${path}`, options);
+      let data = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
+      if (!res.ok) {
+        throw new Error(data?.error || `Request failed (${res.status})`);
+      }
+      return data || {};
+    } catch (err) {
+      const rawMsg = String(err?.message || '').toLowerCase();
+      if (timedOut || err?.name === 'AbortError' || err?.name === 'TimeoutError' || rawMsg.includes('signal is aborted')) {
+        const timeoutErr = new Error('Request timed out — server busy, retrying automatically');
+        timeoutErr.isTimeout = true;
+        timeoutErr.isAbort = true;
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      if (tid) clearTimeout(tid);
+    }
+  });
 }
 
 /* ── KPI Card ────────────────────────────────────────────── */
@@ -6038,8 +6108,10 @@ function App() {
 
   // Data fetching with per-section filter loading states & stale-response guards
   const fetchTrafficAndJourneys = useCallback(async (showLoader = false) => {
+    if (!showLoader && _bgTrafficInFlight) return;
     const reqId = ++jtReqRef.current;
     if (showLoader) setJtLoading(true);
+    else _bgTrafficInFlight = true;
     try {
       let jtWindowQs = 'hours=24';
       if (timeFilter === '15m') jtWindowQs = 'hours=0.25';
@@ -6056,9 +6128,10 @@ function App() {
         const tMs = new Date(customEnd).getTime() || Date.now();
         jtWindowQs = `from_ts=${fMs}&to_ts=${tMs}`;
       }
+      const reqPriority = showLoader ? 'high' : 'normal';
       const [analyticsData, journeyRes] = await Promise.all([
-        api('/analytics?' + jtWindowQs),
-        api('/journeys?' + jtWindowQs + (debouncedSearchPlate ? '&plate=' + encodeURIComponent(debouncedSearchPlate) : ''))
+        api('/analytics?' + jtWindowQs, null, { priority: reqPriority }),
+        api('/journeys?' + jtWindowQs + (debouncedSearchPlate ? '&plate=' + encodeURIComponent(debouncedSearchPlate) : ''), null, { priority: reqPriority, timeoutMs: 45000 })
       ]);
       if (reqId === jtReqRef.current) {
         setAnalytics(analyticsData);
@@ -6066,8 +6139,11 @@ function App() {
         setError(null);
       }
     } catch (err) {
-      if (reqId === jtReqRef.current) setError(err.message);
+      if (reqId === jtReqRef.current && (showLoader || !err?.isTimeout)) {
+        setError(err.message);
+      }
     } finally {
+      if (!showLoader) _bgTrafficInFlight = false;
       if (reqId === jtReqRef.current) setJtLoading(false);
     }
   }, [timeFilter, customStart, customEnd, debouncedSearchPlate]);
@@ -6196,25 +6272,38 @@ function App() {
     if (isBgTick) pollInFlightRef.current = true;
     try {
       const tick = isBgTick ? (++pollTickRef.current) : 0;
-      const isJtHeavy = (timeFilter === '7d' || timeFilter === 'custom');
+      const isJtVeryHeavy = (timeFilter === '7d' || timeFilter === 'custom');
+      const isJtMedHeavy = (timeFilter === 'today' || timeFilter === '24h' || timeFilter === '12h');
       const isVcHeavy = (vcRange === '7d' || vcRange === 'all' || vcRange === 'custom');
       const isAmbHeavy = (String(ambHours) === '168');
 
       // Apply fast /state immediately so camera/rule edits reflect without waiting on heavy historical analytics
-      const statePromise = api('/state').then(stateData => {
-        if (stateData?.feed_mode) setFeedSource(stateData.feed_mode);
-        setState(stateData);
-        setError(null);
-        return stateData;
-      });
+      const statePromise = api('/state', null, { priority: 'high', timeoutMs: 15000 })
+        .then(stateData => {
+          if (stateData?.feed_mode) setFeedSource(stateData.feed_mode);
+          setState(stateData);
+          setError(null);
+          return stateData;
+        })
+        .catch(err => {
+          setError(err.message);
+          return null;
+        });
 
-      const tasks = [statePromise, fetchAlerts(), fetchTodayKpis(), fetchOvercrowding(showLoaders)];
-      if (!isBgTick || !isJtHeavy || (tick % 8 === 0)) tasks.push(fetchTrafficAndJourneys(showLoaders));
-      if (!isBgTick || !isVcHeavy || (tick % 8 === 0)) tasks.push(fetchVehicleCounts(showLoaders));
-      if (!isBgTick || !isAmbHeavy || (tick % 8 === 0)) tasks.push(fetchAmbulances(showLoaders));
-      if (!isBgTick || (tick % 2 === 0)) tasks.push(fetchCompliance(showLoaders, false));
+      const tasks = [statePromise, fetchTodayKpis(), fetchOvercrowding(showLoaders)];
+      if (!isBgTick || (tick % 2 === 0)) tasks.push(fetchAlerts());
+      if (!isBgTick || (!isJtVeryHeavy && !isJtMedHeavy && (tick % 2 === 0)) || (isJtMedHeavy && (tick % 4 === 0)) || (isJtVeryHeavy && (tick % 8 === 0))) {
+        tasks.push(fetchTrafficAndJourneys(showLoaders));
+      }
+      if (!isBgTick || (!isVcHeavy && (tick % 2 === 0)) || (isVcHeavy && (tick % 8 === 0))) {
+        tasks.push(fetchVehicleCounts(showLoaders));
+      }
+      if (!isBgTick || (!isAmbHeavy && (tick % 2 === 1)) || (isAmbHeavy && (tick % 8 === 0))) {
+        tasks.push(fetchAmbulances(showLoaders));
+      }
+      if (!isBgTick || (tick % 2 === 1)) tasks.push(fetchCompliance(showLoaders, false));
 
-      await Promise.all(tasks);
+      await Promise.allSettled(tasks);
     } catch (err) {
       setError(err.message);
     } finally {
