@@ -943,11 +943,33 @@ function CameraComplianceFields({
   );
 }
 
+const _UI_CONFUSABLE = { O: '0', Q: '0', I: '1', L: '1', Z: '2', S: '5', G: '6', B: '8' };
+function normConfusablePlate(val) {
+  return String(val || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/[OQILZSGB]/g, ch => _UI_CONFUSABLE[ch] || ch);
+}
+
 const _apiQueue = [];
 let _apiActiveCount = 0;
 const MAX_CONCURRENT_API_BG = 2;
 const MAX_CONCURRENT_API_HIGH = 3;
-let _bgTrafficInFlight = false;
+
+function buildJourneyWindowQs(timeFilter, customStart, customEnd) {
+  if (timeFilter === '15m') return 'hours=0.25';
+  if (timeFilter === '30m') return 'hours=0.5';
+  if (timeFilter === '1h') return 'hours=1';
+  if (timeFilter === '2h') return 'hours=2';
+  if (timeFilter === '6h') return 'hours=6';
+  if (timeFilter === '12h') return 'hours=12';
+  if (timeFilter === '24h') return 'hours=24';
+  if (timeFilter === 'today') return 'hours=today';
+  if (timeFilter === '7d') return 'hours=168';
+  if (timeFilter === 'custom') {
+    const fMs = new Date(customStart).getTime() || 0;
+    const tMs = new Date(customEnd).getTime() || Date.now();
+    return `from_ts=${fMs}&to_ts=${tMs}`;
+  }
+  return 'hours=24';
+}
 
 function _pumpApiQueue() {
   while (_apiQueue.length > 0) {
@@ -992,10 +1014,30 @@ async function api(path, body, timeoutOrOpts) {
     path.includes('from_ts=');
   const timeoutMs = optsObj.timeoutMs || (isHeavyPath ? 45000 : 25000);
   const priority = optsObj.priority || (hasBody || path === '/state' ? 'high' : 'normal');
+  const extSignal = optsObj.signal || null;
 
   return _enqueueApi(priority, async () => {
+    if (extSignal?.aborted) {
+      const cancelErr = new Error('Request superseded');
+      cancelErr.isCancelled = true;
+      throw cancelErr;
+    }
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     let timedOut = false;
+    let extAborted = false;
+    const onExtAbort = () => {
+      extAborted = true;
+      if (controller) {
+        try {
+          controller.abort(new Error('Request superseded'));
+        } catch {
+          controller.abort();
+        }
+      }
+    };
+    if (extSignal && controller) {
+      extSignal.addEventListener('abort', onExtAbort, { once: true });
+    }
     const tid = controller
       ? setTimeout(() => {
           timedOut = true;
@@ -1023,6 +1065,11 @@ async function api(path, body, timeoutOrOpts) {
       }
       return data || {};
     } catch (err) {
+      if (extAborted && !timedOut) {
+        const cancelErr = new Error('Request superseded');
+        cancelErr.isCancelled = true;
+        throw cancelErr;
+      }
       const rawMsg = String(err?.message || '').toLowerCase();
       if (timedOut || err?.name === 'AbortError' || err?.name === 'TimeoutError' || rawMsg.includes('signal is aborted')) {
         const timeoutErr = new Error('Request timed out — server busy, retrying automatically');
@@ -1033,6 +1080,7 @@ async function api(path, body, timeoutOrOpts) {
       throw err;
     } finally {
       if (tid) clearTimeout(tid);
+      if (extSignal) extSignal.removeEventListener('abort', onExtAbort);
     }
   });
 }
@@ -1412,7 +1460,9 @@ function CameraSlot({
   canRemove,
   engineWorkers,
   videoHeight,
-  feedSource
+  feedSource,
+  snapshotOnly = false,
+  snapshotIntervalMs = 1200
 }) {
   const device = devices.find(d => d.stream === stream);
   const worker = stream ? engineWorkers?.[stream] : null;
@@ -1425,20 +1475,54 @@ function CameraSlot({
   const hasJpeg = Boolean(worker?.jpeg);
   const [imgErr, setImgErr] = useState(false);
   const [streamEpoch, setStreamEpoch] = useState(0);
+  const [snapSrc, setSnapSrc] = useState(null);
 
   useEffect(() => {
     setImgErr(false);
     setStreamEpoch(v => v + 1);
+    setSnapSrc(null);
   }, [stream, feedSource]);
 
   useEffect(() => {
-    if (!hasJpeg || hasError || !imgErr) return undefined;
+    if (!snapshotOnly || !stream || !feedSource || hasError || !worker || !hasJpeg) {
+      if (!snapshotOnly) setSnapSrc(null);
+      return undefined;
+    }
+    let cancelled = false;
+    let loading = false;
+    const loadSnap = () => {
+      if (cancelled || loading) return;
+      loading = true;
+      const url = `${API}/devices/${stream}/frame.jpg?mode=${feedSource}&t=${Date.now()}`;
+      const pre = new Image();
+      pre.onload = () => {
+        loading = false;
+        if (!cancelled) {
+          setSnapSrc(url);
+          setImgErr(false);
+        }
+      };
+      pre.onerror = () => {
+        loading = false;
+      };
+      pre.src = url;
+    };
+    loadSnap();
+    const iv = setInterval(loadSnap, Math.max(600, snapshotIntervalMs));
+    return () => {
+      cancelled = true;
+      clearInterval(iv);
+    };
+  }, [snapshotOnly, snapshotIntervalMs, stream, feedSource, hasError, worker, hasJpeg]);
+
+  useEffect(() => {
+    if (snapshotOnly || !hasJpeg || hasError || !imgErr) return undefined;
     const t = setTimeout(() => {
       setImgErr(false);
       setStreamEpoch(v => v + 1);
     }, 2000);
     return () => clearTimeout(t);
-  }, [hasJpeg, hasError, imgErr]);
+  }, [snapshotOnly, hasJpeg, hasError, imgErr]);
 
   let borderColor = '#2a3a4f';
   let statusBadge = null;
@@ -1496,6 +1580,11 @@ function CameraSlot({
           {stream && (
             <span style={{ fontSize: 10, color: '#8ca0bc', fontWeight: 600 }}>{fps} FPS</span>
           )}
+          {stream && snapshotOnly && (
+            <span className="badge" style={{ fontSize: '8px', background: '#1e293b', color: '#94a3b8', border: '1px solid #334155' }} title="Snapshot polling to keep browser connections fast">
+              SNAP
+            </span>
+          )}
           {statusBadge}
           {stream && (
             <button
@@ -1547,6 +1636,12 @@ function CameraSlot({
                 {worker?.error || (imgErr ? 'Stream interrupted — auto-reconnecting' : 'Connecting to RTSP feed…')}
               </small>
             </div>
+          ) : snapshotOnly ? (
+            <img
+              src={snapSrc || `${API}/devices/${stream}/frame.jpg?mode=${feedSource}`}
+              alt={device?.name || stream}
+              style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
+            />
           ) : (
             <img
               key={`${stream}_${feedSource}_${streamEpoch}`}
@@ -3833,12 +3928,14 @@ function AmbulanceRegistryCard({ data, rangeHours, setRangeHours, onRefresh, onO
 
   const filtered = useMemo(() => {
     const q = searchText.trim().toUpperCase();
+    const qConf = normConfusablePlate(q);
     return rows.filter(a => {
       if (statusFilter !== 'all' && a.status !== statusFilter) return false;
       if (q) {
         const plate = (a.plate || 'PLATE NOT READ').toUpperCase();
         const cams = (a.cameras || []).map(c => (c.name || c.stream || '').toUpperCase()).join(' ');
-        if (!plate.includes(q) && !cams.includes(q)) return false;
+        const hitPlate = plate.includes(q) || (qConf && normConfusablePlate(plate).includes(qConf));
+        if (!hitPlate && !cams.includes(q)) return false;
       }
       return true;
     });
@@ -4255,18 +4352,22 @@ function RulesPanel({ rules, onUpdate }) {
       <div className="field" style={{ marginBottom: 14 }}>
         <span>Visit Gap (minutes)</span>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <input type="range" min={1} max={120} value={visitGap} onChange={e => setVisitGap(Number(e.target.value))} style={{ flex: 1 }} />
-          <b style={{ fontSize: 12, minWidth: 30 }}>{visitGap}m</b>
+          <input type="range" min={0} max={120} value={visitGap} onChange={e => setVisitGap(Number(e.target.value))} style={{ flex: 1 }} />
+          <b style={{ fontSize: 12, minWidth: 30 }}>{visitGap === 0 ? 'Off' : `${visitGap}m`}</b>
         </div>
-        <small style={{ color: '#8ca0bc', fontSize: 10 }}>Minutes of silence before a new visit starts for the same plate</small>
+        <small style={{ color: '#8ca0bc', fontSize: 10 }}>
+          {visitGap === 0 ? 'Off: keep 1 visit across all cameras until Exit Gate' : 'Minutes of silence before a new visit starts for the same plate'}
+        </small>
       </div>
       <div className="field" style={{ marginBottom: 14 }}>
         <span>Exit Grace (minutes)</span>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <input type="range" min={1} max={120} value={exitGrace} onChange={e => setExitGrace(Number(e.target.value))} style={{ flex: 1 }} />
-          <b style={{ fontSize: 12, minWidth: 30 }}>{exitGrace}m</b>
+          <input type="range" min={0} max={120} value={exitGrace} onChange={e => setExitGrace(Number(e.target.value))} style={{ flex: 1 }} />
+          <b style={{ fontSize: 12, minWidth: 30 }}>{exitGrace === 0 ? 'Off' : `${exitGrace}m`}</b>
         </div>
-        <small style={{ color: '#8ca0bc', fontSize: 10 }}>Minutes after last sighting to consider vehicle exited</small>
+        <small style={{ color: '#8ca0bc', fontSize: 10 }}>
+          {exitGrace === 0 ? 'Off: stay On Site until actually seen at an Exit Gate' : 'Minutes after last sighting to consider vehicle exited'}
+        </small>
       </div>
       <div className="field" style={{ marginBottom: 14 }}>
         <span>Correlate Window (seconds)</span>
@@ -4958,15 +5059,18 @@ function ComplianceAlertsCard({
     if (onLongStaySearchChange) return raw;
     const q = plateSearch.trim().toUpperCase();
     if (!q) return raw;
-    return raw.filter(it => (it.plate || '').includes(q) || (it.entry_camera || '').toLowerCase().includes(q.toLowerCase()));
+    const qConf = normConfusablePlate(q);
+    return raw.filter(it => (it.plate || '').includes(q) || (qConf && normConfusablePlate(it.plate).includes(qConf)) || (it.entry_camera || '').toLowerCase().includes(q.toLowerCase()));
   }, [longStayData, plateSearch, onLongStaySearchChange]);
 
   const standingItems = useMemo(() => {
     const raw = (alertsData?.alerts || []).filter(a => a.alert_type === 'standing');
     const q = plateSearch.trim().toUpperCase();
+    const qConf = normConfusablePlate(q);
     return raw.filter(a => {
       if (alertStatusFilter !== 'all' && a.status !== alertStatusFilter) return false;
-      if (q && !(a.plate || '').includes(q) && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase())) return false;
+      const pHit = (a.plate || '').includes(q) || (qConf && normConfusablePlate(a.plate).includes(qConf));
+      if (q && !pHit && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase())) return false;
       return true;
     });
   }, [alertsData, alertStatusFilter, plateSearch]);
@@ -4974,10 +5078,12 @@ function ComplianceAlertsCard({
   const zoneItems = useMemo(() => {
     const raw = (alertsData?.alerts || []).filter(a => a.alert_type === 'zone_violation');
     const q = plateSearch.trim().toUpperCase();
+    const qConf = normConfusablePlate(q);
     return raw.filter(a => {
       if (alertStatusFilter !== 'all' && a.status !== alertStatusFilter) return false;
       const zName = String(a.details?.zone_name || '').toLowerCase();
-      if (q && !(a.plate || '').includes(q) && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase()) && !zName.includes(q.toLowerCase()) && !(a.vehicle_type || '').toUpperCase().includes(q)) return false;
+      const pHit = (a.plate || '').includes(q) || (qConf && normConfusablePlate(a.plate).includes(qConf));
+      if (q && !pHit && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase()) && !zName.includes(q.toLowerCase()) && !(a.vehicle_type || '').toUpperCase().includes(q)) return false;
       return true;
     });
   }, [alertsData, alertStatusFilter, plateSearch]);
@@ -4985,9 +5091,11 @@ function ComplianceAlertsCard({
   const speedItems = useMemo(() => {
     const raw = (alertsData?.alerts || []).filter(a => a.alert_type === 'overspeed');
     const q = plateSearch.trim().toUpperCase();
+    const qConf = normConfusablePlate(q);
     return raw.filter(a => {
       if (alertStatusFilter !== 'all' && a.status !== alertStatusFilter) return false;
-      if (q && !(a.plate || '').includes(q) && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase())) return false;
+      const pHit = (a.plate || '').includes(q) || (qConf && normConfusablePlate(a.plate).includes(qConf));
+      if (q && !pHit && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase())) return false;
       return true;
     });
   }, [alertsData, alertStatusFilter, plateSearch]);
@@ -5942,6 +6050,8 @@ function App() {
   const [todayAnalytics, setTodayAnalytics] = useState(null);
   const [todayVehicleCounts, setTodayVehicleCounts] = useState(null);
   const [journeyData, setJourneyData] = useState([]);
+  const [journeyTotal, setJourneyTotal] = useState(0);
+  const [journeyWindowTotal, setJourneyWindowTotal] = useState(0);
   const [expandedJourney, setExpandedJourney] = useState(null);
   const [addOpen, setAddOpen] = useState(false);
   const [editDevice, setEditDevice] = useState(null);
@@ -5950,10 +6060,14 @@ function App() {
   useEffect(() => {
     const trimmed = searchPlate.trim();
     if (!trimmed) {
+      setCurrentPage(1);
       setDebouncedSearchPlate('');
       return;
     }
-    const tid = setTimeout(() => setDebouncedSearchPlate(trimmed), 300);
+    const tid = setTimeout(() => {
+      setCurrentPage(1);
+      setDebouncedSearchPlate(trimmed);
+    }, 300);
     return () => clearTimeout(tid);
   }, [searchPlate]);
   const [timeFilter, setTimeFilter] = useState('1h'); // '15m' | '30m' | '1h' | '2h' | '6h' | '12h' | '24h' | 'today' | 'custom'
@@ -6026,10 +6140,22 @@ function App() {
   const [compLoading, setCompLoading] = useState(true);
   const [vcLoading, setVcLoading] = useState(true);
   const [jtLoading, setJtLoading] = useState(true);
+  const [anLoading, setAnLoading] = useState(true);
   const [ambLoading, setAmbLoading] = useState(true);
 
+  const handleSetTimeFilter = useCallback((v) => { setCurrentPage(1); setTimeFilter(v); }, []);
+  const handleSetCameraFilter = useCallback((v) => { setCurrentPage(1); setSelectedCameraFilter(v); }, []);
+  const handleSetStatusFilter = useCallback((v) => { setCurrentPage(1); setSelectedStatusFilter(v); }, []);
+  const handleSetTypeFilter = useCallback((v) => { setCurrentPage(1); setSelectedTypeFilter(v); }, []);
+  const handleSetPageSize = useCallback((sz) => { setCurrentPage(1); setPageSize(sz); }, []);
+
   const vcReqRef = useRef(0);
+  const anReqRef = useRef(0);
   const jtReqRef = useRef(0);
+  const jtAbortRef = useRef(null);
+  const jtBgInFlightRef = useRef(false);
+  const anBgInFlightRef = useRef(false);
+  const stateFailStreakRef = useRef(0);
   const ambReqRef = useRef(0);
   const crowdReqRef = useRef(0);
   const compReqRef = useRef(0);
@@ -6106,47 +6232,72 @@ function App() {
     }
   }, [activeSlots, updateActiveSlots]);
 
-  // Data fetching with per-section filter loading states & stale-response guards
-  const fetchTrafficAndJourneys = useCallback(async (showLoader = false) => {
-    if (!showLoader && _bgTrafficInFlight) return;
-    const reqId = ++jtReqRef.current;
-    if (showLoader) setJtLoading(true);
-    else _bgTrafficInFlight = true;
+  // Data fetching with per-section filter loading states & stale-response/cancellation guards
+  const fetchAnalytics = useCallback(async (showLoader = false) => {
+    if (!showLoader && anBgInFlightRef.current) return;
+    const reqId = ++anReqRef.current;
+    if (showLoader) setAnLoading(true);
+    else anBgInFlightRef.current = true;
     try {
-      let jtWindowQs = 'hours=24';
-      if (timeFilter === '15m') jtWindowQs = 'hours=0.25';
-      else if (timeFilter === '30m') jtWindowQs = 'hours=0.5';
-      else if (timeFilter === '1h') jtWindowQs = 'hours=1';
-      else if (timeFilter === '2h') jtWindowQs = 'hours=2';
-      else if (timeFilter === '6h') jtWindowQs = 'hours=6';
-      else if (timeFilter === '12h') jtWindowQs = 'hours=12';
-      else if (timeFilter === '24h') jtWindowQs = 'hours=24';
-      else if (timeFilter === 'today') jtWindowQs = 'hours=today';
-      else if (timeFilter === '7d') jtWindowQs = 'hours=168';
-      else if (timeFilter === 'custom') {
-        const fMs = new Date(customStart).getTime() || 0;
-        const tMs = new Date(customEnd).getTime() || Date.now();
-        jtWindowQs = `from_ts=${fMs}&to_ts=${tMs}`;
-      }
-      const reqPriority = showLoader ? 'high' : 'normal';
-      const [analyticsData, journeyRes] = await Promise.all([
-        api('/analytics?' + jtWindowQs, null, { priority: reqPriority }),
-        api('/journeys?' + jtWindowQs + (debouncedSearchPlate ? '&plate=' + encodeURIComponent(debouncedSearchPlate) : ''), null, { priority: reqPriority, timeoutMs: 45000 })
-      ]);
-      if (reqId === jtReqRef.current) {
+      const jtWindowQs = buildJourneyWindowQs(timeFilter, customStart, customEnd);
+      const analyticsData = await api('/analytics?' + jtWindowQs, null, { priority: showLoader ? 'high' : 'normal' });
+      if (reqId === anReqRef.current) {
         setAnalytics(analyticsData);
-        setJourneyData(journeyRes.journeys || []);
+      }
+    } catch {
+      // /analytics errors do not overwrite main connection state unless /state also fails
+    } finally {
+      if (!showLoader) anBgInFlightRef.current = false;
+      if (reqId === anReqRef.current) setAnLoading(false);
+    }
+  }, [timeFilter, customStart, customEnd]);
+
+  const fetchJourneys = useCallback(async (showLoader = false) => {
+    if (!showLoader && jtBgInFlightRef.current) return;
+    const reqId = ++jtReqRef.current;
+    let ctrl = null;
+    if (showLoader) {
+      if (jtAbortRef.current) {
+        try { jtAbortRef.current.abort(); } catch { }
+      }
+      ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      jtAbortRef.current = ctrl;
+      setJtLoading(true);
+    } else {
+      jtBgInFlightRef.current = true;
+    }
+    try {
+      const params = new URLSearchParams(buildJourneyWindowQs(timeFilter, customStart, customEnd));
+      params.set('page', String(currentPage || 1));
+      params.set('limit', String(pageSize || 25));
+      if (debouncedSearchPlate) params.set('plate', debouncedSearchPlate);
+      if (selectedCameraFilter && selectedCameraFilter !== 'all') params.set('camera', selectedCameraFilter);
+      if (selectedStatusFilter && selectedStatusFilter !== 'all') params.set('status', selectedStatusFilter);
+      if (selectedTypeFilter && selectedTypeFilter !== 'all') params.set('type', selectedTypeFilter);
+      const journeyRes = await api('/journeys?' + params.toString(), null, {
+        priority: showLoader ? 'high' : 'normal',
+        timeoutMs: 30000,
+        signal: ctrl?.signal || null,
+      });
+      if (reqId === jtReqRef.current) {
+        const list = journeyRes.journeys || [];
+        const total = journeyRes.pagination?.total ?? journeyRes.count ?? list.length;
+        const winTotal = journeyRes.total_in_window ?? total;
+        setJourneyData(list);
+        setJourneyTotal(total);
+        setJourneyWindowTotal(winTotal);
         setError(null);
       }
     } catch (err) {
+      if (err?.isCancelled) return;
       if (reqId === jtReqRef.current && (showLoader || !err?.isTimeout)) {
         setError(err.message);
       }
     } finally {
-      if (!showLoader) _bgTrafficInFlight = false;
+      if (!showLoader) jtBgInFlightRef.current = false;
       if (reqId === jtReqRef.current) setJtLoading(false);
     }
-  }, [timeFilter, customStart, customEnd, debouncedSearchPlate]);
+  }, [timeFilter, customStart, customEnd, debouncedSearchPlate, selectedCameraFilter, selectedStatusFilter, selectedTypeFilter, currentPage, pageSize]);
 
   const fetchVehicleCounts = useCallback(async (showLoader = false) => {
     const reqId = ++vcReqRef.current;
@@ -6280,20 +6431,25 @@ function App() {
       // Apply fast /state immediately so camera/rule edits reflect without waiting on heavy historical analytics
       const statePromise = api('/state', null, { priority: 'high', timeoutMs: 15000 })
         .then(stateData => {
+          stateFailStreakRef.current = 0;
           if (stateData?.feed_mode) setFeedSource(stateData.feed_mode);
           setState(stateData);
           setError(null);
           return stateData;
         })
         .catch(err => {
-          setError(err.message);
+          if (err?.isCancelled) return null;
+          stateFailStreakRef.current += 1;
+          if (!isBgTick || stateFailStreakRef.current >= 2) {
+            setError(err.message);
+          }
           return null;
         });
 
       const tasks = [statePromise, fetchTodayKpis(), fetchOvercrowding(showLoaders)];
       if (!isBgTick || (tick % 2 === 0)) tasks.push(fetchAlerts());
       if (!isBgTick || (!isJtVeryHeavy && !isJtMedHeavy && (tick % 2 === 0)) || (isJtMedHeavy && (tick % 4 === 0)) || (isJtVeryHeavy && (tick % 8 === 0))) {
-        tasks.push(fetchTrafficAndJourneys(showLoaders));
+        tasks.push(fetchAnalytics(showLoaders), fetchJourneys(showLoaders));
       }
       if (!isBgTick || (!isVcHeavy && (tick % 2 === 0)) || (isVcHeavy && (tick % 8 === 0))) {
         tasks.push(fetchVehicleCounts(showLoaders));
@@ -6309,7 +6465,7 @@ function App() {
     } finally {
       if (isBgTick) pollInFlightRef.current = false;
     }
-  }, [fetchAlerts, fetchTodayKpis, fetchOvercrowding, fetchTrafficAndJourneys, fetchVehicleCounts, fetchAmbulances, fetchCompliance, timeFilter, vcRange, ambHours]);
+  }, [fetchAlerts, fetchTodayKpis, fetchOvercrowding, fetchAnalytics, fetchJourneys, fetchVehicleCounts, fetchAmbulances, fetchCompliance, timeFilter, vcRange, ambHours]);
 
   const loadState = useCallback(() => pollAll(false, true), [pollAll]);
 
@@ -6581,11 +6737,17 @@ function App() {
     return () => clearInterval(iv);
   }, []);
 
+  const anMountRef = useRef(false);
+  useEffect(() => {
+    if (!anMountRef.current) { anMountRef.current = true; return; }
+    fetchAnalytics(true);
+  }, [fetchAnalytics]);
+
   const jtMountRef = useRef(false);
   useEffect(() => {
     if (!jtMountRef.current) { jtMountRef.current = true; return; }
-    fetchTrafficAndJourneys(true);
-  }, [fetchTrafficAndJourneys]);
+    fetchJourneys(true);
+  }, [fetchJourneys]);
 
   const vcMountRef = useRef(false);
   useEffect(() => {
@@ -6617,85 +6779,37 @@ function App() {
     fetchOvercrowding(true);
   }, [crowdStreamFilter, fetchOvercrowding]);
 
-  // Filter journeys in real-time in front of the user
-  const filteredJourneys = useMemo(() => {
-    const now = Date.now();
-    let minTs = 0;
-    let maxTs = Infinity;
-
-    if (timeFilter === '15m') minTs = now - 15 * 60 * 1000;
-    else if (timeFilter === '30m') minTs = now - 30 * 60 * 1000;
-    else if (timeFilter === '1h') minTs = now - 60 * 60 * 1000;
-    else if (timeFilter === '2h') minTs = now - 2 * 60 * 60 * 1000;
-    else if (timeFilter === '6h') minTs = now - 6 * 60 * 60 * 1000;
-    else if (timeFilter === '12h') minTs = now - 12 * 60 * 60 * 1000;
-    else if (timeFilter === '24h') minTs = now - 24 * 60 * 60 * 1000;
-    else if (timeFilter === '7d') minTs = now - 7 * 24 * 60 * 60 * 1000;
-    else if (timeFilter === 'today') {
-      const istDateStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }); // YYYY-MM-DD in IST
-      minTs = new Date(`${istDateStr}T00:00:00+05:30`).getTime();
-    } else if (timeFilter === 'custom') {
-      minTs = new Date(customStart).getTime() || 0;
-      maxTs = new Date(customEnd).getTime() || Infinity;
-    }
-
-    return (journeyData || []).filter(j => {
-      // Time filter
-      if (j.first_at < minTs || j.first_at > maxTs) return false;
-
-      // Status filter
-      if (selectedStatusFilter !== 'all' && j.status !== selectedStatusFilter) {
-        return false;
-      }
-
-      // Vehicle type filter
-      const jType = String(j.vehicle_type || 'car').toLowerCase();
-      if (selectedTypeFilter !== 'all' && jType !== selectedTypeFilter) {
-        return false;
-      }
-
-      // Camera filter
-      if (selectedCameraFilter === 'role_entry') {
-        const matches = (j.entry?.role === 'entry') || (j.cameras || []).some(c => c.role === 'entry');
-        if (!matches) return false;
-      } else if (selectedCameraFilter === 'role_exit') {
-        const matches = (j.exit?.role === 'exit') || (j.cameras || []).some(c => c.role === 'exit');
-        if (!matches) return false;
-      } else if (selectedCameraFilter === 'role_checkpoint') {
-        const matches = (j.cameras || []).some(c => c.role === 'checkpoint' || (c.role !== 'entry' && c.role !== 'exit'));
-        if (!matches) return false;
-      } else if (selectedCameraFilter !== 'all') {
-        const matchesCam = (j.cameras || []).some(c => c.stream === selectedCameraFilter || c.name === selectedCameraFilter)
-          || j.entry?.stream === selectedCameraFilter
-          || j.exit?.stream === selectedCameraFilter;
-        if (!matchesCam) return false;
-      }
-
-      // Search plate filter
-      if (searchPlate && !j.plate.includes(searchPlate.toUpperCase().trim())) {
-        return false;
-      }
-
-      return true;
-    });
-  }, [journeyData, timeFilter, customStart, customEnd, selectedStatusFilter, selectedTypeFilter, selectedCameraFilter, searchPlate]);
-
-  // Download ONLY the filtered list in front of the user
-  const handleExportExcel = () => {
-    if (!filteredJourneys || filteredJourneys.length === 0) {
+  // Download ONLY the filtered list matching current server filters
+  const handleExportExcel = async () => {
+    if (!journeyTotal) {
       alert('No vehicle journeys match the selected criteria to export.');
       return;
     }
     setIsExporting(true);
     try {
       const apiOrigin = window.location.port === '8190' ? 'http://124.123.89.162:31016' : window.location.origin;
+      let rowsToExport = journeyData;
+      if (journeyData.length < journeyTotal) {
+        const params = new URLSearchParams(buildJourneyWindowQs(timeFilter, customStart, customEnd));
+        params.set('limit', '50000');
+        if (debouncedSearchPlate) params.set('plate', debouncedSearchPlate);
+        if (selectedCameraFilter && selectedCameraFilter !== 'all') params.set('camera', selectedCameraFilter);
+        if (selectedStatusFilter && selectedStatusFilter !== 'all') params.set('status', selectedStatusFilter);
+        if (selectedTypeFilter && selectedTypeFilter !== 'all') params.set('type', selectedTypeFilter);
+        const fullRes = await api('/journeys?' + params.toString(), null, { priority: 'high', timeoutMs: 45000 });
+        rowsToExport = fullRes.journeys || [];
+      }
+      if (!rowsToExport.length) {
+        alert('No vehicle journeys match the selected criteria to export.');
+        return;
+      }
 
       exportJourneysToExcel({
-        journeys: filteredJourneys,
+        journeys: rowsToExport,
         apiOrigin
       });
 
-      setExportNotice(`✅ Downloaded Excel: ${filteredJourneys.length} filtered vehicles!`);
+      setExportNotice(`✅ Downloaded Excel: ${rowsToExport.length} filtered vehicles!`);
       setTimeout(() => setExportNotice(null), 4000);
     } catch (err) {
       alert('Error exporting Excel: ' + err.message);
@@ -6705,24 +6819,16 @@ function App() {
   };
 
   const handleClearFilters = () => {
+    setCurrentPage(1);
     setSelectedCameraFilter('all');
     setSelectedStatusFilter('all');
     setSelectedTypeFilter('all');
     setSearchPlate('');
+    setDebouncedSearchPlate('');
     setTimeFilter('1h');
   };
 
-  // Reset page when filters change
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [selectedCameraFilter, selectedStatusFilter, selectedTypeFilter, searchPlate, timeFilter, pageSize]);
-
-  // Pagination calculation
-  const totalPages = Math.max(1, Math.ceil(filteredJourneys.length / pageSize));
-  const paginatedJourneys = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
-    return filteredJourneys.slice(start, start + pageSize);
-  }, [filteredJourneys, currentPage, pageSize]);
+  const safeJourneyPage = Math.min(currentPage, Math.max(1, Math.ceil(journeyTotal / pageSize)));
 
   // Dynamic video height and grid template columns based on number of active camera slots
   const slotCount = activeSlots.length;
@@ -6898,22 +7004,31 @@ function App() {
             borderRadius: '0 0 14px 14px'
           }}
         >
-          {activeSlots.map((stream, i) => (
-            <CameraSlot
-              key={i + '-' + (stream || 'empty') + '-' + feedSource}
-              slotIndex={i}
-              stream={stream}
-              devices={devices}
-              activeSlots={activeSlots}
-              onChangeSlot={handleSlotChange}
-              onRemoveSlot={handleRemoveSlot}
-              onFullscreen={(s) => setFullscreenStream(s)}
-              canRemove={activeSlots.length > 1}
-              engineWorkers={engine?.workers}
-              videoHeight={videoHeight}
-              feedSource={feedSource}
-            />
-          ))}
+          {(() => {
+            let liveMjpegIdx = 0;
+            return activeSlots.map((stream, i) => {
+              const rank = stream ? (liveMjpegIdx++) : 999;
+              const useSnapshot = Boolean(fullscreenStream) || rank >= 4;
+              return (
+                <CameraSlot
+                  key={i + '-' + (stream || 'empty') + '-' + feedSource}
+                  slotIndex={i}
+                  stream={stream}
+                  devices={devices}
+                  activeSlots={activeSlots}
+                  onChangeSlot={handleSlotChange}
+                  onRemoveSlot={handleRemoveSlot}
+                  onFullscreen={(s) => setFullscreenStream(s)}
+                  canRemove={activeSlots.length > 1}
+                  engineWorkers={engine?.workers}
+                  videoHeight={videoHeight}
+                  feedSource={feedSource}
+                  snapshotOnly={useSnapshot}
+                  snapshotIntervalMs={fullscreenStream ? 2500 : 1200}
+                />
+              );
+            });
+          })()}
         </div>
       </div>
 
@@ -6926,8 +7041,8 @@ function App() {
             analytics={analytics}
             devices={devices}
             timeFilter={timeFilter}
-            setTimeFilter={setTimeFilter}
-            loading={jtLoading}
+            setTimeFilter={handleSetTimeFilter}
+            loading={anLoading}
           />
 
           {/* Journey Table Card */}
@@ -6937,7 +7052,7 @@ function App() {
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <h3 style={{ margin: 0, fontSize: 16 }}>🚗 Vehicle Journeys</h3>
                 <span className="badge" style={{ background: '#eef2f9', color: '#37465e', fontSize: 11, fontWeight: 700 }}>
-                  {filteredJourneys.length} matching filter{filteredJourneys.length !== 1 ? 's' : ''}
+                  {journeyTotal} matching filter{journeyTotal !== 1 ? 's' : ''}
                 </span>
                 <LoadingPill show={jtLoading} text="Loading…" />
                 {exportNotice && (
@@ -6951,7 +7066,7 @@ function App() {
               <button
                 className="btn sm"
                 onClick={handleExportExcel}
-                disabled={isExporting || filteredJourneys.length === 0}
+                disabled={isExporting || journeyTotal === 0}
                 style={{
                   background: '#17835c',
                   color: '#fff',
@@ -6962,13 +7077,13 @@ function App() {
                   display: 'flex',
                   alignItems: 'center',
                   gap: 8,
-                  cursor: filteredJourneys.length > 0 ? 'pointer' : 'not-allowed',
+                  cursor: journeyTotal > 0 ? 'pointer' : 'not-allowed',
                   boxShadow: '0 2px 10px -2px rgba(23,131,92,0.55)'
                 }}
                 title="Download this exact filtered list as an Excel spreadsheet with photo links"
               >
                 {isExporting ? <span className="spin-ring" /> : <span style={{ fontSize: 13 }}>📥</span>}
-                <span>{isExporting ? 'Generating Excel…' : `Download Filtered Excel (${filteredJourneys.length} Vehicles)`}</span>
+                <span>{isExporting ? 'Generating Excel…' : `Download Filtered Excel (${journeyTotal} Vehicles)`}</span>
               </button>
             </div>
 
@@ -6982,7 +7097,7 @@ function App() {
                 <span style={{ fontSize: 10, fontWeight: 700, color: '#8ca0bc', textTransform: 'uppercase' }}>⏱ Time:</span>
                 <select
                   value={timeFilter}
-                  onChange={e => setTimeFilter(e.target.value)}
+                  onChange={e => handleSetTimeFilter(e.target.value)}
                   style={{ padding: '6px 10px', border: '1px solid #dfe6f0', borderRadius: 7, fontSize: 11, fontWeight: 700, background: '#fff' }}
                 >
                   <option value="15m">Last 15 Mins</option>
@@ -7003,7 +7118,7 @@ function App() {
                 <span style={{ fontSize: 10, fontWeight: 700, color: '#8ca0bc', textTransform: 'uppercase' }}>📹 Camera:</span>
                 <select
                   value={selectedCameraFilter}
-                  onChange={e => setSelectedCameraFilter(e.target.value)}
+                  onChange={e => handleSetCameraFilter(e.target.value)}
                   style={{ padding: '6px 10px', border: '1px solid #dfe6f0', borderRadius: 7, fontSize: 11, fontWeight: 700, background: '#fff' }}
                 >
                   <option value="all">All Cameras ({devices.length})</option>
@@ -7025,7 +7140,7 @@ function App() {
                 <span style={{ fontSize: 10, fontWeight: 700, color: '#8ca0bc', textTransform: 'uppercase' }}>🚦 Status:</span>
                 <select
                   value={selectedStatusFilter}
-                  onChange={e => setSelectedStatusFilter(e.target.value)}
+                  onChange={e => handleSetStatusFilter(e.target.value)}
                   style={{ padding: '6px 10px', border: '1px solid #dfe6f0', borderRadius: 7, fontSize: 11, fontWeight: 700, background: '#fff' }}
                 >
                   <option value="all">All Statuses</option>
@@ -7039,7 +7154,7 @@ function App() {
                 <span style={{ fontSize: 10, fontWeight: 700, color: '#8ca0bc', textTransform: 'uppercase' }}>🚘 Vehicle Type:</span>
                 <select
                   value={selectedTypeFilter}
-                  onChange={e => setSelectedTypeFilter(e.target.value)}
+                  onChange={e => handleSetTypeFilter(e.target.value)}
                   style={{ padding: '6px 10px', border: '1px solid #dfe6f0', borderRadius: 7, fontSize: 11, fontWeight: 700, background: '#fff' }}
                 >
                   <option value="all">All Vehicle Types</option>
@@ -7083,7 +7198,7 @@ function App() {
                   <input
                     type="datetime-local"
                     value={customStart}
-                    onChange={e => setCustomStart(e.target.value)}
+                    onChange={e => { setCurrentPage(1); setCustomStart(e.target.value); }}
                     style={{ border: '1px solid #bfe2d4', borderRadius: 6, fontSize: 11, padding: '4px 6px', fontWeight: 600, background: '#fff' }}
                   />
                 </div>
@@ -7092,7 +7207,7 @@ function App() {
                   <input
                     type="datetime-local"
                     value={customEnd}
-                    onChange={e => setCustomEnd(e.target.value)}
+                    onChange={e => { setCurrentPage(1); setCustomEnd(e.target.value); }}
                     style={{ border: '1px solid #bfe2d4', borderRadius: 6, fontSize: 11, padding: '4px 6px', fontWeight: 600, background: '#fff' }}
                   />
                 </div>
@@ -7101,6 +7216,7 @@ function App() {
                   onClick={() => {
                     const d = new Date();
                     d.setHours(d.getHours() - 1);
+                    setCurrentPage(1);
                     setCustomStart(d.toISOString().slice(0, 16));
                     setCustomEnd(new Date().toISOString().slice(0, 16));
                   }}
@@ -7113,6 +7229,7 @@ function App() {
                   onClick={() => {
                     const d = new Date();
                     d.setHours(0, 0, 0, 0);
+                    setCurrentPage(1);
                     setCustomStart(d.toISOString().slice(0, 16));
                     setCustomEnd(new Date().toISOString().slice(0, 16));
                   }}
@@ -7130,10 +7247,10 @@ function App() {
               fontSize: 11, color: '#5d7089', fontWeight: 600
             }}>
               <div>
-                Showing <b>{filteredJourneys.length}</b> vehicles in list
-                {filteredJourneys.length !== journeyData.length && (
+                Showing <b>{journeyData.length}</b> of <b>{journeyTotal}</b> vehicles
+                {journeyTotal !== journeyWindowTotal && (
                   <span style={{ color: '#8ca0bc', marginLeft: 6 }}>
-                    (filtered from {journeyData.length} in database)
+                    (filtered from {journeyWindowTotal} in database)
                   </span>
                 )}
               </div>
@@ -7141,7 +7258,7 @@ function App() {
                 <span>Rows per page:</span>
                 <select
                   value={pageSize}
-                  onChange={e => setPageSize(Number(e.target.value))}
+                  onChange={e => handleSetPageSize(Number(e.target.value))}
                   style={{ padding: '3px 6px', border: '1px solid #dfe6f0', borderRadius: 5, fontSize: 11, fontWeight: 600, background: '#fff' }}
                 >
                   <option value={15}>15</option>
@@ -7173,7 +7290,7 @@ function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {paginatedJourneys.map((j, i) => {
+                    {journeyData.map((j, i) => {
                       const jKey = `${j.plate || ''}_${j.first_at || i}`;
                       return (
                         <JourneyFlow
@@ -7185,7 +7302,7 @@ function App() {
                         />
                       );
                     })}
-                    {filteredJourneys.length === 0 && (
+                    {journeyData.length === 0 && (
                       <tr><td colSpan={10} className="empty">No vehicle journeys match the selected criteria</td></tr>
                     )}
                   </tbody>
@@ -7195,14 +7312,14 @@ function App() {
 
             {/* Pagination Controls */}
             <TablePaginator
-              page={currentPage}
+              page={safeJourneyPage}
               pageSize={pageSize}
-              totalItems={filteredJourneys.length}
+              totalItems={journeyTotal}
               onPageChange={setCurrentPage}
-              onPageSizeChange={setPageSize}
+              onPageSizeChange={handleSetPageSize}
               pageSizeOptions={[15, 25, 50, 100]}
               itemLabel="journeys"
-              extraInfo={filteredJourneys.length !== journeyData.length ? `(filtered from ${journeyData.length} total)` : null}
+              extraInfo={journeyTotal !== journeyWindowTotal ? `(filtered from ${journeyWindowTotal} total)` : null}
               showWhenEmpty
             />
           </div>
@@ -7211,7 +7328,7 @@ function App() {
           <InflowVolumeTimelineCard
             analytics={analytics}
             timeFilter={timeFilter}
-            loading={jtLoading}
+            loading={anLoading}
           />
 
           {/* ── Remaining Cameras — Live Only (Never Saved to DB) ── */}

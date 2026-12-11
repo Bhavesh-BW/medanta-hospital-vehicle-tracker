@@ -10,10 +10,12 @@ Auth: X-Local-Vision-Key header, same shared key as the other vision services.
 """
 import base64
 import collections
+import contextlib
 import gzip
 import hmac
 import html
 import json
+import math
 import os
 import pathlib
 import re
@@ -1896,9 +1898,123 @@ class Detector:
                     vehicles.append(synth_v)
 
         return detections, vehicles
+def _normalize_conf_key(plate):
+    """Normalize a license plate to alphanumeric uppercase with OCR confusables mapped."""
+    return _CLEAN_PLATE_RE.sub('', str(plate or '').upper()).translate(_VC_CONFUSABLE)
+
+
+def _can_match_visit_candidate(v, ts, stream, role, gap_ms, grace_ms, allow_1edit=False):
+    """Evaluate whether a sighting can attach to visit dict v under timed or exit-only rules."""
+    if v.get('auto_closed'):
+        return False, False
+    if v.get('exit_confirmed'):
+        if role == 'exit' and 0 <= (ts - v['last_ts']) <= 60000:
+            return True, False
+        return False, False
+    dt = ts - v['last_ts']
+    if gap_ms > 0:
+        if dt < 0 or dt > gap_ms:
+            return False, False
+        if not allow_1edit:
+            return True, False
+        win_cross = grace_ms if grace_ms > 0 else gap_ms
+        same_stream_jitter = (stream == v['last_stream'] and dt <= 25000)
+        cross_cam_visit = (stream != v['last_stream'] and dt <= win_cross)
+        return (same_stream_jitter or cross_cam_visit), False
+    # Exit-Gate-Only mode (gap_ms == 0): auto-close stale un-exited visits on main Entry Gate re-entry (>= 6h)
+    if role == 'entry' and (ts - v['entry_ts']) >= 6 * 3600000 and dt >= 6 * 3600000:
+        return False, True
+    if dt < 0:
+        return False, False
+    return True, False
+
+
+def _apply_sighting_to_visit_dict(v, sid, stream, role, plate, conf_key, conf, ts, has_ph, has_pl, vtype, devices, gap_ms, is_new=False):
+    """Merge a sighting into an in-memory visit summary dictionary consistently."""
+    norm_vt = normalize_vehicle_type(vtype)
+    conf_f = round(float(conf if conf is not None else 0.70), 3)
+    v['reads_meta'].append([plate, conf_f, norm_vt])
+    v['reads_count'] += 1
+    v['all_plates_set'].add(plate)
+    v['all_conf_set'].add(conf_key)
+
+    slot = None
+    for cam in v['cameras']:
+        if cam['stream'] == stream:
+            slot = cam
+            break
+    if slot is None:
+        slot = {
+            'id': None, 'photo_id': None, 'plate_id': None, 'stream': stream,
+            'reads': 0, 'first': ts, 'last': ts, 'confidence': 0.0
+        }
+        v['cameras'].append(slot)
+    slot['reads'] += 1
+    if ts < slot['first']:
+        slot['first'] = ts
+    if ts > slot['last']:
+        slot['last'] = ts
+    slot['confidence'] = max(float(slot.get('confidence') or 0.0), float(conf or 0.0))
+    if has_ph:
+        slot['photo_id'] = sid
+        slot['id'] = sid
+        if has_pl:
+            slot['plate_id'] = sid
+    else:
+        if has_pl and not slot.get('plate_id'):
+            slot['plate_id'] = sid
+        if slot.get('id') is None:
+            slot['id'] = sid
+
+    if is_new:
+        v['exit_confirmed'] = 1 if role == 'exit' else 0
+    elif role == 'exit' and (gap_ms > 0 or (ts - v['entry_ts']) >= 45000):
+        v['exit_confirmed'] = 1
+
+    v['last_id'] = sid
+    v['last_stream'] = stream
+    v['last_role'] = role
+    v['last_ts'] = ts
+    v['last_has_photo'] = 1 if has_ph else 0
+    v['last_has_plate'] = 1 if has_pl else 0
+    v['last_conf'] = float(conf or 0.0)
+
+    pseudo_reads = [{'plate': rm[0], 'confidence': rm[1], 'vehicle_type': rm[2]} for rm in v['reads_meta']]
+    v['plate'] = _pick_journey_plate(pseudo_reads)
+    v['conf_key'] = _normalize_conf_key(v['plate']) or conf_key
+    v['p3'] = v['conf_key'][:3] if len(v['conf_key']) >= 7 else ''
+    v['s3'] = v['conf_key'][-3:] if len(v['conf_key']) >= 7 else ''
+    v['vehicle_type'] = _pick_journey_vtype(pseudo_reads)
+
+    streams_ord = [c['stream'] for c in v['cameras']]
+    roles_ord = []
+    has_cp = 0
+    cam_names = []
+    for st in streams_ord:
+        d_info = devices.get(st, {})
+        r_st = str(d_info.get('role') or 'unassigned').lower()
+        if r_st not in roles_ord:
+            roles_ord.append(r_st)
+        if r_st == 'checkpoint' or (r_st not in ('entry', 'exit')):
+            has_cp = 1
+        c_nm = str(d_info.get('name') or st).strip().upper()
+        if c_nm:
+            cam_names.append(c_nm)
+    v['has_checkpoint_cam'] = has_cp
+    v['camera_streams_csv'] = ',' + ','.join(streams_ord) + ','
+    v['camera_roles_csv'] = ',' + ','.join(roles_ord) + ','
+    raw_clean_set = {_CLEAN_PLATE_RE.sub('', p) for p in v['all_plates_set']}
+    blob_tokens = sorted(
+        {t for t in (v['all_plates_set'] | raw_clean_set | v['all_conf_set'] | {s.upper() for s in streams_ord} | set(cam_names)) if t}
+    )
+    v['search_blob'] = ' '.join(blob_tokens)
+
+
 class Store:
     def __init__(self, path):
         pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db_path = str(path)
+        self._is_memory = (self.db_path == ':memory:' or 'mode=memory' in self.db_path)
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.execute('PRAGMA journal_mode=WAL')
         for _pragma in (
@@ -1913,6 +2029,13 @@ class Store:
             except Exception:
                 pass
         self.lock = threading.RLock()
+        self._ro_local = threading.local()
+        self._ro_conns = []
+        self._ro_list_lock = threading.Lock()
+        self._closed = False
+        self._last_prune_mono = 0.0
+        self._has_visits_fts = False
+        self._max_visit_last_ts = 0
         self._cache_lock = threading.Lock()
         self._versions = {'meta': 0, 'sightings': 0, 'vc': 0, 'amb': 0, 'alerts': 0, 'crowd': 0}
         self._cache = {}
@@ -1927,6 +2050,48 @@ class Store:
                 CREATE TABLE IF NOT EXISTS sightings(id TEXT PRIMARY KEY, stream TEXT NOT NULL, plate TEXT NOT NULL, confidence REAL, ts INTEGER NOT NULL, photo BLOB, plate_photo BLOB);
                 CREATE INDEX IF NOT EXISTS sight_plate ON sightings(plate, ts);
                 CREATE INDEX IF NOT EXISTS sight_ts ON sightings(ts);
+                CREATE TABLE IF NOT EXISTS sightings_meta(id TEXT PRIMARY KEY, stream TEXT NOT NULL, plate TEXT NOT NULL, conf_key TEXT NOT NULL, confidence REAL, ts INTEGER NOT NULL, has_photo INTEGER NOT NULL DEFAULT 0, has_plate_photo INTEGER NOT NULL DEFAULT 0, vehicle_type TEXT NOT NULL DEFAULT 'car');
+                CREATE INDEX IF NOT EXISTS sm_ts ON sightings_meta(ts);
+                CREATE INDEX IF NOT EXISTS sm_conf_ts ON sightings_meta(conf_key, ts DESC);
+                CREATE INDEX IF NOT EXISTS sm_plate_ts ON sightings_meta(plate, ts DESC);
+                CREATE TABLE IF NOT EXISTS visits(
+                    visit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plate TEXT NOT NULL,
+                    conf_key TEXT NOT NULL,
+                    all_plates TEXT NOT NULL,
+                    all_conf_plates TEXT NOT NULL,
+                    p3 TEXT NOT NULL DEFAULT '',
+                    s3 TEXT NOT NULL DEFAULT '',
+                    vehicle_type TEXT NOT NULL DEFAULT 'car',
+                    entry_id TEXT,
+                    entry_stream TEXT NOT NULL,
+                    entry_ts INTEGER NOT NULL,
+                    entry_has_photo INTEGER NOT NULL DEFAULT 0,
+                    entry_has_plate INTEGER NOT NULL DEFAULT 0,
+                    entry_conf REAL DEFAULT 0,
+                    last_id TEXT,
+                    last_stream TEXT NOT NULL,
+                    last_role TEXT NOT NULL DEFAULT 'checkpoint',
+                    last_ts INTEGER NOT NULL,
+                    last_has_photo INTEGER NOT NULL DEFAULT 0,
+                    last_has_plate INTEGER NOT NULL DEFAULT 0,
+                    last_conf REAL DEFAULT 0,
+                    exit_confirmed INTEGER NOT NULL DEFAULT 0,
+                    auto_closed INTEGER NOT NULL DEFAULT 0,
+                    has_checkpoint_cam INTEGER NOT NULL DEFAULT 0,
+                    reads_count INTEGER NOT NULL DEFAULT 1,
+                    camera_streams_csv TEXT NOT NULL DEFAULT '',
+                    camera_roles_csv TEXT NOT NULL DEFAULT '',
+                    search_blob TEXT NOT NULL DEFAULT '',
+                    cameras_json TEXT NOT NULL DEFAULT '[]',
+                    reads_meta_json TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE INDEX IF NOT EXISTS idx_visits_entry_ts ON visits(entry_ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_visits_last_ts ON visits(last_ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_visits_conf_last ON visits(conf_key, last_ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_visits_vtype_entry ON visits(vehicle_type, entry_ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_visits_open_p3 ON visits(p3, last_ts DESC) WHERE exit_confirmed = 0 AND auto_closed = 0;
+                CREATE INDEX IF NOT EXISTS idx_visits_open_s3 ON visits(s3, last_ts DESC) WHERE exit_confirmed = 0 AND auto_closed = 0;
                 CREATE TABLE IF NOT EXISTS passages(id INTEGER PRIMARY KEY AUTOINCREMENT, stream TEXT NOT NULL, count INTEGER, ts INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS passage_ts ON passages(ts);
                 CREATE TABLE IF NOT EXISTS vehicle_counts(id TEXT PRIMARY KEY, stream TEXT NOT NULL, direction TEXT NOT NULL, vehicle_type TEXT NOT NULL, plate TEXT, track_id INTEGER, confidence REAL, ts INTEGER NOT NULL, gate_group TEXT DEFAULT '', merged_streams TEXT DEFAULT '');
@@ -1960,8 +2125,32 @@ class Store:
                 CREATE INDEX IF NOT EXISTS valerts_type_ts ON vehicle_alerts(alert_type, triggered_at DESC);
                 CREATE INDEX IF NOT EXISTS valerts_status ON vehicle_alerts(status, alert_type, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS valerts_key ON vehicle_alerts(track_key, status);
+                CREATE INDEX IF NOT EXISTS valerts_trig_ts ON vehicle_alerts(triggered_at DESC);
                 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             ''')
+            try:
+                self.db.executescript('''
+                    CREATE VIRTUAL TABLE IF NOT EXISTS visits_fts USING fts5(
+                        search_blob,
+                        content='visits',
+                        content_rowid='visit_id',
+                        tokenize='trigram'
+                    );
+                    CREATE TRIGGER IF NOT EXISTS visits_ai AFTER INSERT ON visits BEGIN
+                        INSERT INTO visits_fts(rowid, search_blob) VALUES (new.visit_id, new.search_blob);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS visits_ad AFTER DELETE ON visits BEGIN
+                        INSERT INTO visits_fts(visits_fts, rowid, search_blob) VALUES ('delete', old.visit_id, old.search_blob);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS visits_au AFTER UPDATE OF search_blob ON visits BEGIN
+                        INSERT INTO visits_fts(visits_fts, rowid, search_blob) VALUES ('delete', old.visit_id, old.search_blob);
+                        INSERT INTO visits_fts(rowid, search_blob) VALUES (new.visit_id, new.search_blob);
+                    END;
+                ''')
+                self._has_visits_fts = True
+            except Exception as fts_err:
+                self._has_visits_fts = False
+                print("FTS5 trigram unavailable (using indexed fallback):", fts_err)
             for tbl, col, col_def in [
                 ("devices", "url", "TEXT DEFAULT ''"),
                 ("devices", "masks", "TEXT DEFAULT '[]'"),
@@ -2023,6 +2212,462 @@ class Store:
                         self.add_device(d['stream'], d['name'], d['role'], d['anpr'], d['url'])
             except Exception as e:
                 print("Default devices seed note:", e)
+            self._sync_sightings_meta()
+            sm_cnt = self.db.execute("SELECT COUNT(*) FROM sightings_meta").fetchone()[0]
+            vis_cnt = self.db.execute("SELECT COUNT(*) FROM visits").fetchone()[0]
+            ver_row = self.db.execute("SELECT value FROM settings WHERE key='visits_schema_v'").fetchone()
+            schema_ver = ver_row[0] if ver_row else None
+            if schema_ver != '1' or (sm_cnt > 0 and vis_cnt == 0):
+                self.rebuild_visits()
+                self.db.execute("INSERT INTO settings VALUES('visits_schema_v','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+                self.db.commit()
+            self._max_visit_last_ts = int(self.db.execute("SELECT COALESCE(MAX(last_ts), 0) FROM visits").fetchone()[0] or 0)
+    def _read_conn(self):
+        """Return a thread-local read-only WAL connection and lock context (lock-free when WAL RO succeeds)."""
+        if self._is_memory or self._closed:
+            return self.db, self.lock
+        conn = getattr(self._ro_local, 'conn', None)
+        if conn is not None:
+            return conn, contextlib.nullcontext()
+        try:
+            uri = pathlib.Path(self.db_path).resolve().as_uri() + '?mode=ro'
+            conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            for _pragma in (
+                'PRAGMA temp_store=MEMORY',
+                'PRAGMA cache_size=-16384',
+                'PRAGMA mmap_size=268435456',
+                'PRAGMA busy_timeout=15000',
+                'PRAGMA query_only=ON',
+            ):
+                try:
+                    conn.execute(_pragma)
+                except Exception:
+                    pass
+            self._ro_local.conn = conn
+            with self._ro_list_lock:
+                self._ro_conns.append(conn)
+            return conn, contextlib.nullcontext()
+        except Exception:
+            return self.db, self.lock
+    def close(self):
+        """Close all thread-local read-only connections and the writer connection safely."""
+        self._closed = True
+        with self._ro_list_lock:
+            ro_list = list(self._ro_conns)
+            self._ro_conns.clear()
+        for c in ro_list:
+            try:
+                c.close()
+            except Exception:
+                pass
+        with self.lock:
+            try:
+                self.db.close()
+            except Exception:
+                pass
+    def _sync_sightings_meta(self):
+        """Ensure BLOB-free sightings_meta table stays in sync with sightings."""
+        with self.lock:
+            states_sql = "','".join(s.upper() for s in INDIAN_STATES)
+            try:
+                self.db.execute("DELETE FROM sightings_meta WHERE plate LIKE 'EX1T%' OR plate LIKE 'NO4L%' OR plate LIKE 'MEDAN%' OR plate LIKE 'GATE%' OR length(plate) < 8")
+                self.db.execute(f"DELETE FROM sightings_meta WHERE substr(plate, 1, 2) NOT IN ('{states_sql}')")
+            except Exception:
+                pass
+            s_cnt = self.db.execute('SELECT COUNT(*) FROM sightings').fetchone()[0]
+            m_cnt = self.db.execute('SELECT COUNT(*) FROM sightings_meta').fetchone()[0]
+            if s_cnt == m_cnt:
+                return
+            self.db.execute('DELETE FROM sightings_meta WHERE id NOT IN (SELECT id FROM sightings)')
+            cols = self._sightings_cols or [r[1] for r in self.db.execute('PRAGMA table_info(sightings)').fetchall()]
+            self._sightings_cols = cols
+            v_expr = "COALESCE(vehicle_type,'car')" if 'vehicle_type' in cols else "'car'"
+            cur = self.db.execute(
+                f"SELECT id, stream, plate, confidence, ts, (photo IS NOT NULL), (plate_photo IS NOT NULL), {v_expr} "
+                "FROM sightings WHERE id NOT IN (SELECT id FROM sightings_meta) ORDER BY ts"
+            )
+            batch = []
+            for r in cur:
+                p_up = str(r[2] or '').upper()
+                batch.append((
+                    r[0], r[1], p_up, _normalize_conf_key(p_up),
+                    r[3], int(r[4]), int(bool(r[5])), int(bool(r[6])), normalize_vehicle_type(r[7])
+                ))
+                if len(batch) >= 5000:
+                    self.db.executemany(
+                        'INSERT OR REPLACE INTO sightings_meta(id,stream,plate,conf_key,confidence,ts,has_photo,has_plate_photo,vehicle_type) VALUES(?,?,?,?,?,?,?,?,?)',
+                        batch
+                    )
+                    batch.clear()
+            if batch:
+                self.db.executemany(
+                    'INSERT OR REPLACE INTO sightings_meta(id,stream,plate,conf_key,confidence,ts,has_photo,has_plate_photo,vehicle_type) VALUES(?,?,?,?,?,?,?,?,?)',
+                    batch
+                )
+            self.db.commit()
+    def maybe_prune_retention(self, now_ms=None):
+        """Run 30-day retention cleanup at most once every 600s instead of per-insert."""
+        now_mono = time.monotonic()
+        if (now_mono - self._last_prune_mono) < 600.0:
+            return False
+        self._last_prune_mono = now_mono
+        cutoff = int((now_ms if now_ms is not None else time.time() * 1000) - 30 * 86400000)
+        with self.lock:
+            c1 = self.db.execute('DELETE FROM sightings WHERE ts<?', (cutoff,)).rowcount
+            self.db.execute('DELETE FROM sightings_meta WHERE ts<?', (cutoff,))
+            c2 = self.db.execute('DELETE FROM visits WHERE last_ts<?', (cutoff,)).rowcount
+            self.db.execute('DELETE FROM passages WHERE ts<?', (cutoff,))
+            self.db.commit()
+        if c1 or c2:
+            self._bump_version('sightings')
+        return True
+    @staticmethod
+    def _row_to_visit_state(row):
+        all_p = [p for p in str(row[3] or '').split(',') if p]
+        all_c = [c for c in str(row[4] or '').split(',') if c]
+        try:
+            cams = json.loads(row[28]) if row[28] else []
+        except Exception:
+            cams = []
+        try:
+            rmeta = json.loads(row[29]) if row[29] else []
+        except Exception:
+            rmeta = []
+        return {
+            'visit_id': row[0],
+            'plate': row[1],
+            'conf_key': row[2],
+            'all_plates_set': set(all_p),
+            'all_conf_set': set(all_c),
+            'p3': row[5] or '',
+            's3': row[6] or '',
+            'vehicle_type': row[7] or 'car',
+            'entry_id': row[8],
+            'entry_stream': row[9],
+            'entry_ts': int(row[10]),
+            'entry_has_photo': int(row[11] or 0),
+            'entry_has_plate': int(row[12] or 0),
+            'entry_conf': float(row[13] or 0.0),
+            'last_id': row[14],
+            'last_stream': row[15],
+            'last_role': row[16] or 'checkpoint',
+            'last_ts': int(row[17]),
+            'last_has_photo': int(row[18] or 0),
+            'last_has_plate': int(row[19] or 0),
+            'last_conf': float(row[20] or 0.0),
+            'exit_confirmed': int(row[21] or 0),
+            'auto_closed': int(row[22] or 0),
+            'has_checkpoint_cam': int(row[23] or 0),
+            'reads_count': int(row[24] or 1),
+            'camera_streams_csv': row[25] or '',
+            'camera_roles_csv': row[26] or '',
+            'search_blob': row[27] or '',
+            'cameras': cams,
+            'reads_meta': rmeta,
+        }
+    @staticmethod
+    def _visit_insert_params(v):
+        return (
+            v['plate'], v['conf_key'], ','.join(sorted(v['all_plates_set'])), ','.join(sorted(v['all_conf_set'])),
+            v['p3'], v['s3'], v['vehicle_type'], v['entry_id'], v['entry_stream'], v['entry_ts'],
+            v['entry_has_photo'], v['entry_has_plate'], v['entry_conf'], v['last_id'], v['last_stream'],
+            v['last_role'], v['last_ts'], v['last_has_photo'], v['last_has_plate'], v['last_conf'],
+            v['exit_confirmed'], v['auto_closed'], v['has_checkpoint_cam'], v['reads_count'],
+            v['camera_streams_csv'], v['camera_roles_csv'], v['search_blob'],
+            json.dumps(v['cameras'], separators=(',', ':')), json.dumps(v['reads_meta'], separators=(',', ':'))
+        )
+    def rebuild_visits(self, since_ts=None):
+        """Materialize visits (and FTS5 trigram index) from sightings_meta under current journey rules."""
+        rules = self.rules()
+        devices = {d['stream']: d for d in self.devices()}
+        gap_ms = rules['visit_gap_min'] * 60000
+        grace_ms = rules['exit_grace_min'] * 60000
+        with self.lock:
+            rebuild_from_ts = None
+            if since_ts is not None and gap_ms > 0:
+                cut = int(since_ts) - max(gap_ms, grace_ms, 3600000) * 2
+                if cut > 0:
+                    for _ in range(8):
+                        row_min = self.db.execute('SELECT MIN(entry_ts) FROM visits WHERE last_ts >= ?', (cut,)).fetchone()
+                        min_e = int(row_min[0]) if (row_min and row_min[0] is not None) else cut
+                        if min_e >= cut:
+                            rebuild_from_ts = cut
+                            break
+                        if min_e <= 0:
+                            break
+                        cut = min_e
+
+            if rebuild_from_ts is not None:
+                self.db.execute('DELETE FROM visits WHERE entry_ts >= ?', (rebuild_from_ts,))
+                rows = self.db.execute(
+                    'SELECT id, stream, plate, conf_key, confidence, ts, has_photo, has_plate_photo, vehicle_type '
+                    'FROM sightings_meta WHERE ts >= ? ORDER BY ts, rowid',
+                    (rebuild_from_ts,)
+                ).fetchall()
+            else:
+                self.db.execute('DELETE FROM visits')
+                rows = self.db.execute(
+                    'SELECT id, stream, plate, conf_key, confidence, ts, has_photo, has_plate_photo, vehicle_type '
+                    'FROM sightings_meta ORDER BY ts, rowid'
+                ).fetchall()
+
+            built = []
+            exact_buckets = collections.defaultdict(list)
+            p3_buckets = collections.defaultdict(list)
+            s3_buckets = collections.defaultdict(list)
+
+            for r in rows:
+                sid, stream, plate_raw, conf_raw, conf_score, ts_val, has_ph, has_pl, vtype = r
+                plate = str(plate_raw or '').upper()
+                conf_key = conf_raw or _normalize_conf_key(plate)
+                if not plate or not conf_key:
+                    continue
+                ts = int(ts_val)
+                role = str(devices.get(stream, {}).get('role') or 'checkpoint').lower()
+                matched = None
+                to_auto_close = None
+
+                for v in reversed(exact_buckets.get(conf_key, ())):
+                    ok, should_close = _can_match_visit_candidate(v, ts, stream, role, gap_ms, grace_ms, allow_1edit=False)
+                    if should_close:
+                        to_auto_close = v
+                        break
+                    if ok:
+                        matched = v
+                        break
+
+                if matched is None and to_auto_close is None and len(conf_key) >= 7:
+                    pk, sk = conf_key[:3], conf_key[-3:]
+                    p3_list = p3_buckets.get(pk)
+                    s3_list = s3_buckets.get(sk)
+                    if gap_ms > 0:
+                        if p3_list and len(p3_list) > 24:
+                            p3_list = [v for v in p3_list if ts - v['last_ts'] <= gap_ms and not v['exit_confirmed'] and not v['auto_closed']]
+                            p3_buckets[pk] = p3_list
+                        if s3_list and len(s3_list) > 24:
+                            s3_list = [v for v in s3_list if ts - v['last_ts'] <= gap_ms and not v['exit_confirmed'] and not v['auto_closed']]
+                            s3_buckets[sk] = s3_list
+                    cands = {}
+                    for bucket in (p3_list, s3_list):
+                        if not bucket:
+                            continue
+                        for v in bucket:
+                            if v['exit_confirmed'] or v['auto_closed']:
+                                continue
+                            if gap_ms > 0 and (ts - v['last_ts']) > gap_ms:
+                                continue
+                            cands[v['_idx']] = v
+                    for _, v in sorted(cands.items(), key=lambda kv: kv[0], reverse=True):
+                        ok, should_close = _can_match_visit_candidate(v, ts, stream, role, gap_ms, grace_ms, allow_1edit=True)
+                        if should_close:
+                            if any(_fast_confusable_1edit(ck, conf_key) for ck in v['all_conf_set']):
+                                to_auto_close = v
+                                break
+                            continue
+                        if ok and any(_fast_confusable_1edit(ck, conf_key) for ck in v['all_conf_set']):
+                            matched = v
+                            break
+
+                if to_auto_close is not None:
+                    to_auto_close['auto_closed'] = 1
+                    matched = None
+
+                is_new = False
+                if matched is None:
+                    is_new = True
+                    matched = {
+                        '_idx': len(built),
+                        'plate': plate,
+                        'conf_key': conf_key,
+                        'all_plates_set': set(),
+                        'all_conf_set': set(),
+                        'p3': '',
+                        's3': '',
+                        'vehicle_type': normalize_vehicle_type(vtype),
+                        'entry_id': sid,
+                        'entry_stream': stream,
+                        'entry_ts': ts,
+                        'entry_has_photo': int(bool(has_ph)),
+                        'entry_has_plate': int(bool(has_pl)),
+                        'entry_conf': float(conf_score or 0.0),
+                        'last_id': sid,
+                        'last_stream': stream,
+                        'last_role': role,
+                        'last_ts': ts,
+                        'last_has_photo': int(bool(has_ph)),
+                        'last_has_plate': int(bool(has_pl)),
+                        'last_conf': float(conf_score or 0.0),
+                        'exit_confirmed': 0,
+                        'auto_closed': 0,
+                        'has_checkpoint_cam': 0,
+                        'reads_count': 0,
+                        'camera_streams_csv': '',
+                        'camera_roles_csv': '',
+                        'search_blob': '',
+                        'cameras': [],
+                        'reads_meta': [],
+                        '_b_keys': set(),
+                        '_p3_keys': set(),
+                        '_s3_keys': set(),
+                    }
+                    built.append(matched)
+
+                _apply_sighting_to_visit_dict(
+                    matched, sid, stream, role, plate, conf_key, conf_score, ts,
+                    bool(has_ph), bool(has_pl), vtype, devices, gap_ms, is_new=is_new
+                )
+                for ck_item in (conf_key, matched['conf_key']):
+                    if ck_item and ck_item not in matched['_b_keys']:
+                        matched['_b_keys'].add(ck_item)
+                        exact_buckets[ck_item].append(matched)
+                    if len(ck_item) >= 7:
+                        pk_i, sk_i = ck_item[:3], ck_item[-3:]
+                        if pk_i not in matched['_p3_keys']:
+                            matched['_p3_keys'].add(pk_i)
+                            p3_buckets[pk_i].append(matched)
+                        if sk_i not in matched['_s3_keys']:
+                            matched['_s3_keys'].add(sk_i)
+                            s3_buckets[sk_i].append(matched)
+
+            insert_sql = '''
+                INSERT INTO visits(
+                    plate, conf_key, all_plates, all_conf_plates, p3, s3, vehicle_type,
+                    entry_id, entry_stream, entry_ts, entry_has_photo, entry_has_plate, entry_conf,
+                    last_id, last_stream, last_role, last_ts, last_has_photo, last_has_plate, last_conf,
+                    exit_confirmed, auto_closed, has_checkpoint_cam, reads_count,
+                    camera_streams_csv, camera_roles_csv, search_blob, cameras_json, reads_meta_json
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            '''
+            if built:
+                self.db.executemany(insert_sql, [self._visit_insert_params(v) for v in built])
+            self.db.commit()
+            self._max_visit_last_ts = int(self.db.execute('SELECT COALESCE(MAX(last_ts), 0) FROM visits').fetchone()[0] or 0)
+        self._bump_version('sightings')
+    def _append_sighting_to_visits_locked(self, sid, stream, plate, conf_key, conf_score, ts, has_ph, has_pl, vtype):
+        """Incrementally attach a newly saved chronological sighting into visits (caller holds self.lock)."""
+        rules = self.rules()
+        gap_ms = rules['visit_gap_min'] * 60000
+        grace_ms = rules['exit_grace_min'] * 60000
+        if ts < self._max_visit_last_ts:
+            self.rebuild_visits(since_ts=ts if gap_ms > 0 else None)
+            return
+        devices = {d['stream']: d for d in self.devices()}
+        role = str(devices.get(stream, {}).get('role') or 'checkpoint').lower()
+        visit_cols = (
+            'visit_id, plate, conf_key, all_plates, all_conf_plates, p3, s3, vehicle_type, '
+            'entry_id, entry_stream, entry_ts, entry_has_photo, entry_has_plate, entry_conf, '
+            'last_id, last_stream, last_role, last_ts, last_has_photo, last_has_plate, last_conf, '
+            'exit_confirmed, auto_closed, has_checkpoint_cam, reads_count, '
+            'camera_streams_csv, camera_roles_csv, search_blob, cameras_json, reads_meta_json'
+        )
+        matched = None
+        to_auto_close = None
+        min_last = (ts - gap_ms) if gap_ms > 0 else 0
+        exact_rows = self.db.execute(
+            f'SELECT {visit_cols} FROM visits WHERE conf_key=? AND auto_closed=0 AND last_ts>=? ORDER BY last_ts DESC, visit_id DESC LIMIT 6',
+            (conf_key, min_last)
+        ).fetchall()
+        for er in exact_rows:
+            v_cand = self._row_to_visit_state(er)
+            ok, should_close = _can_match_visit_candidate(v_cand, ts, stream, role, gap_ms, grace_ms, allow_1edit=False)
+            if should_close:
+                to_auto_close = v_cand
+                break
+            if ok:
+                matched = v_cand
+                break
+
+        if matched is None and to_auto_close is None and len(conf_key) >= 7:
+            pk, sk = conf_key[:3], conf_key[-3:]
+            fuzzy_rows = self.db.execute(
+                f'SELECT {visit_cols} FROM visits WHERE exit_confirmed=0 AND auto_closed=0 AND last_ts>=? AND (p3=? OR s3=?) '
+                'ORDER BY last_ts DESC, visit_id DESC LIMIT 24',
+                (min_last, pk, sk)
+            ).fetchall()
+            for fr in fuzzy_rows:
+                v_cand = self._row_to_visit_state(fr)
+                ok, should_close = _can_match_visit_candidate(v_cand, ts, stream, role, gap_ms, grace_ms, allow_1edit=True)
+                if should_close:
+                    if any(_fast_confusable_1edit(ck, conf_key) for ck in v_cand['all_conf_set']):
+                        to_auto_close = v_cand
+                        break
+                    continue
+                if ok and any(_fast_confusable_1edit(ck, conf_key) for ck in v_cand['all_conf_set']):
+                    matched = v_cand
+                    break
+
+        if to_auto_close is not None:
+            self.db.execute('UPDATE visits SET auto_closed=1 WHERE visit_id=?', (to_auto_close['visit_id'],))
+            matched = None
+
+        if matched is not None:
+            _apply_sighting_to_visit_dict(
+                matched, sid, stream, role, plate, conf_key, conf_score, ts,
+                has_ph, has_pl, vtype, devices, gap_ms, is_new=False
+            )
+            self.db.execute('''
+                UPDATE visits SET
+                    plate=?, conf_key=?, all_plates=?, all_conf_plates=?, p3=?, s3=?, vehicle_type=?,
+                    last_id=?, last_stream=?, last_role=?, last_ts=?, last_has_photo=?, last_has_plate=?, last_conf=?,
+                    exit_confirmed=?, has_checkpoint_cam=?, reads_count=?,
+                    camera_streams_csv=?, camera_roles_csv=?, search_blob=?, cameras_json=?, reads_meta_json=?
+                WHERE visit_id=?
+            ''', (
+                matched['plate'], matched['conf_key'], ','.join(sorted(matched['all_plates_set'])), ','.join(sorted(matched['all_conf_set'])),
+                matched['p3'], matched['s3'], matched['vehicle_type'], matched['last_id'], matched['last_stream'],
+                matched['last_role'], matched['last_ts'], matched['last_has_photo'], matched['last_has_plate'], matched['last_conf'],
+                matched['exit_confirmed'], matched['has_checkpoint_cam'], matched['reads_count'],
+                matched['camera_streams_csv'], matched['camera_roles_csv'], matched['search_blob'],
+                json.dumps(matched['cameras'], separators=(',', ':')), json.dumps(matched['reads_meta'], separators=(',', ':')),
+                matched['visit_id']
+            ))
+        else:
+            new_v = {
+                'plate': plate,
+                'conf_key': conf_key,
+                'all_plates_set': set(),
+                'all_conf_set': set(),
+                'p3': '',
+                's3': '',
+                'vehicle_type': normalize_vehicle_type(vtype),
+                'entry_id': sid,
+                'entry_stream': stream,
+                'entry_ts': ts,
+                'entry_has_photo': int(bool(has_ph)),
+                'entry_has_plate': int(bool(has_pl)),
+                'entry_conf': float(conf_score or 0.0),
+                'last_id': sid,
+                'last_stream': stream,
+                'last_role': role,
+                'last_ts': ts,
+                'last_has_photo': int(bool(has_ph)),
+                'last_has_plate': int(bool(has_pl)),
+                'last_conf': float(conf_score or 0.0),
+                'exit_confirmed': 0,
+                'auto_closed': 0,
+                'has_checkpoint_cam': 0,
+                'reads_count': 0,
+                'camera_streams_csv': '',
+                'camera_roles_csv': '',
+                'search_blob': '',
+                'cameras': [],
+                'reads_meta': [],
+            }
+            _apply_sighting_to_visit_dict(
+                new_v, sid, stream, role, plate, conf_key, conf_score, ts,
+                has_ph, has_pl, vtype, devices, gap_ms, is_new=True
+            )
+            self.db.execute('''
+                INSERT INTO visits(
+                    plate, conf_key, all_plates, all_conf_plates, p3, s3, vehicle_type,
+                    entry_id, entry_stream, entry_ts, entry_has_photo, entry_has_plate, entry_conf,
+                    last_id, last_stream, last_role, last_ts, last_has_photo, last_has_plate, last_conf,
+                    exit_confirmed, auto_closed, has_checkpoint_cam, reads_count,
+                    camera_streams_csv, camera_roles_csv, search_blob, cameras_json, reads_meta_json
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ''', self._visit_insert_params(new_v))
+        if ts > self._max_visit_last_ts:
+            self._max_visit_last_ts = ts
     def _bump_version(self, *keys):
         with self._cache_lock:
             for k in keys:
@@ -2117,8 +2762,9 @@ class Store:
                 self._inflight.pop(cache_key, None)
                 wait_ev.set()
     def setting(self, key, fallback=None):
-        with self.lock:
-            row = self.db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+        conn, rlock = self._read_conn()
+        with rlock:
+            row = conn.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
         return row[0] if row else fallback
     def set_setting(self, key, value):
         with self.lock:
@@ -2141,8 +2787,10 @@ class Store:
             speed_buf = float(rules.get('speed_buffer_kmh', 2.0))
         except Exception:
             speed_buf = 2.0
-        parsed = {'visit_gap_min': min(1440, max(1, int(rules.get('visit_gap_min', 30)))),
-                'exit_grace_min': min(1440, max(1, int(rules.get('exit_grace_min', 45)))),
+        raw_gap = rules.get('visit_gap_min')
+        raw_grace = rules.get('exit_grace_min')
+        parsed = {'visit_gap_min': min(1440, max(0, int(30 if raw_gap is None or raw_gap == '' else raw_gap))),
+                'exit_grace_min': min(1440, max(0, int(45 if raw_grace is None or raw_grace == '' else raw_grace))),
                 'correlate_passages': bool(rules.get('correlate_passages', True)),
                 'correlate_window_s': min(3600, max(30, int(rules.get('correlate_window_s', 300)))),
                 'gate_dedup_s': min(120, max(0, int(rules.get('gate_dedup_s', 15)))),
@@ -2159,10 +2807,11 @@ class Store:
             self._rules_cache = dict(parsed)
         return dict(parsed)
     def save_rules(self, body):
-        rules = self.rules()
+        prev_rules = self.rules()
+        rules = dict(prev_rules)
         limits = {
-            'visit_gap_min': (1, 1440),
-            'exit_grace_min': (1, 1440),
+            'visit_gap_min': (0, 1440),
+            'exit_grace_min': (0, 1440),
             'correlate_window_s': (30, 3600),
             'gate_dedup_s': (0, 120),
             'standing_limit_min': (1, 43200),
@@ -2194,15 +2843,20 @@ class Store:
         if 'alert_email_to' in body:
             rules['alert_email_to'] = str(body.get('alert_email_to') or '').strip()[:320]
         self.set_setting('rules', json.dumps(rules))
-        return self.rules()
+        new_rules = self.rules()
+        if (new_rules.get('visit_gap_min') != prev_rules.get('visit_gap_min')
+                or new_rules.get('exit_grace_min') != prev_rules.get('exit_grace_min')):
+            self.rebuild_visits()
+        return new_rules
     def devices(self):
         with self._cache_lock:
             if self._devices_cache is not None:
                 return [dict(d) for d in self._devices_cache]
-        with self.lock:
-            cols = self._devices_cols or [r[1] for r in self.db.execute('PRAGMA table_info(devices)').fetchall()]
+        conn, rlock = self._read_conn()
+        with rlock:
+            cols = self._devices_cols or [r[1] for r in conn.execute('PRAGMA table_info(devices)').fetchall()]
             self._devices_cols = cols
-            rows = self.db.execute(f"SELECT {','.join(cols)} FROM devices ORDER BY created_at").fetchall()
+            rows = conn.execute(f"SELECT {','.join(cols)} FROM devices ORDER BY created_at").fetchall()
         result = []
         for r in rows:
             d = dict(zip(cols, r))
@@ -2305,6 +2959,11 @@ class Store:
             self.db.execute(sql, values)
             self.db.commit()
         self._bump_version('meta')
+        conn, rlock = self._read_conn()
+        with rlock:
+            has_sm = conn.execute('SELECT 1 FROM sightings_meta LIMIT 1').fetchone() is not None
+        if has_sm:
+            self.rebuild_visits()
         return [d for d in self.devices() if d['stream'] == stream][0]
     def remove_device(self, stream):
         with self.lock:
@@ -2312,6 +2971,7 @@ class Store:
                 raise ValueError('Unknown device')
             self.db.commit()
         self._bump_version('meta')
+        self.rebuild_visits()
     def upsert_vehicle_alert(self, alert_type, stream, camera_name='', plate='', vehicle_type='car', track_key='',
                              status='active', measured_val=0.0, limit_val=0.0, peak_val=0.0, started_at=None,
                              triggered_at=None, updated_at=None, ended_at=None, details=None, photo=None, plate_photo=None):
@@ -2431,8 +3091,9 @@ class Store:
             self._bump_version('alerts')
         return changed > 0
     def resolved_long_stay_keys(self, since_ms=0):
-        with self.lock:
-            rows = self.db.execute(
+        conn, rlock = self._read_conn()
+        with rlock:
+            rows = conn.execute(
                 "SELECT track_key, ended_at FROM vehicle_alerts WHERE alert_type='long_stay' AND status IN ('resolved','cleared') AND updated_at>=? AND track_key!=''",
                 (max(0, int(since_ms or 0)),)
             ).fetchall()
@@ -2456,8 +3117,9 @@ class Store:
             '(photo IS NOT NULL),(plate_photo IS NOT NULL) '
             f"FROM vehicle_alerts WHERE {' AND '.join(clauses)} ORDER BY triggered_at DESC LIMIT ?"
         )
-        with self.lock:
-            rows = self.db.execute(sql, params).fetchall()
+        conn, rlock = self._read_conn()
+        with rlock:
+            rows = conn.execute(sql, params).fetchall()
         out = []
         for r in rows:
             try:
@@ -2476,12 +3138,14 @@ class Store:
         return out
     def alert_photo(self, aid, kind='photo'):
         col = 'plate_photo' if kind == 'plate' else 'photo'
-        with self.lock:
-            row = self.db.execute(f'SELECT {col} FROM vehicle_alerts WHERE id=?', (aid,)).fetchone()
+        conn, rlock = self._read_conn()
+        with rlock:
+            row = conn.execute(f'SELECT {col} FROM vehicle_alerts WHERE id=?', (aid,)).fetchone()
         return row[0] if row and row[0] else None
     def get_vehicle_alert(self, aid):
-        with self.lock:
-            row = self.db.execute(
+        conn, rlock = self._read_conn()
+        with rlock:
+            row = conn.execute(
                 'SELECT id,alert_type,stream,camera_name,plate,vehicle_type,track_key,status,'
                 'measured_val,limit_val,peak_val,started_at,triggered_at,updated_at,ended_at,details,'
                 '(photo IS NOT NULL),(plate_photo IS NOT NULL) '
@@ -2532,14 +3196,23 @@ class Store:
     def save_sighting(self, stream, plate, confidence, ts, photo=None, plate_photo=None, vehicle_type='car'):
         sid = uuid.uuid4().hex
         vtype = normalize_vehicle_type(vehicle_type)
+        plate_up = str(plate or '').upper()
+        conf_key = _normalize_conf_key(plate_up)
+        ts_val = int(ts)
+        has_ph = 1 if photo is not None else 0
+        has_pl = 1 if plate_photo is not None else 0
         with self.lock:
             cols = self._sightings_cols or [r[1] for r in self.db.execute('PRAGMA table_info(sightings)').fetchall()]
             self._sightings_cols = cols
-            data_map = {'id': sid, 'stream': stream, 'plate': plate, 'confidence': confidence, 'ts': ts, 'photo': photo, 'plate_photo': plate_photo, 'verified': 0, 'vehicle_type': vtype}
+            data_map = {'id': sid, 'stream': stream, 'plate': plate_up, 'confidence': confidence, 'ts': ts_val, 'photo': photo, 'plate_photo': plate_photo, 'verified': 0, 'vehicle_type': vtype}
             active_cols = [c for c in cols if c in data_map]
             placeholders = ','.join(['?'] * len(active_cols))
             self.db.execute(f"INSERT INTO sightings({','.join(active_cols)}) VALUES({placeholders})", [data_map[c] for c in active_cols])
-            self.db.execute('DELETE FROM sightings WHERE ts<?', (ts - 30 * 86400000,))
+            self.db.execute(
+                'INSERT OR REPLACE INTO sightings_meta(id,stream,plate,conf_key,confidence,ts,has_photo,has_plate_photo,vehicle_type) VALUES(?,?,?,?,?,?,?,?,?)',
+                (sid, stream, plate_up, conf_key, confidence, ts_val, has_ph, has_pl, vtype)
+            )
+            self._append_sighting_to_visits_locked(sid, stream, plate_up, conf_key, confidence, ts_val, has_ph, has_pl, vtype)
             self.db.commit()
         self._bump_version('sightings')
         return sid
@@ -2549,32 +3222,43 @@ class Store:
             return
         with self.lock:
             cols = set(self._sightings_cols or [r[1] for r in self.db.execute('PRAGMA table_info(sightings)').fetchall()])
-            updates, params = [], []
+            updates, meta_updates, params, meta_params = [], [], [], []
             if plate:
+                p_up = plate.upper()
                 updates.append('plate=?')
-                params.append(plate.upper())
-            if vehicle_type and 'vehicle_type' in cols:
-                updates.append('vehicle_type=?')
-                params.append(normalize_vehicle_type(vehicle_type))
+                params.append(p_up)
+                meta_updates.extend(['plate=?', 'conf_key=?'])
+                meta_params.extend([p_up, _normalize_conf_key(p_up)])
+            if vehicle_type:
+                v_norm = normalize_vehicle_type(vehicle_type)
+                meta_updates.append('vehicle_type=?')
+                meta_params.append(v_norm)
+                if 'vehicle_type' in cols:
+                    updates.append('vehicle_type=?')
+                    params.append(v_norm)
             if confidence is not None:
+                c_val = float(confidence)
                 updates.append('confidence=?')
-                params.append(float(confidence))
-            if not updates:
+                params.append(c_val)
+                meta_updates.append('confidence=?')
+                meta_params.append(c_val)
+            if not updates and not meta_updates:
                 return
-            params.append(sid)
-            self.db.execute(f"UPDATE sightings SET {','.join(updates)} WHERE id=?", params)
+            row_ts = self.db.execute('SELECT ts FROM sightings_meta WHERE id=?', (sid,)).fetchone()
+            if updates:
+                self.db.execute(f"UPDATE sightings SET {','.join(updates)} WHERE id=?", params + [sid])
+            if meta_updates:
+                self.db.execute(f"UPDATE sightings_meta SET {','.join(meta_updates)} WHERE id=?", meta_params + [sid])
             self.db.commit()
+            if row_ts is not None:
+                rules = self.rules()
+                self.rebuild_visits(since_ts=int(row_ts[0]) if rules['visit_gap_min'] > 0 else None)
+            else:
+                self.rebuild_visits()
         self._bump_version('sightings')
     def sightings(self, since=0, plate=None, limit=500, to_ts=None):
-        cols = self._sightings_cols
-        if not cols:
-            with self.lock:
-                cols = [r[1] for r in self.db.execute('PRAGMA table_info(sightings)').fetchall()]
-                self._sightings_cols = cols
-        has_vtype = 'vehicle_type' in cols
-        vtype_sel = ',vehicle_type' if has_vtype else ''
-        query = f'SELECT id,stream,plate,confidence,ts,(photo IS NOT NULL),(plate_photo IS NOT NULL){vtype_sel} FROM sightings WHERE ts>=?'
-        params = [since]
+        query = 'SELECT id,stream,plate,confidence,ts,has_photo,has_plate_photo,vehicle_type FROM sightings_meta WHERE ts>=?'
+        params = [int(since)]
         if to_ts is not None:
             query += ' AND ts<=?'
             params.append(int(to_ts))
@@ -2582,26 +3266,28 @@ class Store:
             query += ' AND plate=?'
             params.append(plate.upper())
         query += ' ORDER BY ts LIMIT ?'
-        params.append(limit)
-        with self.lock:
-            rows = self.db.execute(query, params).fetchall()
+        params.append(int(limit))
+        conn, rlock = self._read_conn()
+        with rlock:
+            rows = conn.execute(query, params).fetchall()
         return [{'id': r[0], 'stream': r[1], 'plate': r[2], 'confidence': r[3], 'ts': r[4],
                  'photo_url': f'/sightings/{r[0]}/photo' if r[5] else None,
                  'plate_url': f'/sightings/{r[0]}/plate' if r[6] else None,
-                 'vehicle_type': normalize_vehicle_type(r[7]) if (has_vtype and len(r) > 7 and r[7]) else 'car'} for r in rows]
+                 'vehicle_type': normalize_vehicle_type(r[7]) if r[7] else 'car'} for r in rows]
     def sighting_photo(self, sid, kind='photo'):
         column = 'plate_photo' if kind == 'plate' else 'photo'
-        with self.lock:
-            row = self.db.execute(f'SELECT {column} FROM sightings WHERE id=?', (sid,)).fetchone()
+        conn, rlock = self._read_conn()
+        with rlock:
+            row = conn.execute(f'SELECT {column} FROM sightings WHERE id=?', (sid,)).fetchone()
         return row[0] if row and row[0] else None
     def save_passage(self, stream, count, ts):
         with self.lock:
             self.db.execute('INSERT INTO passages(stream,count,ts) VALUES(?,?,?)', (stream, count, ts))
-            self.db.execute('DELETE FROM passages WHERE ts<?', (ts - 30 * 86400000,))
             self.db.commit()
     def passages(self, since=0):
-        with self.lock:
-            return [{'stream': r[0], 'count': r[1], 'ts': r[2]} for r in self.db.execute('SELECT stream,count,ts FROM passages WHERE ts>=? ORDER BY ts', (since,)).fetchall()]
+        conn, rlock = self._read_conn()
+        with rlock:
+            return [{'stream': r[0], 'count': r[1], 'ts': r[2]} for r in conn.execute('SELECT stream,count,ts FROM passages WHERE ts>=? ORDER BY ts', (since,)).fetchall()]
     def save_overcrowding_event(self, stream, camera_name, vehicle_count, threshold, duration_sec, breakdown, ts, snapshot=None):
         """Insert a newly triggered vehicle overcrowding event with optional JPEG snapshot."""
         eid = uuid.uuid4().hex
@@ -2670,9 +3356,10 @@ class Store:
             params.append(status)
         query += ' ORDER BY ts DESC LIMIT ?'
         params.append(int(limit))
-        with self.lock:
-            rows = self.db.execute(query, params).fetchall()
-            disp_rows = self.db.execute(
+        conn, rlock = self._read_conn()
+        with rlock:
+            rows = conn.execute(query, params).fetchall()
+            disp_rows = conn.execute(
                 'SELECT id, ref_id, stream, recipients, subject, note, message_id, ts FROM crowd_dispatches WHERE ts>=? ORDER BY ts DESC LIMIT 500',
                 (int(since),)
             ).fetchall()
@@ -2707,8 +3394,9 @@ class Store:
             })
         return events
     def overcrowding_photo(self, eid):
-        with self.lock:
-            row = self.db.execute('SELECT snapshot FROM overcrowding_events WHERE id=?', (eid,)).fetchone()
+        conn, rlock = self._read_conn()
+        with rlock:
+            row = conn.execute('SELECT snapshot FROM overcrowding_events WHERE id=?', (eid,)).fetchone()
         return row[0] if row and row[0] else None
     def clear_overcrowding_events(self, stream=None):
         with self.lock:
@@ -3003,21 +3691,22 @@ class Store:
             min_fresh_on_dirty=0.0,
         )
 
-        with self.lock:
-            agg_rows = self.db.execute(
+        conn, rlock = self._read_conn()
+        with rlock:
+            agg_rows = conn.execute(
                 'SELECT direction, vehicle_type, COUNT(*) FROM vehicle_counts WHERE ts>=? AND ts<=? GROUP BY direction, vehicle_type',
                 (start_ts, end_ts)
             ).fetchall()
-            cam_rows = self.db.execute(
+            cam_rows = conn.execute(
                 'SELECT stream, direction, vehicle_type, COUNT(*) FROM vehicle_counts WHERE ts>=? AND ts<=? GROUP BY stream, direction, vehicle_type',
                 (start_ts, end_ts)
             ).fetchall()
-            hist_rows = self.db.execute(
+            hist_rows = conn.execute(
                 'SELECT ((CAST(ts AS INTEGER) + ?) / ? * ? - ?) AS b_ts, direction, vehicle_type, COUNT(*) '
                 'FROM vehicle_counts WHERE ts>=? AND ts<=? GROUP BY b_ts, direction, vehicle_type ORDER BY b_ts',
                 (IST_OFFSET_MS, bucket_ms, bucket_ms, IST_OFFSET_MS, start_ts, end_ts)
             ).fetchall()
-            event_rows = self.db.execute(ev_sql, ev_params).fetchall()
+            event_rows = conn.execute(ev_sql, ev_params).fetchall()
 
         agg_buckets = {d: self._empty_vtype_bucket() for d in GATE_DIRECTIONS}
         for dir_key, vtype, cnt in agg_rows:
@@ -3115,11 +3804,12 @@ class Store:
             }
         }
     def _load_vc_all_time_stats(self):
-        with self.lock:
-            all_rows = self.db.execute(
+        conn, rlock = self._read_conn()
+        with rlock:
+            all_rows = conn.execute(
                 'SELECT direction, vehicle_type, COUNT(*) FROM vehicle_counts GROUP BY direction, vehicle_type'
             ).fetchall()
-            bounds = self.db.execute('SELECT MIN(ts), MAX(ts) FROM vehicle_counts').fetchone()
+            bounds = conn.execute('SELECT MIN(ts), MAX(ts) FROM vehicle_counts').fetchone()
         all_buckets = {d: self._empty_vtype_bucket() for d in GATE_DIRECTIONS}
         for dir_key, vtype, cnt in all_rows:
             if dir_key in all_buckets:
@@ -3139,8 +3829,9 @@ class Store:
             params.append(vehicle_type)
         sql += ' ORDER BY ts DESC LIMIT ?'
         params.append(max(1, min(20000, int(limit))))
-        with self.lock:
-            rows = self.db.execute(sql, params).fetchall()
+        conn, rlock = self._read_conn()
+        with rlock:
+            rows = conn.execute(sql, params).fetchall()
         out = []
         for r in rows:
             streams_seen = [s for s in _merge_stream_csv(r[8] or r[1], r[1]).split(',') if s]
@@ -3181,178 +3872,222 @@ def _pick_journey_vtype(reads):
         return max(non_amb, key=lambda x: x[1])[0]
     return max(weights.items(), key=lambda x: x[1])[0]
 
-def journeys(store, since_ms, plate_filter=None, to_ts=None, limit=50000):
-    """Cluster plate sightings into visits tolerating OCR confusables and single-char passage jitter."""
+def _hydrate_visit_row(row, devices, grace_ms, now_ms):
+    """Convert a materialized visits SQLite row into the API journey dictionary."""
+    (plate, vtype, entry_id, entry_stream, entry_ts, entry_has_ph, entry_has_pl, entry_conf,
+     last_id, last_stream, last_ts, last_has_ph, last_has_pl, last_conf,
+     exit_confirmed, auto_closed, reads_count, cameras_json) = row
+    entry_ts = int(entry_ts)
+    last_ts = int(last_ts)
+    try:
+        cam_slots = json.loads(cameras_json) if cameras_json else []
+    except Exception:
+        cam_slots = []
+    cameras_out = []
+    for slot in cam_slots:
+        st = slot.get('stream', '')
+        dev = devices.get(st, {})
+        photo_id = slot.get('photo_id')
+        plate_id = slot.get('plate_id')
+        sid_slot = slot.get('id') or photo_id or plate_id
+        cameras_out.append({
+            'stream': st,
+            'name': dev.get('name', st),
+            'role': dev.get('role', 'unassigned'),
+            'id': sid_slot,
+            'reads': int(slot.get('reads') or 1),
+            'first': int(slot.get('first') or entry_ts),
+            'last': int(slot.get('last') or last_ts),
+            'photo_url': f'/sightings/{photo_id}/photo' if photo_id else None,
+            'plate_url': f'/sightings/{plate_id}/plate' if plate_id else None,
+            'confidence': slot.get('confidence') or 0,
+        })
+    exit_dev = devices.get(last_stream, {})
+    if exit_confirmed:
+        status, exited_at, exit_conf_flag = 'exited', last_ts, True
+        exit_obj = {
+            'id': last_id,
+            'stream': last_stream,
+            'device': exit_dev.get('name', last_stream),
+            'role': exit_dev.get('role', 'exit'),
+            'at': exited_at,
+            'photo_url': f'/sightings/{last_id}/photo' if last_has_ph else None,
+            'plate_url': f'/sightings/{last_id}/plate' if last_has_pl else None,
+            'confidence': last_conf,
+            'inferred': False,
+        }
+    elif auto_closed:
+        status, exited_at, exit_conf_flag = 'exited', last_ts, False
+        exit_obj = {
+            'id': None,
+            'stream': None,
+            'device': 'Prior Exit Unseen (Re-entry)',
+            'role': None,
+            'at': exited_at,
+            'photo_url': None,
+            'plate_url': None,
+            'confidence': None,
+            'inferred': True,
+        }
+    elif grace_ms > 0 and (now_ms - last_ts) > grace_ms:
+        status, exited_at, exit_conf_flag = 'exited', last_ts + grace_ms, False
+        grace_min_lbl = int(round(grace_ms / 60000))
+        exit_obj = {
+            'id': None,
+            'stream': None,
+            'device': f'Grace Timeout (+{grace_min_lbl}m)',
+            'role': None,
+            'at': exited_at,
+            'photo_url': None,
+            'plate_url': None,
+            'confidence': None,
+            'inferred': True,
+        }
+    else:
+        status, exited_at, exit_conf_flag = 'on_site', None, False
+        exit_obj = None
+    end = exited_at or now_ms
+    entry_dev = devices.get(entry_stream, {})
+    return {
+        'plate': plate,
+        'vehicle_type': normalize_vehicle_type(vtype),
+        'status': status,
+        'exit_confirmed': exit_conf_flag,
+        'entry': {
+            'id': entry_id,
+            'stream': entry_stream,
+            'device': entry_dev.get('name', entry_stream),
+            'at': entry_ts,
+            'photo_url': f'/sightings/{entry_id}/photo' if entry_has_ph else None,
+            'plate_url': f'/sightings/{entry_id}/plate' if entry_has_pl else None,
+            'confidence': entry_conf,
+        },
+        'exit': exit_obj,
+        'cameras': cameras_out,
+        'camera_count': len(cameras_out),
+        'reads': int(reads_count or 1),
+        'first_at': entry_ts,
+        'last_at': last_ts,
+        'dwell_ms': max(0, end - entry_ts),
+    }
+
+
+def query_journeys(store, since_ms, to_ts=None, plate_filter=None, vtype_filter=None, status_filter=None,
+                   camera_filter=None, page=None, limit=50000):
+    """Query materialized visits in SQLite with lock-free WAL concurrency, FTS5 trigram search, and SQL pagination."""
     rules = store.rules()
-    gap_ms = rules['visit_gap_min'] * 60000
     grace_ms = rules['exit_grace_min'] * 60000
     devices = {d['stream']: d for d in store.devices()}
-    # Load window sightings unfiltered so 1-char OCR variants cluster before plate filtering
-    rows = store.sightings(since=since_ms, plate=None, limit=limit, to_ts=to_ts)
     now_ms = int(time.time() * 1000)
 
-    visits = []
-    # Index active visits by normalized confusable key + 3-char prefix/suffix for fast lookup
-    exact_buckets = collections.defaultdict(list)
-    p3_buckets = collections.defaultdict(list)
-    s3_buckets = collections.defaultdict(list)
-    for read in rows:
-        plate = str(read.get('plate') or '').upper()
-        if not plate:
-            continue
-        clean_p = _CLEAN_PLATE_RE.sub('', plate)
-        conf_key = clean_p.translate(_VC_CONFUSABLE)
-        ts = int(read['ts'])
-        stream = read['stream']
-        dev = devices.get(stream, {})
-        role = dev.get('role', 'checkpoint')
+    win_clauses = []
+    win_params = []
+    since_val = max(0, int(since_ms or 0))
+    if grace_ms > 0:
+        win_clauses.append('entry_ts>=?')
+        win_params.append(since_val)
+    else:
+        win_clauses.append('(entry_ts>=? OR last_ts>=? OR (exit_confirmed=0 AND auto_closed=0))')
+        win_params.extend([since_val, since_val])
+    if to_ts is not None:
+        win_clauses.append('entry_ts<=?')
+        win_params.append(int(to_ts))
+    win_sql = ' AND '.join(win_clauses)
 
-        matched_visit = None
-        for v in reversed(exact_buckets.get(conf_key, ())):
-            if ts - v['last_ts'] <= gap_ms:
-                matched_visit = v
-                break
+    clauses = list(win_clauses)
+    params = list(win_params)
 
-        if matched_visit is None and len(conf_key) >= 7:
-            # Pigeonhole candidate set: any 1-edit match of len >= 7 shares prefix[:3] or suffix[-3:]
-            p3_k = conf_key[:3]
-            s3_k = conf_key[-3:]
-            p3_list = p3_buckets.get(p3_k)
-            s3_list = s3_buckets.get(s3_k)
-            if p3_list and len(p3_list) > 24:
-                p3_list = [v for v in p3_list if ts - v['last_ts'] <= gap_ms]
-                p3_buckets[p3_k] = p3_list
-            if s3_list and len(s3_list) > 24:
-                s3_list = [v for v in s3_list if ts - v['last_ts'] <= gap_ms]
-                s3_buckets[s3_k] = s3_list
-            cands = {}
-            if p3_list:
-                for v in p3_list:
-                    if ts - v['last_ts'] <= gap_ms:
-                        cands[v['_idx']] = v
-            if s3_list:
-                for v in s3_list:
-                    if ts - v['last_ts'] <= gap_ms:
-                        cands[v['_idx']] = v
-            if cands:
-                for _, v in sorted(cands.items(), key=lambda kv: kv[0], reverse=True):
-                    dt = ts - v['last_ts']
-                    same_stream_jitter = (stream == v['last_stream'] and dt <= 25000)
-                    cross_cam_visit = (stream != v['last_stream'] and dt <= grace_ms and v['last_role'] != 'exit')
-                    if not (same_stream_jitter or cross_cam_visit):
-                        continue
-                    if any(_fast_confusable_1edit(vp_conf, conf_key) for vp_conf in v['conf_keys']):
-                        matched_visit = v
-                        break
+    if grace_ms > 0:
+        cutoff_grace = now_ms - grace_ms
+        if status_filter == 'on_site':
+            clauses.append('exit_confirmed=0 AND auto_closed=0 AND last_ts>=?')
+            params.append(cutoff_grace)
+        elif status_filter == 'exited':
+            clauses.append('(exit_confirmed=1 OR auto_closed=1 OR last_ts<?)')
+            params.append(cutoff_grace)
+    else:
+        if status_filter == 'on_site':
+            clauses.append('exit_confirmed=0 AND auto_closed=0')
+        elif status_filter == 'exited':
+            clauses.append('(exit_confirmed=1 OR auto_closed=1)')
 
-        if matched_visit is None:
-            matched_visit = {
-                '_idx': len(visits),
-                'reads': [],
-                'plates': set(),
-                'conf_keys': set(),
-                'p3_keys': set(),
-                's3_keys': set(),
-                'last_ts': ts,
-                'last_stream': stream,
-                'last_role': role
-            }
-            visits.append(matched_visit)
+    if vtype_filter and vtype_filter != 'all':
+        clauses.append('vehicle_type=?')
+        params.append(normalize_vehicle_type(vtype_filter))
 
-        matched_visit['reads'].append(read)
-        matched_visit['plates'].add(plate)
-        matched_visit['last_ts'] = ts
-        matched_visit['last_stream'] = stream
-        matched_visit['last_role'] = role
-        if conf_key not in matched_visit['conf_keys']:
-            matched_visit['conf_keys'].add(conf_key)
-            exact_buckets[conf_key].append(matched_visit)
-            if len(conf_key) >= 7:
-                pk, sk = conf_key[:3], conf_key[-3:]
-                if pk not in matched_visit['p3_keys']:
-                    matched_visit['p3_keys'].add(pk)
-                    p3_buckets[pk].append(matched_visit)
-                if sk not in matched_visit['s3_keys']:
-                    matched_visit['s3_keys'].add(sk)
-                    s3_buckets[sk].append(matched_visit)
-
-    out = []
-    norm_filter = _CLEAN_PLATE_RE.sub('', plate_filter.strip().upper()) if plate_filter else None
-    conf_filter = norm_filter.translate(_VC_CONFUSABLE) if norm_filter else None
-    for visit in visits:
-        reads_v = visit['reads']
-        plate = _pick_journey_plate(reads_v)
-        if norm_filter and not _matches_plate_filter(visit['plates'], plate, norm_filter, conf_filter):
-            continue
-        first, last = reads_v[0], reads_v[-1]
-        cameras = []
-        grouped = collections.OrderedDict()
-        for read in reads_v:
-            slot = grouped.setdefault(read['stream'], {
-                'id': None, 'reads': 0, 'first': read['ts'], 'last': read['ts'],
-                'photo_url': None, 'plate_url': None, 'confidence': 0
-            })
-            slot['reads'] += 1
-            slot['last'] = read['ts']
-            slot['confidence'] = max(slot['confidence'], read['confidence'] or 0)
-            if read['photo_url']:
-                slot['photo_url'] = read['photo_url']
-                slot['plate_url'] = read.get('plate_url') or slot['plate_url']
-                slot['id'] = read.get('id') or slot['id']
-            elif slot['id'] is None:
-                slot['id'] = read.get('id')
-        for stream, slot in grouped.items():
-            device = devices.get(stream, {})
-            cameras.append({'stream': stream, 'name': device.get('name', stream), 'role': device.get('role', 'unassigned'), **slot})
-        exit_device = devices.get(last['stream'], {})
-        if exit_device.get('role') == 'exit':
-            status, exited_at, exit_confirmed = 'exited', last['ts'], True
-        elif now_ms - last['ts'] > grace_ms:
-            status, exited_at, exit_confirmed = 'exited', last['ts'] + grace_ms, False
+    if camera_filter and camera_filter != 'all':
+        if camera_filter == 'role_entry':
+            clauses.append("camera_roles_csv LIKE '%,entry,%'")
+        elif camera_filter == 'role_exit':
+            clauses.append("camera_roles_csv LIKE '%,exit,%'")
+        elif camera_filter == 'role_checkpoint':
+            clauses.append('has_checkpoint_cam=1')
         else:
-            status, exited_at, exit_confirmed = 'on_site', None, False
-        end = exited_at or now_ms
-        j_vtype = _pick_journey_vtype(reads_v)
-        if exited_at and exit_confirmed:
-            exit_obj = {
-                'id': last.get('id'),
-                'stream': last['stream'],
-                'device': exit_device.get('name', last['stream']),
-                'role': exit_device.get('role', 'exit'),
-                'at': exited_at,
-                'photo_url': last['photo_url'],
-                'plate_url': last['plate_url'],
-                'confidence': last['confidence'],
-                'inferred': False,
-            }
-        elif exited_at:
-            grace_min_lbl = int(round(grace_ms / 60000))
-            exit_obj = {
-                'id': None,
-                'stream': None,
-                'device': f"Grace Timeout (+{grace_min_lbl}m)",
-                'role': None,
-                'at': exited_at,
-                'photo_url': None,
-                'plate_url': None,
-                'confidence': None,
-                'inferred': True,
-            }
+            clauses.append('(camera_streams_csv LIKE ? OR search_blob LIKE ?)')
+            params.extend([f'%,{camera_filter},%', f'%{str(camera_filter).strip().upper()}%'])
+
+    if plate_filter and str(plate_filter).strip():
+        q_raw = str(plate_filter).strip().upper()
+        q_alnum = _CLEAN_PLATE_RE.sub('', q_raw)
+        q_conf = q_alnum.translate(_VC_CONFUSABLE) if q_alnum else q_raw
+        if len(q_conf) >= 3 and getattr(store, '_has_visits_fts', False):
+            q_fts = '"' + q_conf.replace('"', '""') + '"'
+            if ' ' in q_raw and q_raw != q_conf and len(q_raw) >= 3:
+                q_fts = f'{q_fts} OR "' + q_raw.replace('"', '""') + '"'
+            clauses.append('visit_id IN (SELECT rowid FROM visits_fts WHERE visits_fts MATCH ?)')
+            params.append(q_fts)
         else:
-            exit_obj = None
-        out.append({'plate': plate, 'vehicle_type': j_vtype, 'status': status, 'exit_confirmed': exit_confirmed,
-                    'entry': {'id': first.get('id'), 'stream': first['stream'], 'device': devices.get(first['stream'], {}).get('name', first['stream']), 'at': first['ts'], 'photo_url': first['photo_url'], 'plate_url': first['plate_url'], 'confidence': first['confidence']},
-                    'exit': exit_obj,
-                    'cameras': cameras, 'camera_count': len(cameras), 'reads': len(reads_v),
-                    'first_at': first['ts'], 'last_at': last['ts'], 'dwell_ms': max(0, end - first['ts'])})
-    out.sort(key=lambda v: v['first_at'], reverse=True)
-    return out
+            clauses.append('(search_blob LIKE ? OR search_blob LIKE ?)')
+            params.extend([f'%{q_conf}%', f'%{q_raw}%'])
+
+    where_sql = ' AND '.join(clauses)
+    lim_val = max(1, min(50000, int(limit or 50000)))
+    page_num = max(1, int(page)) if page is not None else 1
+    offset_val = (page_num - 1) * lim_val if page is not None else 0
+
+    sel_cols = (
+        'plate, vehicle_type, entry_id, entry_stream, entry_ts, entry_has_photo, entry_has_plate, entry_conf, '
+        'last_id, last_stream, last_ts, last_has_photo, last_has_plate, last_conf, '
+        'exit_confirmed, auto_closed, reads_count, cameras_json'
+    )
+    conn, rlock = store._read_conn()
+    with rlock:
+        total_in_window = int(conn.execute(f'SELECT COUNT(*) FROM visits WHERE {win_sql}', win_params).fetchone()[0] or 0)
+        if where_sql == win_sql:
+            total_filtered = total_in_window
+        else:
+            total_filtered = int(conn.execute(f'SELECT COUNT(*) FROM visits WHERE {where_sql}', params).fetchone()[0] or 0)
+        rows = conn.execute(
+            f'SELECT {sel_cols} FROM visits WHERE {where_sql} ORDER BY entry_ts DESC LIMIT ? OFFSET ?',
+            params + [lim_val, offset_val]
+        ).fetchall()
+
+    out = [_hydrate_visit_row(r, devices, grace_ms, now_ms) for r in rows]
+    total_pages = max(1, math.ceil(total_filtered / lim_val)) if lim_val else 1
+    return {
+        'journeys': out,
+        'count': total_filtered,
+        'total_in_window': total_in_window,
+        'pagination': {
+            'page': page_num,
+            'limit': lim_val,
+            'total': total_filtered,
+            'total_pages': total_pages,
+        }
+    }
+
+
+def journeys(store, since_ms, plate_filter=None, to_ts=None, limit=50000):
+    """Return journey records from materialized visits (backwards-compatible list API)."""
+    res = query_journeys(store, since_ms, to_ts=to_ts, plate_filter=plate_filter, limit=limit)
+    return res['journeys']
+
 
 def _cached_window_journeys(store, win_spec, is_heavy_win=False, fresh=False):
-    """Fetch unfiltered journeys for a semantic window using Store RAM cache & singleflight."""
+    """Fetch unfiltered journeys for a semantic window using materialized visits."""
     def _compute():
         since_ms, to_ms, has_to = _resolve_win_spec(win_spec)
-        return journeys(store, since_ms, plate_filter=None, to_ts=to_ms if has_to else None, limit=50000)
+        return query_journeys(store, since_ms, to_ts=to_ms if has_to else None, limit=50000)['journeys']
     if is_heavy_win:
         return store._cached_fetch(
             ('journeys_base', win_spec),
@@ -3411,6 +4146,80 @@ def _compute_analytics_from_visits(visits):
         'hourly_entries': [{'bucket': ts, 'count': n} for ts, n in sorted(hourly.items())],
     }
 
+def _compute_analytics_sql(store, win_spec):
+    """Compute Gate & Journey KPIs directly from lightweight columns in materialized visits."""
+    since_ms, to_ms, has_to = _resolve_win_spec(win_spec)
+    rules = store.rules()
+    grace_ms = rules['exit_grace_min'] * 60000
+    now_ms = int(time.time() * 1000)
+    now_sec = int(time.time())
+    seconds_today_in_ist = (now_sec + IST_OFFSET_SEC) % 86400
+    today_ms = (now_sec - seconds_today_in_ist) * 1000
+
+    clauses = []
+    params = []
+    since_val = max(0, int(since_ms or 0))
+    if grace_ms > 0:
+        clauses.append('entry_ts>=?')
+        params.append(since_val)
+    else:
+        clauses.append('(entry_ts>=? OR last_ts>=? OR (exit_confirmed=0 AND auto_closed=0))')
+        params.extend([since_val, since_val])
+    if has_to and to_ms is not None:
+        clauses.append('entry_ts<=?')
+        params.append(int(to_ms))
+
+    conn, rlock = store._read_conn()
+    with rlock:
+        rows = conn.execute(
+            f"SELECT plate, entry_ts, last_ts, exit_confirmed, auto_closed, cameras_json FROM visits WHERE {' AND '.join(clauses)}",
+            params
+        ).fetchall()
+
+    dwell = []
+    per_camera = collections.Counter()
+    hourly = collections.Counter()
+    unique_plates = set()
+    vehicles_today = 0
+    on_site = 0
+    exited = 0
+    bucket_ms = 3600000
+    for plate, entry_ts_r, last_ts_r, exit_conf, auto_closed, cams_json in rows:
+        e_ts = int(entry_ts_r)
+        l_ts = int(last_ts_r)
+        unique_plates.add(plate)
+        if e_ts >= today_ms:
+            vehicles_today += 1
+        if exit_conf:
+            exited += 1
+            dwell.append(max(0, l_ts - e_ts))
+        elif auto_closed:
+            exited += 1
+            dwell.append(max(0, l_ts - e_ts))
+        elif grace_ms > 0 and (now_ms - l_ts) > grace_ms:
+            exited += 1
+            dwell.append(max(0, (l_ts + grace_ms) - e_ts))
+        else:
+            on_site += 1
+        if cams_json:
+            try:
+                for c in json.loads(cams_json):
+                    per_camera[c['stream']] += int(c.get('reads') or 1)
+            except Exception:
+                pass
+        ist_bucket = (e_ts + IST_OFFSET_MS) // bucket_ms * bucket_ms - IST_OFFSET_MS
+        hourly[ist_bucket] += 1
+
+    return {
+        'vehicles_today': vehicles_today,
+        'on_site': on_site,
+        'exited': exited,
+        'unique_plates': len(unique_plates),
+        'avg_dwell_ms': int(sum(dwell) / len(dwell)) if dwell else None,
+        'per_camera': dict(per_camera),
+        'hourly_entries': [{'bucket': ts, 'count': n} for ts, n in sorted(hourly.items())],
+    }
+
 def _serialize_json_bundle(data, heavy=False):
     raw = json.dumps(data, separators=(',', ':')).encode('utf-8')
     gz = gzip.compress(raw, compresslevel=5) if len(raw) >= 512 else None
@@ -3433,8 +4242,9 @@ def _record_dispatch(store, table, secondary_col, cache_key, ref_id, secondary_v
 
 def _list_dispatches(store, table, secondary_col, since_ms=0, limit=500):
     """Query persisted outbound alert email records ordered newest first."""
-    with store.lock:
-        rows = store.db.execute(
+    conn, rlock = store._read_conn()
+    with rlock:
+        rows = conn.execute(
             f'SELECT id, ref_id, {secondary_col}, recipients, subject, note, message_id, ts FROM {table} WHERE ts>=? ORDER BY ts DESC LIMIT ?',
             (max(0, int(since_ms or 0)), max(1, int(limit)))
         ).fetchall()
@@ -3466,10 +4276,14 @@ def build_ambulance_list(store, hours=24, limit=200, win_spec=None, fresh=False)
     """Build unified Ambulance Registry combining plated ambulance journeys and unplated gate counts."""
     if win_spec is None:
         win_spec = ('hours', round(float(hours), 4))
-    since_ms, now_ms, _ = _resolve_win_spec(win_spec)
-    is_heavy = (win_spec[0] == 'hours' and float(win_spec[1]) >= 48.0)
-    base_visits = _cached_window_journeys(store, win_spec, is_heavy_win=is_heavy, fresh=fresh)
-    amb_journeys = [v for v in base_visits if v.get('vehicle_type') == 'ambulance']
+    since_ms, now_ms, has_to = _resolve_win_spec(win_spec)
+    amb_journeys = query_journeys(
+        store,
+        since_ms,
+        to_ts=now_ms if has_to else None,
+        vtype_filter='ambulance',
+        limit=5000,
+    )['journeys']
     vc_events = store.vehicle_counts_events(from_ts=since_ms, to_ts=now_ms, vehicle_type='ambulance', limit=1000)
     dispatches = list_ambulance_dispatches(store, since_ms=since_ms, limit=500)
 
@@ -3729,19 +4543,13 @@ def _compute_long_stay_sessions(store, lookback_days=30):
     def _is_main_entry_cam(dev):
         return str(dev.get('role') or '').lower() == 'entry'
 
-    cols = store._sightings_cols
-    if not cols:
-        with store.lock:
-            cols = [r[1] for r in store.db.execute('PRAGMA table_info(sightings)').fetchall()]
-            store._sightings_cols = cols
-    has_vtype = 'vehicle_type' in cols
-    vtype_sel = ',vehicle_type' if has_vtype else ''
     sql = (
-        f'SELECT id,stream,plate,confidence,ts,(photo IS NOT NULL),(plate_photo IS NOT NULL){vtype_sel} '
-        'FROM sightings WHERE ts>=? ORDER BY ts LIMIT 200000'
+        'SELECT id,stream,plate,confidence,ts,has_photo,has_plate_photo,vehicle_type '
+        'FROM sightings_meta WHERE ts>=? ORDER BY ts LIMIT 200000'
     )
-    with store.lock:
-        raw_rows = store.db.execute(sql, (since_ms,)).fetchall()
+    conn, rlock = store._read_conn()
+    with rlock:
+        raw_rows = conn.execute(sql, (since_ms,)).fetchall()
 
     def _row_to_dict(r):
         if not r:
@@ -3754,7 +4562,7 @@ def _compute_long_stay_sessions(store, lookback_days=30):
             'ts': r[4],
             'photo_url': f'/sightings/{r[0]}/photo' if r[5] else None,
             'plate_url': f'/sightings/{r[0]}/plate' if r[6] else None,
-            'vehicle_type': normalize_vehicle_type(r[7]) if (has_vtype and len(r) > 7 and r[7]) else 'car',
+            'vehicle_type': normalize_vehicle_type(r[7]) if (len(r) > 7 and r[7]) else 'car',
         }
 
     sessions = []
@@ -3818,7 +4626,7 @@ def _compute_long_stay_sessions(store, lookback_days=30):
         if sess is not None:
             is_exit = _is_exit_cam(dev)
             if is_exit and (ts - sess['entry_ts']) >= 45000:
-                sess['reads_meta'].append((r[2], r[3], normalize_vehicle_type(r[7]) if (has_vtype and len(r) > 7 and r[7]) else 'car'))
+                sess['reads_meta'].append((r[2], r[3], normalize_vehicle_type(r[7]) if (len(r) > 7 and r[7]) else 'car'))
                 sess['streams_seen'].add(stream)
                 if stream not in sess['cam_order']:
                     sess['cam_order'].append(stream)
@@ -3835,7 +4643,7 @@ def _compute_long_stay_sessions(store, lookback_days=30):
         if sess is None:
             if not _can_open_stay(dev):
                 continue
-            vt_init = normalize_vehicle_type(r[7]) if (has_vtype and len(r) > 7 and r[7]) else 'car'
+            vt_init = normalize_vehicle_type(r[7]) if (len(r) > 7 and r[7]) else 'car'
             sess = {
                 '_idx': len(sessions),
                 'track_key': f"ls:{r[0]}",
@@ -3858,7 +4666,7 @@ def _compute_long_stay_sessions(store, lookback_days=30):
             sessions.append(sess)
             _register_open(sess, conf_key)
         else:
-            vt_cur = normalize_vehicle_type(r[7]) if (has_vtype and len(r) > 7 and r[7]) else 'car'
+            vt_cur = normalize_vehicle_type(r[7]) if (len(r) > 7 and r[7]) else 'car'
             sess['reads_meta'].append((r[2], r[3], vt_cur))
             if stream not in sess['streams_seen']:
                 sess['streams_seen'].add(stream)
@@ -6386,11 +7194,12 @@ class Engine:
         except Exception:
             pass
             
+        old_store = self.store
         if mode == 'demo':
             DB_PATH = DEMO_DB_PATH
             new_store = Store(DEMO_DB_PATH)
             if len(new_store.devices()) == 0:
-                for d in self.store.devices():
+                for d in old_store.devices():
                     new_store.add_device(
                         d['stream'], d['name'], d['role'], d.get('anpr', 1), d.get('url', ''),
                         gate_group=d.get('gate_group', ''),
@@ -6411,6 +7220,8 @@ class Engine:
             new_store = Store(LIVE_DB_PATH)
             self.store = new_store
             Handler.store = new_store
+        if old_store is not None and old_store is not new_store:
+            old_store.close()
 
         with self.lock:
             self.generation += 1
@@ -6511,34 +7322,45 @@ class Handler(BaseHTTPRequestHandler):
                 since_ms, to_ms, has_to, win_spec, is_heavy_win = _parse_window_with_key(query, default_hours='24', allow_all=False)
                 plate = query.get('plate', [None])[0]
                 vtype_filter = (query.get('type', [None])[0] or query.get('vehicle_type', [None])[0] or '').strip().lower()
-                fresh = query.get('fresh', ['0'])[0] == '1'
-                if not plate and (not vtype_filter or vtype_filter == 'all'):
-                    return self.send_cached_json(
-                        ('http_journeys', win_spec),
-                        ('meta', 'sightings'),
-                        lambda: (lambda res: _serialize_json_bundle({'journeys': res, 'count': len(res)}, heavy=is_heavy_win))(
-                            _cached_window_journeys(self.store, win_spec, is_heavy_win=is_heavy_win, fresh=fresh)
-                        ),
-                        is_heavy=is_heavy_win,
-                        fresh=fresh,
-                    )
-                base = _cached_window_journeys(self.store, win_spec, is_heavy_win=is_heavy_win, fresh=fresh)
-                result = _filter_journeys_list(base, plate_filter=plate, vtype_filter=vtype_filter)
-                return self.send_json(200, {'journeys': result, 'count': len(result)})
+                status_filter = (query.get('status', [None])[0] or '').strip().lower()
+                camera_filter = (query.get('camera', [None])[0] or '').strip()
+                page_raw = query.get('page', [None])[0]
+                limit_raw = query.get('limit', [None])[0]
+                page_q = max(1, int(page_raw)) if page_raw not in (None, '') else None
+                if limit_raw not in (None, ''):
+                    limit_q = min(50000, max(1, int(limit_raw)))
+                elif page_q is not None:
+                    limit_q = 25
+                else:
+                    limit_q = 50000
+                res = query_journeys(
+                    self.store,
+                    since_ms,
+                    to_ts=to_ms if has_to else None,
+                    plate_filter=plate,
+                    vtype_filter=vtype_filter or None,
+                    status_filter=status_filter if status_filter and status_filter != 'all' else None,
+                    camera_filter=camera_filter if camera_filter and camera_filter != 'all' else None,
+                    page=page_q,
+                    limit=limit_q,
+                )
+                return self.send_json(200, res)
             if path_str in ('/journeys.csv', '/journeys/export'):
                 since_ms, to_ms, has_to, win_spec, is_heavy_win = _parse_window_with_key(query, default_hours='24', allow_all=False)
                 plate = query.get('plate', [None])[0]
-                status_filter = query.get('status', [None])[0]
-                camera_filter = query.get('camera', [None])[0]
+                status_filter = (query.get('status', [None])[0] or '').strip().lower()
+                camera_filter = (query.get('camera', [None])[0] or '').strip()
                 vtype_filter = (query.get('type', [None])[0] or query.get('vehicle_type', [None])[0] or '').strip().lower()
-                base = _cached_window_journeys(self.store, win_spec, is_heavy_win=is_heavy_win)
-                result = _filter_journeys_list(base, plate_filter=plate, vtype_filter=vtype_filter)
-                if status_filter:
-                    result = [v for v in result if v['status'] == status_filter]
-                if camera_filter:
-                    result = [v for v in result if any(c['stream'] == camera_filter for c in v['cameras'])
-                              or (v.get('entry') or {}).get('stream') == camera_filter
-                              or (v.get('exit') or {}).get('stream') == camera_filter]
+                result = query_journeys(
+                    self.store,
+                    since_ms,
+                    to_ts=to_ms if has_to else None,
+                    plate_filter=plate,
+                    vtype_filter=vtype_filter or None,
+                    status_filter=status_filter if status_filter and status_filter != 'all' else None,
+                    camera_filter=camera_filter if camera_filter and camera_filter != 'all' else None,
+                    limit=50000,
+                )['journeys']
                 import csv, io
                 out = io.StringIO()
                 writer = csv.writer(out)
@@ -6651,8 +7473,7 @@ class Handler(BaseHTTPRequestHandler):
                 since, to_ms, has_to, win_spec, is_heavy_win = _parse_window_with_key(query, default_hours='24', allow_all=False)
                 fresh = query.get('fresh', ['0'])[0] == '1'
                 def _build_analytics():
-                    visits = _cached_window_journeys(self.store, win_spec, is_heavy_win=is_heavy_win, fresh=fresh)
-                    return _serialize_json_bundle(_compute_analytics_from_visits(visits), heavy=is_heavy_win)
+                    return _serialize_json_bundle(_compute_analytics_sql(self.store, win_spec), heavy=is_heavy_win)
                 return self.send_cached_json(
                     ('http_analytics', win_spec),
                     ('meta', 'sightings'),
@@ -7135,32 +7956,24 @@ class Handler(BaseHTTPRequestHandler):
             'dispatch': saved,
         })
 def _start_cache_warmer():
-    """Keep heavy 7d/24h analytics, journey, and gate-count caches hot in RAM without delaying requests."""
+    """Keep heavy analytics/gate caches hot and run periodic 30-day DB retention pruning."""
     def _loop():
         time.sleep(2.0)
         while True:
             try:
                 cur_store = Handler.store
                 if cur_store is not None:
+                    cur_store.maybe_prune_retention()
                     for win_spec, heavy in ((('hours', 168.0), True), (('hours', 24.0), False)):
-                        visits = _cached_window_journeys(cur_store, win_spec, is_heavy_win=heavy, fresh=False)
-                        if heavy and len(visits) >= 500:
-                            cur_store._cached_fetch(
-                                ('http_journeys', win_spec),
-                                ('meta', 'sightings'),
-                                lambda v=visits, h=heavy: _serialize_json_bundle({'journeys': v, 'count': len(v)}, heavy=h),
-                                max_age_on_clean=15.0,
-                                min_fresh_on_dirty=12.0,
-                                swr_max_age=30.0,
-                            )
-                            cur_store._cached_fetch(
-                                ('http_analytics', win_spec),
-                                ('meta', 'sightings'),
-                                lambda v=visits, h=heavy: _serialize_json_bundle(_compute_analytics_from_visits(v), heavy=h),
-                                max_age_on_clean=15.0,
-                                min_fresh_on_dirty=12.0,
-                                swr_max_age=30.0,
-                            )
+                        cur_store._cached_fetch(
+                            ('http_analytics', win_spec),
+                            ('meta', 'sightings'),
+                            lambda ws=win_spec, h=heavy: _serialize_json_bundle(_compute_analytics_sql(cur_store, ws), heavy=h),
+                            max_age_on_clean=15.0 if heavy else 3.0,
+                            min_fresh_on_dirty=12.0 if heavy else 2.0,
+                            swr_max_age=30.0 if heavy else 4.0,
+                        )
+                        if heavy:
                             bounds = _resolve_win_spec(win_spec)
                             cur_store._cached_fetch(
                                 ('vc_summary', win_spec, 'auto', 60, None, None),
