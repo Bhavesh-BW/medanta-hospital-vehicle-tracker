@@ -1196,6 +1196,92 @@ class CocoPersonGuard:
         return kept
 
 
+class AmbulanceClassifier:
+    """Secondary 2-class YOLOv8n-cls verifier (ambulance vs not_ambulance) running only on car/ambulance crops."""
+
+    def __init__(self):
+        candidate_paths = [
+            ROOT / 'ambulance_cls.onnx',
+            pathlib.Path('/app/ambulance_cls.onnx'),
+            MODELS / 'ambulance_cls.onnx',
+            pathlib.Path('/app/.vision-models/ambulance_cls.onnx'),
+        ]
+        model_path = next((p for p in candidate_paths if p.is_file()), None)
+        self.model_path = model_path
+        self.enabled = False
+        self.sess = None
+        self.net = None
+        self.input_name = None
+        self.output_name = None
+        self.engine_lbl = 'None'
+        if not model_path:
+            print("[AmbulanceClassifier] ambulance_cls.onnx not found; using legacy HSV+OCR verifier", flush=True)
+            return
+        sess, in_names, out_names, engine_lbl = _make_ort_session(
+            model_path, warmup_shapes=[{'images': (1, 3, 224, 224)}]
+        )
+        if sess is not None and in_names and out_names:
+            self.sess = sess
+            self.input_name = in_names[0]
+            self.output_name = out_names[0]
+            self.enabled = True
+            self.engine_lbl = engine_lbl
+        else:
+            try:
+                self.net = cv2.dnn.readNetFromONNX(str(model_path))
+                self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+                self.enabled = True
+                self.engine_lbl = 'OpenCV-DNN'
+            except Exception as exc:
+                print(f"[AmbulanceClassifier] Load warning ({model_path.name}): {exc}", flush=True)
+                return
+        print(f"[AmbulanceClassifier] Successfully loaded: {model_path.name} (Engine: {self.engine_lbl})", flush=True)
+
+    def _infer_224(self, bgr_224):
+        if self.sess is not None:
+            rgb = cv2.cvtColor(bgr_224, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+            inp = np.transpose(rgb, (2, 0, 1))[None, ...]
+            out = self.sess.run([self.output_name], {self.input_name: inp})[0][0]
+        else:
+            blob = cv2.dnn.blobFromImage(bgr_224, 1.0 / 255.0, (224, 224), swapRB=True, crop=False)
+            self.net.setInput(blob)
+            out = self.net.forward()[0]
+        p0, p1 = float(out[0]), float(out[1])
+        if p0 < 0.0 or p1 < 0.0 or abs(p0 + p1 - 1.0) > 0.05:
+            mx = max(p0, p1)
+            e0, e1 = math.exp(p0 - mx), math.exp(p1 - mx)
+            denom = e0 + e1
+            p0 = e0 / denom if denom > 0.0 else 0.0
+        return float(np.clip(p0, 0.0, 1.0))
+
+    def predict(self, frame, bbox):
+        """Return P(ambulance) in [0, 1] using padded crop matching YOLOv8n-cls training preprocessing."""
+        if not self.enabled or frame is None or frame.size == 0 or not bbox or len(bbox) < 4:
+            return 0.0
+        fh, fw = frame.shape[:2]
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+        bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+        pad_t = max(15, min(28, int(round(bh * 0.06))))
+        crop = frame[max(0, y1 - pad_t):min(fh, y2 + 15), max(0, x1 - 15):min(fw, x2 + 15)]
+        if crop is None or crop.size == 0:
+            return 0.0
+        ch, cw = crop.shape[:2]
+        if ch < 24 or cw < 24:
+            return 0.0
+        m = min(ch, cw)
+        y0, x0 = (ch - m) // 2, (cw - m) // 2
+        cc_224 = cv2.resize(crop[y0:y0 + m, x0:x0 + m], (224, 224), interpolation=cv2.INTER_LINEAR)
+        p_cc = self._infer_224(cc_224)
+        aspect_max = max(cw, ch) / max(1.0, float(min(cw, ch)))
+        if p_cc < 0.35 and aspect_max < 1.65:
+            return p_cc
+        rz_224 = cv2.resize(crop, (224, 224), interpolation=cv2.INTER_LINEAR)
+        p_rz = self._infer_224(rz_224)
+        if (cw / max(1.0, float(ch))) >= 1.65 and p_rz >= 0.85 and p_cc >= 0.25:
+            return 0.35 * p_cc + 0.65 * p_rz
+        return 0.55 * p_cc + 0.45 * p_rz
+
+
 class Detector:
     """Multi-stage Hybrid ANPR Pipeline:
        Stage 1: YOLOv8 detects vehicles and direct plates across the full frame.
@@ -1206,6 +1292,7 @@ class Detector:
     def __init__(self):
         self.vehicle_detector = VehicleDetector()
         self.coco_guard = CocoPersonGuard() if self.vehicle_detector.is_custom else None
+        self.ambulance_classifier = AmbulanceClassifier()
         self.db_input_size = 480
 
         # 1. DBNet text detector (fallback) — GPU ONNXRuntime with OpenCV-DNN fallback
@@ -1269,7 +1356,7 @@ class Detector:
         # Fallback CRNN recognizer
         crnn_path = MODELS / 'text_recognition_CRNN_EN_2023feb_fp16.onnx'
         self.recognizer_crnn = cv2.dnn.readNet(str(crnn_path)) if crnn_path.is_file() else None
-        print(f"[Detector] Engines Summary -> DBNet: {db_eng} | YuNet: {yn_eng} | PP-OCRv4: {ocr_eng}", flush=True)
+        print(f"[Detector] Engines Summary -> DBNet: {db_eng} | YuNet: {yn_eng} | PP-OCRv4: {ocr_eng} | AmbCls: {self.ambulance_classifier.engine_lbl}", flush=True)
 
         # Precomputed night/glare recovery lookup tables & CLAHE (zero per-frame alloc cost)
         self._lut_dark = np.array([min(255, int(((i / 255.0) ** 1.75) * 255.0)) for i in range(256)], dtype=np.uint8)
@@ -1696,40 +1783,114 @@ class Detector:
         return False
 
     def _rescue_verified_ambulances(self, frame, vehicles):
-        """Promote missed ambulance candidates verified via Medanta livery + OCR/size without affecting car/bike/auto."""
-        for v in vehicles:
+        """Verify/rescue ambulance candidates via Stage-2 ambulance_cls.onnx (with legacy HSV+OCR fallback) without affecting bike/auto/ANPR."""
+        amb_cls = getattr(self, 'ambulance_classifier', None)
+        if amb_cls is None or not amb_cls.enabled:
+            for v in vehicles:
+                if v.get('name') not in ('car', 'ambulance'):
+                    continue
+                bx1, by1, bx2, by2 = v['bbox']
+                bw, bh = bx2 - bx1, by2 - by1
+                if bw < 95 or bh < 75:
+                    continue
+                raw_amb = float(v.get('raw_amb') or (v.get('cls_scores') or {}).get('ambulance', 0.0))
+                if v.get('name') == 'ambulance':
+                    if raw_amb >= 0.65:
+                        v['amb_verified'] = True
+                    continue
+                is_livery, white_f, _, v75, _, _ = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])
+                # Trigger OCR verification ONLY for livery-matching candidates or high-raw white/bright van candidates
+                should_ocr = is_livery or (raw_amb >= 0.35 and white_f >= 0.22 and v75 >= 175.0)
+                if not should_ocr:
+                    continue
+                ocr_hit = self._has_ambulance_ocr_keyword(frame, v['bbox'])
+                coco_van = v.get('coco_cid') in (5, 7)
+                raw_car = float((v.get('cls_scores') or {}).get('car', 0.0))
+                white_van_match = (
+                    coco_van and raw_amb >= 0.61 and raw_amb >= raw_car * 1.15
+                    and white_f >= 0.32 and v75 >= 225.0
+                )
+                if ocr_hit or white_van_match or (is_livery and (raw_amb >= 0.32 or (coco_van and (bw * bh) >= 45000))):
+                    promo_score = 0.84 if ocr_hit else 0.72
+                    v['cls'] = 4
+                    v['name'] = 'ambulance'
+                    v['score'] = round(max(float(v.get('score', 0.0)), promo_score), 3)
+                    v['amb_verified'] = True
+                    cs = dict(v.get('cls_scores') or {})
+                    cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo_score)
+                    v['cls_scores'] = cs
+            return
+
+        priority_eval = []
+        general_cars = []
+        for idx_v, v in enumerate(vehicles):
             if v.get('name') not in ('car', 'ambulance'):
                 continue
             bx1, by1, bx2, by2 = v['bbox']
-            bw, bh = bx2 - bx1, by2 - by1
-            if bw < 95 or bh < 75:
+            bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
+            area = bw * bh
+            cs = dict(v.get('cls_scores') or {})
+            if bw < 56 or bh < 46 or area < 3000:
+                if v.get('name') == 'ambulance':
+                    v['cls'] = 0
+                    v['name'] = 'car'
+                    v['amb_verified'] = False
+                    car_sc = max(float(cs.get('car', 0.0)), float(v.get('score', 0.30)) * 0.80)
+                    cs['car'] = car_sc
+                    cs['ambulance'] = 0.0
+                    v['cls_scores'] = cs
+                    v['score'] = round(car_sc, 3)
                 continue
-            raw_amb = float(v.get('raw_amb') or (v.get('cls_scores') or {}).get('ambulance', 0.0))
+            raw_amb = float(v.get('raw_amb') or cs.get('ambulance', 0.0))
+            is_liv_pre = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])[0]
+            if v.get('name') == 'ambulance' or raw_amb >= 0.06 or v.get('coco_cid') in (5, 7) or is_liv_pre:
+                priority_eval.append((idx_v, v, is_liv_pre, raw_amb))
+            elif bw >= 68 and bh >= 54 and area >= 4400:
+                general_cars.append((area, idx_v, v, is_liv_pre, raw_amb))
+
+        general_cars.sort(key=lambda item: item[0], reverse=True)
+        eval_items = priority_eval + [(idx_v, v, is_liv_pre, raw_amb) for _, idx_v, v, is_liv_pre, raw_amb in general_cars[:6]]
+
+        for _, v, is_liv_pre, raw_amb in eval_items:
+            p_amb = amb_cls.predict(frame, v['bbox'])
+            v['amb_cls_prob'] = round(p_amb, 4)
+            cs = dict(v.get('cls_scores') or {})
             if v.get('name') == 'ambulance':
-                if raw_amb >= 0.65:
+                confirmed = (p_amb >= 0.65) or (
+                    p_amb >= 0.42 and is_liv_pre and self._has_ambulance_ocr_keyword(frame, v['bbox'])
+                )
+                if confirmed:
+                    promo = max(0.72, float(p_amb))
+                    v['cls'] = 4
+                    v['name'] = 'ambulance'
                     v['amb_verified'] = True
-                continue
-            is_livery, white_f, _, v75, _, _ = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])
-            # Trigger OCR verification ONLY for livery-matching candidates or high-raw white/bright van candidates
-            should_ocr = is_livery or (raw_amb >= 0.35 and white_f >= 0.22 and v75 >= 175.0)
-            if not should_ocr:
-                continue
-            ocr_hit = self._has_ambulance_ocr_keyword(frame, v['bbox'])
-            coco_van = v.get('coco_cid') in (5, 7)
-            raw_car = float((v.get('cls_scores') or {}).get('car', 0.0))
-            white_van_match = (
-                coco_van and raw_amb >= 0.61 and raw_amb >= raw_car * 1.15
-                and white_f >= 0.32 and v75 >= 225.0
-            )
-            if ocr_hit or white_van_match or (is_livery and (raw_amb >= 0.32 or (coco_van and (bw * bh) >= 45000))):
-                promo_score = 0.84 if ocr_hit else 0.72
-                v['cls'] = 4
-                v['name'] = 'ambulance'
-                v['score'] = round(max(float(v.get('score', 0.0)), promo_score), 3)
-                v['amb_verified'] = True
-                cs = dict(v.get('cls_scores') or {})
-                cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo_score)
-                v['cls_scores'] = cs
+                    v['score'] = round(max(float(v.get('score', 0.0)), promo), 3)
+                    cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
+                    cs['car'] = min(float(cs.get('car', 0.0)), max(0.0, 1.0 - promo))
+                else:
+                    car_prev = float(cs.get('car', 0.0))
+                    new_sc = round(max(0.28, car_prev, float(v.get('score', 0.35)) * 0.82), 3)
+                    v['cls'] = 0
+                    v['name'] = 'car'
+                    v['amb_verified'] = False
+                    v['score'] = new_sc
+                    cs['car'] = max(car_prev, new_sc)
+                    cs['ambulance'] = round(float(p_amb) * 0.20, 4)
+            else:
+                promoted = (p_amb >= 0.80) or (
+                    p_amb >= 0.62 and (is_liv_pre or raw_amb >= 0.25) and self._has_ambulance_ocr_keyword(frame, v['bbox'])
+                )
+                if promoted:
+                    promo = max(0.80, float(p_amb))
+                    v['cls'] = 4
+                    v['name'] = 'ambulance'
+                    v['amb_verified'] = True
+                    v['score'] = round(max(float(v.get('score', 0.0)), promo), 3)
+                    cs['ambulance'] = promo
+                    cs['car'] = min(float(cs.get('car', 0.0)), max(0.0, 1.0 - promo))
+                else:
+                    cs['ambulance'] = min(float(cs.get('ambulance', 0.0)), round(float(p_amb) * 0.20, 4))
+            v['cls_scores'] = cs
 
     def scan(self, frame, skip_bboxes=None, run_anpr=True, include_coco_vehicles=False):
         h, w = frame.shape[:2]
@@ -5503,6 +5664,12 @@ class Engine:
         tr['types'][dv['vtype']] += 1
         if dv.get('amb_verified'):
             tr['amb_verified'] = True
+        if dv.get('amb_cls_prob') is not None:
+            p_c = float(dv['amb_cls_prob'])
+            tr['amb_cls_evals'] = int(tr.get('amb_cls_evals', 0)) + 1
+            tr['amb_cls_max'] = max(float(tr.get('amb_cls_max', 0.0)), p_c)
+            if dv.get('amb_verified') and dv['vtype'] == 'ambulance':
+                tr['amb_cls_hits'] = int(tr.get('amb_cls_hits', 0)) + 1
 
     def _resolve_track_type_from_track(self, tr):
         type_scores = tr.get('type_scores')
@@ -5517,8 +5684,21 @@ class Engine:
             (bool(tr.get('amb_verified')) and amb_cnt >= 1 and amb_w >= max(0.55, car_w * 0.70))
             or (amb_cnt >= 3 and amb_cnt > car_cnt and amb_w >= max(1.90, car_w * 1.35))
         )
+        cls_evals = int(tr.get('amb_cls_evals', 0))
+        cls_hits = int(tr.get('amb_cls_hits', 0))
+        force_amb_upgrade = (
+            cls_hits >= 2
+            and cls_hits >= (cls_evals * 0.55)
+            and amb_w > max(float(type_scores.get('auto', 0.0)), float(type_scores.get('bike', 0.0)))
+        )
+        if cls_evals >= 3 and (cls_hits / float(cls_evals)) < 0.35:
+            allow_amb = False
+            tr['amb_verified'] = False
+            force_amb_upgrade = False
+        elif force_amb_upgrade:
+            allow_amb = True
         cand_types = VEHICLE_TYPES if allow_amb else ('car', 'auto', 'bike')
-        best_type = max(cand_types, key=lambda t: (type_scores.get(t, 0.0), 1 if t == 'car' else 0))
+        best_type = 'ambulance' if force_amb_upgrade else max(cand_types, key=lambda t: (type_scores.get(t, 0.0), 1 if t == 'car' else 0))
         if best_type in ('auto', 'bike') and car_w > 0.0:
             bt_cnt = int(types_cnt.get(best_type, 0))
             bt_w = float(type_scores.get(best_type, 0.0))
@@ -5529,7 +5709,7 @@ class Engine:
             if cur == 'ambulance' and not allow_amb:
                 tr['resolved_type'] = best_type
                 return best_type
-            if best_type == 'ambulance' and bool(tr.get('amb_verified')):
+            if best_type == 'ambulance' and (bool(tr.get('amb_verified')) or force_amb_upgrade):
                 tr['resolved_type'] = 'ambulance'
                 return 'ambulance'
             cur_w = type_scores.get(cur, 0.0)
@@ -5645,6 +5825,7 @@ class Engine:
                 'cls_scores': v.get('cls_scores'),
                 'raw_amb': v.get('raw_amb', 0.0),
                 'amb_verified': bool(v.get('amb_verified')),
+                'amb_cls_prob': v.get('amb_cls_prob'),
                 'diag': float(np.hypot(vw, vh)),
                 'matched_dets': []
             })
@@ -5771,6 +5952,9 @@ class Engine:
                 'best_plate_q': 0.0,
                 'best_plate_offset': None,
                 'amb_verified': False,
+                'amb_cls_evals': 0,
+                'amb_cls_hits': 0,
+                'amb_cls_max': 0.0,
                 'counted': False,
                 'db_id': None,
                 'saved_type': None,
@@ -5832,7 +6016,7 @@ class Engine:
                     tr['hits'] >= 3
                     or (tr['hits'] >= 2 and not tr.get('last_edge_clipped', False) and avg_score >= min_2hit_avg)
                     or (tr['hits'] >= 2 and (tr.get('plate_confirmed') or tr['best_score'] >= 0.55))
-                    or (bool(tr.get('amb_verified')) and tr['hits'] >= 1 and tr.get('resolved_type') == 'ambulance')
+                    or (bool(tr.get('amb_verified')) and tr['hits'] >= 1 and tr.get('resolved_type') == 'ambulance' and (int(tr.get('amb_cls_evals', 0)) == 0 or float(tr.get('amb_cls_max', 0.0)) >= 0.88))
                 )
                 if not is_confirmed:
                     continue
