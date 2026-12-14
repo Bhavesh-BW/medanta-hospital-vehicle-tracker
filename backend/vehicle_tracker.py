@@ -688,6 +688,29 @@ def are_plates_similar_vc(p1, p2, allow_single_edit=False):
         return _levenshtein_le_one(na, nb)
     return False
 
+def _are_plates_2edit_ocr_jitter(p1, p2):
+    """Match <=2-char OCR flicker on the same long plate at the exact same spot without merging distinct plates."""
+    if are_plates_similar_vc(p1, p2, allow_single_edit=True):
+        return True
+    if not p1 or not p2:
+        return False
+    na = _CLEAN_PLATE_RE.sub('', str(p1).upper()).translate(_VC_CONFUSABLE)
+    nb = _CLEAN_PLATE_RE.sub('', str(p2).upper()).translate(_VC_CONFUSABLE)
+    la, lb = len(na), len(nb)
+    if min(la, lb) < 8 or abs(la - lb) > 1:
+        return False
+    if na[:2] != nb[:2] or not (na[:4] == nb[:4] or na[-3:] == nb[-3:]):
+        return False
+    prev = list(range(lb + 1))
+    for i, ca in enumerate(na, 1):
+        curr = [i]
+        for j, cb in enumerate(nb, 1):
+            curr.append(prev[j - 1] if ca == cb else 1 + min(prev[j], curr[j - 1], prev[j - 1]))
+        if min(curr) > 2:
+            return False
+        prev = curr
+    return prev[-1] <= 2
+
 def _merge_stream_csv(raw_csv, *extra_streams):
     """Build an ordered unique comma-separated camera stream list."""
     ordered = []
@@ -1843,23 +1866,29 @@ class Detector:
                     v['score'] = round(car_sc, 3)
                 continue
             raw_amb = float(v.get('raw_amb') or cs.get('ambulance', 0.0))
-            is_liv_pre = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])[0]
+            is_liv_pre, _, red_f_pre, _, _, pure_w_pre = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])
+            meta_pre = (is_liv_pre, red_f_pre, pure_w_pre)
             if v.get('name') == 'ambulance' or raw_amb >= 0.06 or v.get('coco_cid') in (5, 7) or is_liv_pre:
-                priority_eval.append((idx_v, v, is_liv_pre, raw_amb))
+                priority_eval.append((idx_v, v, meta_pre, raw_amb))
             elif bw >= 68 and bh >= 54 and area >= 4400:
-                general_cars.append((area, idx_v, v, is_liv_pre, raw_amb))
+                general_cars.append((area, idx_v, v, meta_pre, raw_amb))
 
         general_cars.sort(key=lambda item: item[0], reverse=True)
-        eval_items = priority_eval + [(idx_v, v, is_liv_pre, raw_amb) for _, idx_v, v, is_liv_pre, raw_amb in general_cars[:6]]
+        eval_items = priority_eval + [(idx_v, v, meta_pre, raw_amb) for _, idx_v, v, meta_pre, raw_amb in general_cars[:6]]
 
-        for _, v, is_liv_pre, raw_amb in eval_items:
+        for _, v, meta_pre, raw_amb in eval_items:
+            is_liv_pre, red_f_pre, pure_w_pre = meta_pre
+            heavy_glare_car = (pure_w_pre >= 0.68 and red_f_pre < 0.004 and raw_amb < 0.12)
             p_amb = amb_cls.predict(frame, v['bbox'])
             v['amb_cls_prob'] = round(p_amb, 4)
             cs = dict(v.get('cls_scores') or {})
             if v.get('name') == 'ambulance':
-                confirmed = (p_amb >= 0.65) or (
-                    p_amb >= 0.42 and is_liv_pre and self._has_ambulance_ocr_keyword(frame, v['bbox'])
-                )
+                if heavy_glare_car:
+                    confirmed = (p_amb >= 0.96) or (p_amb >= 0.72 and self._has_ambulance_ocr_keyword(frame, v['bbox']))
+                else:
+                    confirmed = (p_amb >= 0.70) or (
+                        p_amb >= 0.45 and is_liv_pre and self._has_ambulance_ocr_keyword(frame, v['bbox'])
+                    )
                 if confirmed:
                     promo = max(0.72, float(p_amb))
                     v['cls'] = 4
@@ -1878,9 +1907,16 @@ class Detector:
                     cs['car'] = max(car_prev, new_sc)
                     cs['ambulance'] = round(float(p_amb) * 0.20, 4)
             else:
-                promoted = (p_amb >= 0.80) or (
-                    p_amb >= 0.62 and (is_liv_pre or raw_amb >= 0.25) and self._has_ambulance_ocr_keyword(frame, v['bbox'])
-                )
+                if heavy_glare_car:
+                    promoted = (p_amb >= 0.72 and self._has_ambulance_ocr_keyword(frame, v['bbox']))
+                elif raw_amb >= 0.08 or is_liv_pre or v.get('coco_cid') in (5, 7):
+                    promoted = (p_amb >= 0.82) or (
+                        p_amb >= 0.65 and self._has_ambulance_ocr_keyword(frame, v['bbox'])
+                    )
+                else:
+                    promoted = (p_amb >= 0.96) or (p_amb >= 0.86 and red_f_pre >= 0.004) or (
+                        p_amb >= 0.72 and self._has_ambulance_ocr_keyword(frame, v['bbox'])
+                    )
                 if promoted:
                     promo = max(0.80, float(p_amb))
                     v['cls'] = 4
@@ -4106,7 +4142,10 @@ class Store:
                     claimed = set(_merge_stream_csv(row[5] or row[1], row[1]).split(','))
                     in_same_stream = (stream in claimed) and (dt_row <= same_cam_win)
                     in_peer_gate = (stream not in claimed) and (normalize_gate_group(row[6]) == norm_grp) and (dt_row <= gate_dedup_ms)
-                    if (in_same_stream or in_peer_gate) and are_plates_similar_vc(row[3], clean_plate, allow_single_edit=True):
+                    if (in_same_stream or in_peer_gate) and (
+                        are_plates_similar_vc(row[3], clean_plate, allow_single_edit=True)
+                        or (in_same_stream and dt_row <= 3000 and _are_plates_2edit_ocr_jitter(row[3], clean_plate))
+                    ):
                         return self._claim_gate_row(row[:6], stream, vtype, clean_plate, conf_val, prefer_new_plate=True, photo=photo, plate_photo=plate_photo, ts_val=ts_val), True
 
             # Tier 2 & 3: Dynamic multi-camera 1-to-1 consumption within gate_dedup_ms for same (direction, gate_group)
@@ -6588,7 +6627,8 @@ class Engine:
             if tid in matched_tids or di in matched_didx:
                 continue
             # Never let a plated track swallow a different clearly-read plate (next car in queue)
-            if self._plate_conflict(tracks[tid], valid_vehicles[di]):
+            bbox_iou = self._bbox_iou(tracks[tid]['bbox'], valid_vehicles[di]['bbox'])
+            if self._plate_conflict(tracks[tid], valid_vehicles[di], bbox_iou=bbox_iou):
                 continue
             matched_tids.add(tid)
             matched_didx.add(di)
@@ -6709,7 +6749,7 @@ class Engine:
                     tr['hits'] >= 3
                     or (tr['hits'] >= 2 and not tr.get('last_edge_clipped', False) and avg_score >= min_2hit_avg)
                     or (tr['hits'] >= 2 and (tr.get('plate_confirmed') or tr['best_score'] >= 0.55))
-                    or (bool(tr.get('amb_verified')) and tr['hits'] >= 1 and tr.get('resolved_type') == 'ambulance' and (int(tr.get('amb_cls_evals', 0)) == 0 or float(tr.get('amb_cls_max', 0.0)) >= 0.88))
+                    or (bool(tr.get('amb_verified')) and tr['hits'] >= 1 and tr.get('resolved_type') == 'ambulance' and (int(tr.get('amb_cls_evals', 0)) == 0 or float(tr.get('amb_cls_max', 0.0)) >= 0.96))
                 )
                 if not is_confirmed:
                     continue
@@ -6874,7 +6914,7 @@ class Engine:
         return None, False
 
     @staticmethod
-    def _plate_conflict(tr, dv):
+    def _plate_conflict(tr, dv, bbox_iou=0.0):
         """True when detection carries a readable plate that differs from the track's plate (different vehicle)."""
         t_plate = tr.get('plate') or tr.get('best_plate_candidate')
         if not t_plate:
@@ -6885,6 +6925,9 @@ class Engine:
             if not p:
                 continue
             if are_plates_similar_vc(p, t_plate, allow_single_edit=True):
+                return False
+            # Same stationary/overlapping vehicle box (>=0.55 IoU) with <=2-char long-plate OCR flicker stays same track
+            if bbox_iou >= 0.55 and _are_plates_2edit_ocr_jitter(p, t_plate):
                 return False
             ocr_c = float(d.get('ocr_conf', 0.0))
             if (ocr_c >= 0.65 and len(p) >= 8) or (ocr_c >= 0.72 and STRICT_RE.match(p.lower())):
@@ -7849,7 +7892,7 @@ class Engine:
                                 ready_for_sighting = (tr['hits'] >= 2) or (best_ocr_s >= 0.80 and bool(STRICT_RE.match(plate.lower())))
                                 if ready_for_sighting and not tr.get('sighting_id') and not tr.get('sighting_queued') and not tr.get('sighting_suppressed'):
                                     seen_match = next(
-                                        (sp for sp in worker['seen'] if sp not in coactive and are_plates_similar_vc(sp, plate, allow_single_edit=True)),
+                                        (sp for sp, sp_ts in worker['seen'].items() if sp not in coactive and (are_plates_similar_vc(sp, plate, allow_single_edit=True) or ((now - sp_ts) <= 3.0 and _are_plates_2edit_ocr_jitter(sp, plate)))),
                                         None
                                     )
                                     if seen_match:
