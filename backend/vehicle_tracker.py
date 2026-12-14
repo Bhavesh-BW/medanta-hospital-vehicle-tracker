@@ -2190,8 +2190,9 @@ class Store:
             except Exception:
                 pass
         self.lock = threading.RLock()
-        self._ro_local = threading.local()
+        self._ro_pool_max = 8
         self._ro_conns = []
+        self._ro_rr = 0
         self._ro_list_lock = threading.Lock()
         self._closed = False
         self._last_prune_mono = 0.0
@@ -2384,19 +2385,24 @@ class Store:
                 self.db.commit()
             self._max_visit_last_ts = int(self.db.execute("SELECT COALESCE(MAX(last_ts), 0) FROM visits").fetchone()[0] or 0)
     def _read_conn(self):
-        """Return a thread-local read-only WAL connection and lock context (lock-free when WAL RO succeeds)."""
+        """Return a pooled read-only WAL connection and its per-connection RLock (bounded pool to prevent FD/RAM leaks under ThreadingHTTPServer)."""
         if self._is_memory or self._closed:
             return self.db, self.lock
-        conn = getattr(self._ro_local, 'conn', None)
-        if conn is not None:
-            return conn, contextlib.nullcontext()
+        with self._ro_list_lock:
+            if self._closed:
+                return self.db, self.lock
+            pool_len = len(self._ro_conns)
+            if pool_len >= self._ro_pool_max:
+                slot = self._ro_conns[self._ro_rr % pool_len]
+                self._ro_rr = (self._ro_rr + 1) % pool_len
+                return slot
         try:
             uri = pathlib.Path(self.db_path).resolve().as_uri() + '?mode=ro'
             conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
             for _pragma in (
                 'PRAGMA temp_store=MEMORY',
-                'PRAGMA cache_size=-16384',
-                'PRAGMA mmap_size=268435456',
+                'PRAGMA cache_size=-8192',
+                'PRAGMA mmap_size=67108864',
                 'PRAGMA busy_timeout=15000',
                 'PRAGMA query_only=ON',
             ):
@@ -2404,23 +2410,41 @@ class Store:
                     conn.execute(_pragma)
                 except Exception:
                     pass
-            self._ro_local.conn = conn
+            slot = (conn, threading.RLock())
+            extra_conn = None
             with self._ro_list_lock:
-                self._ro_conns.append(conn)
-            return conn, contextlib.nullcontext()
+                if self._closed:
+                    extra_conn = conn
+                    slot = (self.db, self.lock)
+                elif len(self._ro_conns) < self._ro_pool_max:
+                    self._ro_conns.append(slot)
+                else:
+                    extra_conn = conn
+                    pool_len = len(self._ro_conns)
+                    slot = self._ro_conns[self._ro_rr % pool_len]
+                    self._ro_rr = (self._ro_rr + 1) % pool_len
+            if extra_conn is not None:
+                try:
+                    extra_conn.close()
+                except Exception:
+                    pass
+            return slot
         except Exception:
             return self.db, self.lock
     def close(self):
-        """Close all thread-local read-only connections and the writer connection safely."""
+        """Close all pooled read-only connections and the writer connection safely."""
         self._closed = True
         with self._ro_list_lock:
             ro_list = list(self._ro_conns)
             self._ro_conns.clear()
-        for c in ro_list:
-            try:
-                c.close()
-            except Exception:
-                pass
+        for entry in ro_list:
+            c = entry[0] if isinstance(entry, tuple) else entry
+            slock = entry[1] if isinstance(entry, tuple) else contextlib.nullcontext()
+            with slock:
+                try:
+                    c.close()
+                except Exception:
+                    pass
         with self.lock:
             try:
                 self.db.close()
