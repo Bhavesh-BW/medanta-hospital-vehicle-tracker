@@ -2256,11 +2256,13 @@ class Store:
                 CREATE INDEX IF NOT EXISTS idx_visits_open_s3 ON visits(s3, last_ts DESC) WHERE exit_confirmed = 0 AND auto_closed = 0;
                 CREATE TABLE IF NOT EXISTS passages(id INTEGER PRIMARY KEY AUTOINCREMENT, stream TEXT NOT NULL, count INTEGER, ts INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS passage_ts ON passages(ts);
-                CREATE TABLE IF NOT EXISTS vehicle_counts(id TEXT PRIMARY KEY, stream TEXT NOT NULL, direction TEXT NOT NULL, vehicle_type TEXT NOT NULL, plate TEXT, track_id INTEGER, confidence REAL, ts INTEGER NOT NULL, gate_group TEXT DEFAULT '', merged_streams TEXT DEFAULT '');
+                CREATE TABLE IF NOT EXISTS vehicle_counts(id TEXT PRIMARY KEY, stream TEXT NOT NULL, direction TEXT NOT NULL, vehicle_type TEXT NOT NULL, plate TEXT, track_id INTEGER, confidence REAL, ts INTEGER NOT NULL, gate_group TEXT DEFAULT '', merged_streams TEXT DEFAULT '', has_photo INTEGER NOT NULL DEFAULT 0, has_plate_photo INTEGER NOT NULL DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS vc_dir_ts ON vehicle_counts(direction, ts);
                 CREATE INDEX IF NOT EXISTS vc_stream_ts ON vehicle_counts(stream, ts);
                 CREATE INDEX IF NOT EXISTS vc_plate_dir ON vehicle_counts(plate, direction, ts);
                 CREATE INDEX IF NOT EXISTS vc_ts ON vehicle_counts(ts);
+                CREATE TABLE IF NOT EXISTS vehicle_count_photos(id TEXT PRIMARY KEY, photo BLOB, plate_photo BLOB, ts INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS vcp_ts ON vehicle_count_photos(ts);
                 CREATE TABLE IF NOT EXISTS ambulance_dispatches(id TEXT PRIMARY KEY, ref_id TEXT, plate TEXT, recipients TEXT NOT NULL, subject TEXT NOT NULL, note TEXT DEFAULT '', message_id TEXT DEFAULT '', ts INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS amb_disp_ts ON ambulance_dispatches(ts);
                 CREATE INDEX IF NOT EXISTS amb_disp_ref ON ambulance_dispatches(ref_id, ts);
@@ -2332,6 +2334,8 @@ class Store:
                 ("sightings", "vehicle_type", "TEXT DEFAULT 'car'"),
                 ("vehicle_counts", "gate_group", "TEXT DEFAULT ''"),
                 ("vehicle_counts", "merged_streams", "TEXT DEFAULT ''"),
+                ("vehicle_counts", "has_photo", "INTEGER NOT NULL DEFAULT 0"),
+                ("vehicle_counts", "has_plate_photo", "INTEGER NOT NULL DEFAULT 0"),
             ]:
                 try:
                     self.db.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {col_def}")
@@ -2502,6 +2506,7 @@ class Store:
             self.db.execute('DELETE FROM sightings_meta WHERE ts<?', (cutoff,))
             c2 = self.db.execute('DELETE FROM visits WHERE last_ts<?', (cutoff,)).rowcount
             self.db.execute('DELETE FROM passages WHERE ts<?', (cutoff,))
+            self.db.execute('DELETE FROM vehicle_count_photos WHERE ts<?', (cutoff,))
             self.db.commit()
         if c1 or c2:
             self._bump_version('sightings')
@@ -3652,7 +3657,61 @@ class Store:
     @staticmethod
     def _normalize_plate_set(plates):
         return {re.sub(r'[^A-Z0-9]', '', str(p).upper()) for p in (plates or ()) if p}
-    def _claim_gate_row(self, row, stream, vtype, clean_plate=None, conf=None, prefer_new_plate=False):
+    def _upsert_vc_photo_locked(self, row_id, ts_val, photo=None, plate_photo=None):
+        """Store or upgrade vehicle/plate JPEG snapshot for a gate-count ambulance row (caller holds self.lock)."""
+        if not row_id or (not photo and not plate_photo):
+            return False, False
+        existing = self.db.execute(
+            'SELECT LENGTH(photo), photo, plate_photo FROM vehicle_count_photos WHERE id=?',
+            (row_id,)
+        ).fetchone()
+        ex_len = int(existing[0] or 0) if existing else 0
+        ex_ph = existing[1] if existing else None
+        ex_pl = existing[2] if existing else None
+        best_ph = photo if (photo and (ex_ph is None or len(photo) >= int(ex_len * 0.85))) else ex_ph
+        best_pl = plate_photo if plate_photo else ex_pl
+        if not best_ph and not best_pl:
+            return False, False
+        self.db.execute(
+            'INSERT OR REPLACE INTO vehicle_count_photos(id, photo, plate_photo, ts) VALUES(?,?,?,?)',
+            (row_id, best_ph, best_pl, int(ts_val or int(time.time() * 1000)))
+        )
+        has_ph = int(bool(best_ph))
+        has_pl = int(bool(best_pl))
+        self.db.execute(
+            'UPDATE vehicle_counts SET has_photo=?, has_plate_photo=? WHERE id=?',
+            (has_ph, has_pl, row_id)
+        )
+        return bool(has_ph), bool(has_pl)
+
+    def save_vehicle_count_photo(self, row_id, ts, photo, plate_photo=None):
+        """Save or upgrade a closer/sharper snapshot for an existing vehicle_counts row."""
+        if not row_id or (not photo and not plate_photo):
+            return False
+        changed = False
+        with self.lock:
+            exists = self.db.execute('SELECT ts FROM vehicle_counts WHERE id=?', (row_id,)).fetchone()
+            if exists:
+                ts_use = int(ts or exists[0] or int(time.time() * 1000))
+                has_ph, has_pl = self._upsert_vc_photo_locked(row_id, ts_use, photo, plate_photo)
+                if has_ph or has_pl:
+                    self.db.commit()
+                    changed = True
+        if changed:
+            self._bump_version('vc', 'amb')
+        return changed
+
+    def vehicle_count_photo(self, row_id, kind='photo'):
+        """Read persisted JPEG snapshot ('photo' or 'plate') for a gate-count event."""
+        if not row_id:
+            return None
+        col = 'photo' if kind == 'photo' else 'plate_photo'
+        conn, rlock = self._read_conn()
+        with rlock:
+            row = conn.execute(f'SELECT {col} FROM vehicle_count_photos WHERE id=?', (row_id,)).fetchone()
+        return bytes(row[0]) if (row and row[0]) else None
+
+    def _claim_gate_row(self, row, stream, vtype, clean_plate=None, conf=None, prefer_new_plate=False, photo=None, plate_photo=None, ts_val=None):
         """Merge a synchronized multi-camera or track-stitched observation into an existing vehicle_counts record."""
         row_id, row_stream, cur_vtype, cur_plate, cur_conf, cur_merged = row
         merged = _merge_stream_csv(cur_merged or row_stream, row_stream, stream)
@@ -3670,14 +3729,16 @@ class Store:
             'UPDATE vehicle_counts SET vehicle_type=?, plate=?, confidence=?, merged_streams=? WHERE id=?',
             (new_vtype, new_plate, new_conf, merged, row_id)
         )
+        if photo or plate_photo:
+            self._upsert_vc_photo_locked(row_id, ts_val, photo, plate_photo)
         self.db.commit()
-        self._bump_version('vc')
+        self._bump_version('vc', 'amb')
         return row_id
     @staticmethod
     def _norm_plate(plate):
         return re.sub(r'[^A-Z0-9]', '', str(plate or '').upper())
 
-    def record_vehicle_count(self, stream, direction, vehicle_type, plate, track_id, confidence, ts, dedup_gap_ms=1800000, gate_group='', gate_dedup_ms=15000, coactive_plates=None):
+    def record_vehicle_count(self, stream, direction, vehicle_type, plate, track_id, confidence, ts, dedup_gap_ms=1800000, gate_group='', gate_dedup_ms=15000, coactive_plates=None, photo=None, plate_photo=None):
         """Persist an incoming, outgoing, or basement gate vehicle event with same-gate fuzzy OCR + 1-to-1 dedup."""
         if direction not in GATE_DIRECTIONS:
             return None, False
@@ -3700,7 +3761,7 @@ class Store:
                     if self._norm_plate(row[3]) in coactive_set:
                         continue
                     if are_plates_similar_vc(row[3], clean_plate, allow_single_edit=False):
-                        return self._claim_gate_row(row, stream, vtype, clean_plate, conf_val, prefer_new_plate=True), True
+                        return self._claim_gate_row(row, stream, vtype, clean_plate, conf_val, prefer_new_plate=True, photo=photo, plate_photo=plate_photo, ts_val=ts_val), True
 
                 # Tier 1B: Short-window 1-edit OCR jitter dedup (12s same-camera track split, or gate_dedup_ms peer camera)
                 same_cam_win = 12000
@@ -3718,7 +3779,7 @@ class Store:
                     in_same_stream = (stream in claimed) and (dt_row <= same_cam_win)
                     in_peer_gate = (stream not in claimed) and (normalize_gate_group(row[6]) == norm_grp) and (dt_row <= gate_dedup_ms)
                     if (in_same_stream or in_peer_gate) and are_plates_similar_vc(row[3], clean_plate, allow_single_edit=True):
-                        return self._claim_gate_row(row[:6], stream, vtype, clean_plate, conf_val, prefer_new_plate=True), True
+                        return self._claim_gate_row(row[:6], stream, vtype, clean_plate, conf_val, prefer_new_plate=True, photo=photo, plate_photo=plate_photo, ts_val=ts_val), True
 
             # Tier 2 & 3: Dynamic multi-camera 1-to-1 consumption within gate_dedup_ms for same (direction, gate_group)
             if gate_dedup_ms > 0:
@@ -3737,28 +3798,32 @@ class Store:
                     # Tier 2: 1-char OCR variant on a peer camera at the same gate
                     for row in unclaimed:
                         if row[3] and self._norm_plate(row[3]) not in coactive_set and are_plates_similar_vc(row[3], clean_plate, allow_single_edit=True):
-                            return self._claim_gate_row(row[:6], stream, vtype, clean_plate, conf_val, prefer_new_plate=True), True
+                            return self._claim_gate_row(row[:6], stream, vtype, clean_plate, conf_val, prefer_new_plate=True, photo=photo, plate_photo=plate_photo, ts_val=ts_val), True
                     # Tier 3: Attach late plate onto an unplated peer-camera detection of the same vehicle type
                     unplated = [r for r in unclaimed if not r[3] and self._are_vtypes_compatible(r[2], vtype)]
                     unplated.sort(key=lambda r: (0 if normalize_vehicle_type(r[2]) == vtype else 1, abs(int(r[6]) - ts_val)))
                     if unplated:
-                        return self._claim_gate_row(unplated[0][:6], stream, vtype, clean_plate, conf_val, prefer_new_plate=True), True
+                        return self._claim_gate_row(unplated[0][:6], stream, vtype, clean_plate, conf_val, prefer_new_plate=True, photo=photo, plate_photo=plate_photo, ts_val=ts_val), True
                 else:
                     # Tier 3b: Unplated detection on a peer camera claims 1 compatible peer row (prefers exact type + unplated first)
                     compat = [r for r in unclaimed if self._are_vtypes_compatible(r[2], vtype)]
                     compat.sort(key=lambda r: (0 if normalize_vehicle_type(r[2]) == vtype else 1, 0 if not r[3] else 1, abs(int(r[6]) - ts_val)))
                     if compat:
-                        return self._claim_gate_row(compat[0][:6], stream, vtype, None, conf_val), True
+                        return self._claim_gate_row(compat[0][:6], stream, vtype, None, conf_val, photo=photo, plate_photo=plate_photo, ts_val=ts_val), True
 
             eid = uuid.uuid4().hex
+            has_ph = int(bool(photo))
+            has_pl = int(bool(plate_photo))
             self.db.execute(
-                'INSERT INTO vehicle_counts(id, stream, direction, vehicle_type, plate, track_id, confidence, ts, gate_group, merged_streams) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                (eid, stream, direction, vtype, clean_plate, track_id, conf_val, ts_val, norm_grp, stream)
+                'INSERT INTO vehicle_counts(id, stream, direction, vehicle_type, plate, track_id, confidence, ts, gate_group, merged_streams, has_photo, has_plate_photo) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                (eid, stream, direction, vtype, clean_plate, track_id, conf_val, ts_val, norm_grp, stream, has_ph, has_pl)
             )
+            if has_ph or has_pl:
+                self._upsert_vc_photo_locked(eid, ts_val, photo, plate_photo)
             self.db.commit()
-        self._bump_version('vc')
+        self._bump_version('vc', 'amb')
         return eid, False
-    def update_vehicle_count(self, row_id, vehicle_type=None, plate=None, dedup_gap_ms=1800000, gate_dedup_ms=15000, confidence=None, coactive_plates=None):
+    def update_vehicle_count(self, row_id, vehicle_type=None, plate=None, dedup_gap_ms=1800000, gate_dedup_ms=15000, confidence=None, coactive_plates=None, photo=None, plate_photo=None):
         """Refine vehicle type or attach/consensus-update ANPR plate (merging duplicate rows cleanly)."""
         if not row_id:
             return row_id
@@ -3818,17 +3883,27 @@ class Store:
                         'UPDATE vehicle_counts SET vehicle_type=?, plate=?, confidence=?, merged_streams=? WHERE id=?',
                         (target_type, best_plate, best_conf, merged_union, other[0])
                     )
+                    src_ph_row = self.db.execute('SELECT photo, plate_photo FROM vehicle_count_photos WHERE id=?', (row_id,)).fetchone()
+                    old_ph = src_ph_row[0] if src_ph_row else None
+                    old_pl = src_ph_row[1] if src_ph_row else None
+                    merged_ph = photo if (photo and (not old_ph or len(photo) >= len(old_ph))) else old_ph
+                    merged_pl = plate_photo if plate_photo else old_pl
+                    if merged_ph or merged_pl:
+                        self._upsert_vc_photo_locked(other[0], int(cur_ts), merged_ph, merged_pl)
+                    self.db.execute('DELETE FROM vehicle_count_photos WHERE id=?', (row_id,))
                     self.db.execute('DELETE FROM vehicle_counts WHERE id=?', (row_id,))
                     self.db.commit()
-                    self._bump_version('vc')
+                    self._bump_version('vc', 'amb')
                     return other[0]
             new_conf = max(cur_conf_f, cand_conf_f)
             self.db.execute(
                 'UPDATE vehicle_counts SET vehicle_type=?, plate=?, confidence=?, merged_streams=? WHERE id=?',
                 (new_vtype, clean_plate, new_conf, ','.join(cur_streams), row_id)
             )
+            if photo or plate_photo:
+                self._upsert_vc_photo_locked(row_id, int(cur_ts), photo, plate_photo)
             self.db.commit()
-        self._bump_version('vc')
+        self._bump_version('vc', 'amb')
         return row_id
     @staticmethod
     def _empty_vtype_bucket():
@@ -4006,7 +4081,7 @@ class Store:
         end_ts = int(to_ts) if to_ts is not None else int(time.time() * 1000)
         start_ts = max(0, int(from_ts or 0))
         devices = {d['stream']: d for d in self.devices()}
-        sql = "SELECT id, stream, direction, vehicle_type, plate, confidence, ts, COALESCE(gate_group,''), COALESCE(merged_streams,'') FROM vehicle_counts WHERE ts>=? AND ts<=?"
+        sql = "SELECT id, stream, direction, vehicle_type, plate, confidence, ts, COALESCE(gate_group,''), COALESCE(merged_streams,''), COALESCE(has_photo, 0), COALESCE(has_plate_photo, 0) FROM vehicle_counts WHERE ts>=? AND ts<=?"
         params = [start_ts, end_ts]
         sql = self._append_direction_filter(sql, params, direction)
         if vehicle_type in VEHICLE_TYPES:
@@ -4021,13 +4096,19 @@ class Store:
         for r in rows:
             streams_seen = [s for s in _merge_stream_csv(r[8] or r[1], r[1]).split(',') if s]
             dev_info = devices.get(r[1], {})
+            has_ph = bool(r[9])
+            has_pl = bool(r[10])
             out.append({
                 'id': r[0], 'stream': r[1], 'camera': dev_info.get('name', r[1]),
                 'direction': r[2], 'vehicle_type': normalize_vehicle_type(r[3]),
                 'plate': r[4], 'confidence': round(float(r[5]), 2) if r[5] is not None else None, 'ts': r[6],
                 'gate_group': dev_info.get('gate_group') or r[7] or '',
                 'merged_streams': streams_seen,
-                'merged_cameras': [devices.get(s, {}).get('name', s) for s in streams_seen]
+                'merged_cameras': [devices.get(s, {}).get('name', s) for s in streams_seen],
+                'has_photo': has_ph,
+                'has_plate_photo': has_pl,
+                'photo_url': f"/vehicle-counts/{r[0]}/photo" if has_ph else None,
+                'plate_url': f"/vehicle-counts/{r[0]}/plate" if has_pl else None,
             })
         return out
 def _pick_journey_plate(reads):
@@ -4501,14 +4582,15 @@ def build_ambulance_list(store, hours=24, limit=200, win_spec=None, fresh=False)
             'cameras': v.get('cameras', []),
             'reads': v.get('reads', 1),
             'confidence': max([c.get('confidence') or 0 for c in v.get('cameras', [])] or [entry.get('confidence') or 0]),
-            'photo_url': (exit_info or {}).get('photo_url') or entry.get('photo_url'),
-            'plate_url': entry.get('plate_url') or (exit_info or {}).get('plate_url'),
+            'photo_url': (exit_info or {}).get('photo_url') or entry.get('photo_url') or next((c.get('photo_url') for c in v.get('cameras', []) if c.get('photo_url')), None),
+            'plate_url': entry.get('plate_url') or (exit_info or {}).get('plate_url') or next((c.get('plate_url') for c in v.get('cameras', []) if c.get('plate_url')), None),
             'entry_sighting_id': entry.get('id'),
             'exit_sighting_id': (exit_info or {}).get('id'),
             'last_dispatch': last_disp,
         })
 
     # Include unplated (or standalone gate-count) ambulances not covered by a plated journey
+    conn_ro, rlock_ro = store._read_conn()
     for ev in vc_events:
         ev_plate = ev.get('plate')
         ev_ts = int(ev['ts'])
@@ -4521,6 +4603,20 @@ def build_ambulance_list(store, hours=24, limit=200, win_spec=None, fresh=False)
                         break
         if covered:
             continue
+        photo_url = ev.get('photo_url')
+        plate_url = ev.get('plate_url')
+        fb_sid = None
+        if not photo_url and ev_plate:
+            with rlock_ro:
+                srow = conn_ro.execute(
+                    'SELECT id, has_plate_photo FROM sightings_meta WHERE conf_key=? AND ts>=? AND ts<=? AND has_photo=1 ORDER BY ABS(ts - ?) ASC LIMIT 1',
+                    (_normalize_conf_key(ev_plate), ev_ts - 600000, ev_ts + 600000, ev_ts)
+                ).fetchone()
+            if srow:
+                fb_sid = srow[0]
+                photo_url = f"/sightings/{fb_sid}/photo"
+                if not plate_url and srow[1]:
+                    plate_url = f"/sightings/{fb_sid}/plate"
         is_in = (ev.get('direction') in ('incoming', 'basement_incoming'))
         cam_node = {
             'stream': ev['stream'],
@@ -4529,7 +4625,17 @@ def build_ambulance_list(store, hours=24, limit=200, win_spec=None, fresh=False)
             'first': ev_ts,
             'last': ev_ts,
             'reads': 1,
-            'confidence': ev.get('confidence')
+            'confidence': ev.get('confidence'),
+            'photo_url': photo_url,
+            'plate_url': plate_url,
+        }
+        gate_node = {
+            'stream': ev['stream'],
+            'device': ev.get('camera'),
+            'at': ev_ts,
+            'confidence': ev.get('confidence'),
+            'photo_url': photo_url,
+            'plate_url': plate_url,
         }
         items.append({
             'id': ev['id'],
@@ -4538,8 +4644,8 @@ def build_ambulance_list(store, hours=24, limit=200, win_spec=None, fresh=False)
             'status': 'on_site' if is_in else 'exited',
             'exit_confirmed': not is_in,
             'direction': ev.get('direction'),
-            'entry': {'stream': ev['stream'], 'device': ev.get('camera'), 'at': ev_ts, 'confidence': ev.get('confidence')} if is_in else None,
-            'exit': {'stream': ev['stream'], 'device': ev.get('camera'), 'at': ev_ts, 'confidence': ev.get('confidence')} if not is_in else None,
+            'entry': gate_node if is_in else None,
+            'exit': gate_node if not is_in else None,
             'dwell_ms': 0,
             'first_at': ev_ts,
             'last_at': ev_ts,
@@ -4547,10 +4653,10 @@ def build_ambulance_list(store, hours=24, limit=200, win_spec=None, fresh=False)
             'merged_cameras': ev.get('merged_cameras') or [ev.get('camera') or ev['stream']],
             'reads': 1,
             'confidence': ev.get('confidence') or 0,
-            'photo_url': None,
-            'plate_url': None,
-            'entry_sighting_id': None,
-            'exit_sighting_id': None,
+            'photo_url': photo_url,
+            'plate_url': plate_url,
+            'entry_sighting_id': fb_sid if is_in else None,
+            'exit_sighting_id': fb_sid if not is_in else None,
             'last_dispatch': by_ref.get(ev['id']) or (by_plate_disp.get(ev_plate) if ev_plate else None),
         })
 
@@ -5983,6 +6089,9 @@ class Engine:
                 'db_id': None,
                 'saved_type': None,
                 'saved_plate': None,
+                'vc_photo_saved': False,
+                'vc_photo_q': 0.0,
+                'vc_photo_upgrades': 0,
                 'sighting_id': None,
                 'sighting_plate': None,
                 'sighting_vtype': None,
@@ -6047,16 +6156,47 @@ class Engine:
                 tr['type_confirmed'] = True
                 v_type = self._resolve_track_type_from_track(tr)
                 coactive = tuple(p for other_tid, p in visible_plates_by_tid.items() if other_tid != tid)
+                want_amb_photo = False
+                vbox_snap, pbox_snap, cur_q = None, None, 0.0
+                if v_type == 'ambulance' and tr.get('misses', 0) == 0:
+                    bx1, by1, bx2, by2 = tr['bbox']
+                    cur_area = max(1, (bx2 - bx1) * (by2 - by1))
+                    cur_q = float(cur_area) * (0.55 if tr.get('last_edge_clipped', False) else 1.0)
+                    if not tr.get('vc_photo_saved'):
+                        want_amb_photo = True
+                    elif int(tr.get('vc_photo_upgrades', 0)) < 3 and cur_q >= float(tr.get('vc_photo_q', 0.0)) * 1.45:
+                        want_amb_photo = True
+                    if want_amb_photo:
+                        vbox_snap = list(tr['bbox'])
+                        pbox_snap = self._live_plate_bbox(tr)
                 if not tr['counted']:
                     tr['counted'] = True
                     tr['saved_type'] = v_type
                     tr['saved_plate'] = tr['plate']
-                    db_ops.append(('insert', tid, direction, v_type, tr['plate'], tr['best_score'], tr['first_ts'], coactive))
+                    if want_amb_photo:
+                        tr['vc_photo_saved'] = True
+                        tr['vc_photo_q'] = cur_q
+                        db_ops.append(('insert', tid, direction, v_type, tr['plate'], tr['best_score'], tr['first_ts'], coactive, vbox_snap, pbox_snap))
+                    else:
+                        db_ops.append(('insert', tid, direction, v_type, tr['plate'], tr['best_score'], tr['first_ts'], coactive))
                 elif tr['db_id'] and (v_type != tr['saved_type'] or (tr['plate'] and tr['plate'] != tr['saved_plate'])):
                     tr['saved_type'] = v_type
                     if tr['plate']:
                         tr['saved_plate'] = tr['plate']
-                    db_ops.append(('update', tid, tr['db_id'], v_type, tr['plate'], tr['best_score'], coactive))
+                    if want_amb_photo:
+                        if tr.get('vc_photo_saved'):
+                            tr['vc_photo_upgrades'] = int(tr.get('vc_photo_upgrades', 0)) + 1
+                        tr['vc_photo_saved'] = True
+                        tr['vc_photo_q'] = cur_q
+                        db_ops.append(('update', tid, tr['db_id'], v_type, tr['plate'], tr['best_score'], coactive, vbox_snap, pbox_snap))
+                    else:
+                        db_ops.append(('update', tid, tr['db_id'], v_type, tr['plate'], tr['best_score'], coactive))
+                elif want_amb_photo and tr.get('db_id'):
+                    if tr.get('vc_photo_saved'):
+                        tr['vc_photo_upgrades'] = int(tr.get('vc_photo_upgrades', 0)) + 1
+                    tr['vc_photo_saved'] = True
+                    tr['vc_photo_q'] = cur_q
+                    db_ops.append(('photo_upgrade', tid, tr['db_id'], tr['first_ts'], vbox_snap, pbox_snap))
         else:
             # Remaining cameras (or gate cameras with count_enabled=False): update live-only session counts without DB writes
             sess = live['session']
@@ -7222,25 +7362,34 @@ class Engine:
 
                     for op in track_db_ops:
                         if op[0] == 'insert':
-                            _, tid, direction, v_type, plate, conf, first_ts, coactive = op
+                            _, tid, direction, v_type, plate, conf, first_ts, coactive = op[:8]
+                            vbox_op, pbox_op = op[8:10] if len(op) >= 10 else (None, None)
+                            ph_b, pl_b = self._encode_alert_crops(original, vbox_op, pbox_op) if vbox_op else (None, None)
                             row_id, _ = self.store.record_vehicle_count(
                                 stream, direction, v_type, plate, tid, conf, first_ts,
                                 dedup_gap_ms=dedup_gap_ms, gate_group=dev_gate_group, gate_dedup_ms=gate_dedup_ms,
-                                coactive_plates=coactive
+                                coactive_plates=coactive, photo=ph_b, plate_photo=pl_b
                             )
                             with self.lock:
                                 if stream in self.workers and tid in self.workers[stream].get('tracks', {}):
                                     self.workers[stream]['tracks'][tid]['db_id'] = row_id
                         elif op[0] == 'update':
-                            _, tid, row_id, v_type, plate, conf, coactive = op
+                            _, tid, row_id, v_type, plate, conf, coactive = op[:7]
+                            vbox_op, pbox_op = op[7:9] if len(op) >= 9 else (None, None)
+                            ph_b, pl_b = self._encode_alert_crops(original, vbox_op, pbox_op) if vbox_op else (None, None)
                             new_id = self.store.update_vehicle_count(
                                 row_id, v_type, plate, dedup_gap_ms=dedup_gap_ms, gate_dedup_ms=gate_dedup_ms,
-                                confidence=conf, coactive_plates=coactive
+                                confidence=conf, coactive_plates=coactive, photo=ph_b, plate_photo=pl_b
                             )
                             if new_id != row_id:
                                 with self.lock:
                                     if stream in self.workers and tid in self.workers[stream].get('tracks', {}):
                                         self.workers[stream]['tracks'][tid]['db_id'] = new_id
+                        elif op[0] == 'photo_upgrade':
+                            _, tid, row_id, first_ts, vbox_op, pbox_op = op
+                            ph_b, pl_b = self._encode_alert_crops(original, vbox_op, pbox_op)
+                            if ph_b:
+                                self.store.save_vehicle_count_photo(row_id, first_ts, ph_b, pl_b)
 
                     for sop_st in standing_ops:
                         if sop_st[0] == 'clear':
@@ -7757,6 +7906,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header('Cache-Control', 'private, max-age=3600')
                 self.end_headers()
                 return self.wfile.write(blob)
+            match_vc = re.match(r'^/vehicle-counts/([a-f0-9]+)/(photo|plate)$', path_str)
+            if match_vc:
+                blob = self.store.vehicle_count_photo(match_vc.group(1), match_vc.group(2))
+                if not blob:
+                    return self.send_json(404, {'error': 'No image'})
+                self.send_response(200)
+                self.send_header('Content-Type', 'image/jpeg')
+                self.send_header('Content-Length', str(len(blob)))
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.send_header('Cache-Control', 'private, max-age=300')
+                self.end_headers()
+                return self.wfile.write(blob)
             match = re.match(r'^/sightings/([a-f0-9]+)/(photo|plate)$', path_str)
             if match:
                 blob = self.store.sighting_photo(match.group(1), match.group(2))
@@ -7981,6 +8142,16 @@ class Handler(BaseHTTPRequestHandler):
                         pblob = self.store.sighting_photo(sid, 'plate')
                         if pblob:
                             plate_b64 = base64.b64encode(pblob).decode('ascii')
+                ref_vc_id = str(data.get('ref_id') or '').strip()
+                if ref_vc_id:
+                    if not veh_b64:
+                        vblob = self.store.vehicle_count_photo(ref_vc_id, 'photo')
+                        if vblob:
+                            veh_b64 = base64.b64encode(vblob).decode('ascii')
+                    if not plate_b64:
+                        vpblob = self.store.vehicle_count_photo(ref_vc_id, 'plate')
+                        if vpblob:
+                            plate_b64 = base64.b64encode(vpblob).decode('ascii')
                 return self._dispatch_alert_email(
                     data=data,
                     default_subject='Medanta Ambulance Alert',

@@ -1040,13 +1040,13 @@ async function api(path, body, timeoutOrOpts) {
     }
     const tid = controller
       ? setTimeout(() => {
-          timedOut = true;
-          try {
-            controller.abort(new Error('Request timed out'));
-          } catch {
-            controller.abort();
-          }
-        }, timeoutMs)
+        timedOut = true;
+        try {
+          controller.abort(new Error('Request timed out'));
+        } catch {
+          controller.abort();
+        }
+      }, timeoutMs)
       : null;
     const options = hasBody
       ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
@@ -1305,10 +1305,15 @@ function SightingModal({ sighting, deviceMap, onClose }) {
 
   const device = deviceMap[sighting.stream];
   const isAlert = sighting.source === 'alert';
+  const isAmbulance = sighting.vehicle_type === 'ambulance' || sighting.stream === 'ambulance';
   const photoUrl = sighting.photo_url ? `${API}${sighting.photo_url}` : null;
-  const plateUrl = sighting.plate_url ? `${API}${sighting.plate_url}` : (!isAlert && sighting.id ? `${API}/sightings/${sighting.id}/plate` : null);
+  const isSightingPhoto = Boolean(sighting.photo_url && String(sighting.photo_url).startsWith('/sightings/'));
+  const plateUrl = sighting.plate_url
+    ? `${API}${sighting.plate_url}`
+    : (!isAlert && sighting.id && (!sighting.photo_url || isSightingPhoto) ? `${API}/sightings/${sighting.id}/plate` : null);
   const confPct = sighting.confidence != null ? Math.round(sighting.confidence * 100) : null;
-  const hasRealPlate = Boolean(sighting.plate && sighting.plate !== 'UNPLATED' && sighting.plate !== 'UNKNOWN');
+  const normPlate = String(sighting.plate || '').trim().toUpperCase();
+  const hasRealPlate = Boolean(normPlate && !['UNPLATED', 'UNKNOWN', 'PLATE NOT READ'].includes(normPlate));
   const showPlateCard = Boolean(plateUrl || hasRealPlate);
 
   return (
@@ -1320,15 +1325,15 @@ function SightingModal({ sighting, deviceMap, onClose }) {
           padding: '16px 20px', borderBottom: '1px solid #eef2f7', background: '#fbfcfe'
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <span style={{ fontSize: 20 }}>{isAlert ? '⏸️' : '🚗'}</span>
+            <span style={{ fontSize: 20 }}>{isAlert ? '⏸️' : (isAmbulance ? '🚑' : '🚗')}</span>
             <div>
               <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: '#172138' }}>
-                {isAlert ? 'Compliance Vehicle Snapshot' : 'Plate Sighting Detection'}
+                {isAlert ? 'Compliance Vehicle Snapshot' : (isAmbulance ? 'Ambulance Vehicle Snapshot' : 'Plate Sighting Detection')}
               </h3>
               <small style={{ color: '#8ca0bc', fontSize: 11 }}>
                 {showPlateCard
                   ? 'Camera Snapshot & License Plate Capture'
-                  : 'Tracked Vehicle Snapshot (Car Photo Only — Plate Not Visible)'}
+                  : 'Tracked Vehicle Snapshot (Vehicle Photo Only — Plate Not Read)'}
               </small>
             </div>
           </div>
@@ -1705,7 +1710,7 @@ function saveCrowdDetectionFlag(stream, enabled) {
     const saved = JSON.parse(localStorage.getItem(CROWD_DETECTION_STORAGE_KEY) || '{}');
     saved[stream] = Boolean(enabled);
     localStorage.setItem(CROWD_DETECTION_STORAGE_KEY, JSON.stringify(saved));
-  } catch {}
+  } catch { }
 }
 
 function AddCameraModal({ open, rules, onClose, onAdd }) {
@@ -3427,174 +3432,174 @@ function VehicleHistoryModal({ open, scope = 'main', onClose, initialData }) {
         <div className="loading-wrap" style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
           <LoadingOverlay show={loading} text="Loading historical records…" />
           <div className="fixed-scroll" style={{ padding: 20, overflowY: 'auto', display: 'grid', gap: 18 }}>
-          {/* Summary Totals Grid */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
-            {modalTypes.map(vt => (
-              <div key={vt.key} style={{ background: vt.bg, border: '1px solid #e2e8f0', borderRadius: 10, padding: '10px 14px' }}>
-                <div style={{ fontSize: 11, fontWeight: 800, color: vt.color }}>{vt.icon} {vt.label.toUpperCase()}</div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 6, fontSize: 12 }}>
-                  <span>{isBasement ? 'Entry:' : 'In:'} <b style={{ color: isBasement ? '#c2410c' : '#15803d' }}>{incoming[vt.key] || 0}</b></span>
-                  <span>{isBasement ? 'Exit:' : 'Out:'} <b style={{ color: isBasement ? '#a16207' : '#1d4ed8' }}>{outgoing[vt.key] || 0}</b></span>
+            {/* Summary Totals Grid */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
+              {modalTypes.map(vt => (
+                <div key={vt.key} style={{ background: vt.bg, border: '1px solid #e2e8f0', borderRadius: 10, padding: '10px 14px' }}>
+                  <div style={{ fontSize: 11, fontWeight: 800, color: vt.color }}>{vt.icon} {vt.label.toUpperCase()}</div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 6, fontSize: 12 }}>
+                    <span>{isBasement ? 'Entry:' : 'In:'} <b style={{ color: isBasement ? '#c2410c' : '#15803d' }}>{incoming[vt.key] || 0}</b></span>
+                    <span>{isBasement ? 'Exit:' : 'Out:'} <b style={{ color: isBasement ? '#a16207' : '#1d4ed8' }}>{outgoing[vt.key] || 0}</b></span>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Per-Gate Breakdown */}
+            {byCamera.length > 0 && (
+              <div>
+                <h4 style={{ margin: '0 0 8px', fontSize: 12, color: '#334155', textTransform: 'uppercase', letterSpacing: .4 }}>Gate-wise Breakdown</h4>
+                <div className="fixed-scroll" style={{ maxHeight: 190, overflowY: 'auto', overflowX: 'auto', border: '1px solid #eef2f7', borderRadius: 8 }}>
+                  <table className="vc-matrix" style={{ marginTop: 0 }}>
+                    <thead style={{ position: 'sticky', top: 0, background: '#f8fafd', zIndex: 1 }}>
+                      <tr>
+                        <th>Gate Camera</th>
+                        <th>Direction</th>
+                        {modalTypes.map(vt => (
+                          <th key={vt.key} className="num">{vt.icon} {vt.singular}</th>
+                        ))}
+                        <th className="num">Total</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {byCamera.map((c, idx) => {
+                        const dm = getDirectionMeta(c.direction);
+                        const camTotal = isBasement ? (c.car || 0) : (c.total || 0);
+                        return (
+                          <tr key={c.stream + c.direction + idx}>
+                            <td><b>{c.name}</b></td>
+                            <td><span className={`vc-pill ${dm.pill}`}>{dm.label}</span></td>
+                            {modalTypes.map(vt => (
+                              <td key={vt.key} className="num">{c[vt.key] || 0}</td>
+                            ))}
+                            <td className="num"><b>{camTotal}</b></td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               </div>
-            ))}
-          </div>
+            )}
 
-          {/* Per-Gate Breakdown */}
-          {byCamera.length > 0 && (
+            {/* Time-Bucket History Table */}
             <div>
-              <h4 style={{ margin: '0 0 8px', fontSize: 12, color: '#334155', textTransform: 'uppercase', letterSpacing: .4 }}>Gate-wise Breakdown</h4>
-              <div className="fixed-scroll" style={{ maxHeight: 190, overflowY: 'auto', overflowX: 'auto', border: '1px solid #eef2f7', borderRadius: 8 }}>
-                <table className="vc-matrix" style={{ marginTop: 0 }}>
-                  <thead style={{ position: 'sticky', top: 0, background: '#f8fafd', zIndex: 1 }}>
-                    <tr>
-                      <th>Gate Camera</th>
-                      <th>Direction</th>
-                      {modalTypes.map(vt => (
-                        <th key={vt.key} className="num">{vt.icon} {vt.singular}</th>
-                      ))}
-                      <th className="num">Total</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {byCamera.map((c, idx) => {
-                      const dm = getDirectionMeta(c.direction);
-                      const camTotal = isBasement ? (c.car || 0) : (c.total || 0);
-                      return (
-                        <tr key={c.stream + c.direction + idx}>
-                          <td><b>{c.name}</b></td>
-                          <td><span className={`vc-pill ${dm.pill}`}>{dm.label}</span></td>
-                          {modalTypes.map(vt => (
-                            <td key={vt.key} className="num">{c[vt.key] || 0}</td>
-                          ))}
-                          <td className="num"><b>{camTotal}</b></td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+              <h4 style={{ margin: '0 0 8px', fontSize: 12, color: '#334155', textTransform: 'uppercase', letterSpacing: .4 }}>
+                {histData?.window?.granularity === 'daily' ? 'Daily' : 'Hourly'} {isBasement ? 'Basement Entry & Exit' : 'Incoming & Outgoing'} Breakdown
+              </h4>
+              {historyRows.length > 0 ? (
+                <div className="fixed-scroll" style={{ maxHeight: 210, overflowY: 'auto', border: '1px solid #eef2f7', borderRadius: 8 }}>
+                  <table className="vc-matrix" style={{ marginTop: 0 }}>
+                    <thead style={{ position: 'sticky', top: 0, background: '#f8fafd' }}>
+                      <tr>
+                        <th>Time Period (IST)</th>
+                        {!isBasement && <th className="num">In (Car / Bike / Auto / Amb)</th>}
+                        <th className="num">{isBasement ? '🟠 Basement Entry (Cars)' : '🟢 In Total'}</th>
+                        {!isBasement && <th className="num">Out (Car / Bike / Auto / Amb)</th>}
+                        <th className="num">{isBasement ? '🟡 Basement Exit (Cars)' : '🔵 Out Total'}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pagedHistoryRows.map(b => {
+                        const d = new Date(b.bucket);
+                        const lbl = histData?.window?.granularity === 'daily'
+                          ? d.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' })
+                          : d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: true });
+                        const i = b.incoming, o = b.outgoing;
+                        const bInTotal = isBasement ? (i.car || 0) : (i.total || 0);
+                        const bOutTotal = isBasement ? (o.car || 0) : (o.total || 0);
+                        return (
+                          <tr key={b.bucket}>
+                            <td>{lbl}</td>
+                            {!isBasement && <td className="num">{i.car} / {i.bike} / {i.auto} / {i.ambulance}</td>}
+                            <td className="num"><span className={`vc-pill ${isBasement ? 'base-in' : 'in'}`}>{bInTotal}</span></td>
+                            {!isBasement && <td className="num">{o.car} / {o.bike} / {o.auto} / {o.ambulance}</td>}
+                            <td className="num"><span className={`vc-pill ${isBasement ? 'base-out' : 'out'}`}>{bOutTotal}</span></td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                  <TablePaginator
+                    page={histSafePage}
+                    pageSize={histPageSize}
+                    totalItems={historyRows.length}
+                    onPageChange={setHistPage}
+                    onPageSizeChange={sz => { setHistPage(1); setHistPageSize(sz); }}
+                    pageSizeOptions={[10, 15, 25, 50]}
+                    itemLabel="periods"
+                  />
+                </div>
+              ) : (
+                <div className="empty" style={{ border: '1px solid #eef2f7', borderRadius: 8 }}>
+                  {isBasement ? 'No historical basement gate records in this selected window yet.' : 'No historical gate vehicle records in this selected window yet.'}
+                </div>
+              )}
             </div>
-          )}
 
-          {/* Time-Bucket History Table */}
-          <div>
-            <h4 style={{ margin: '0 0 8px', fontSize: 12, color: '#334155', textTransform: 'uppercase', letterSpacing: .4 }}>
-              {histData?.window?.granularity === 'daily' ? 'Daily' : 'Hourly'} {isBasement ? 'Basement Entry & Exit' : 'Incoming & Outgoing'} Breakdown
-            </h4>
-            {historyRows.length > 0 ? (
-              <div className="fixed-scroll" style={{ maxHeight: 210, overflowY: 'auto', border: '1px solid #eef2f7', borderRadius: 8 }}>
-                <table className="vc-matrix" style={{ marginTop: 0 }}>
-                  <thead style={{ position: 'sticky', top: 0, background: '#f8fafd' }}>
-                    <tr>
-                      <th>Time Period (IST)</th>
-                      {!isBasement && <th className="num">In (Car / Bike / Auto / Amb)</th>}
-                      <th className="num">{isBasement ? '🟠 Basement Entry (Cars)' : '🟢 In Total'}</th>
-                      {!isBasement && <th className="num">Out (Car / Bike / Auto / Amb)</th>}
-                      <th className="num">{isBasement ? '🟡 Basement Exit (Cars)' : '🔵 Out Total'}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {pagedHistoryRows.map(b => {
-                      const d = new Date(b.bucket);
-                      const lbl = histData?.window?.granularity === 'daily'
-                        ? d.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' })
-                        : d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: true });
-                      const i = b.incoming, o = b.outgoing;
-                      const bInTotal = isBasement ? (i.car || 0) : (i.total || 0);
-                      const bOutTotal = isBasement ? (o.car || 0) : (o.total || 0);
-                      return (
-                        <tr key={b.bucket}>
-                          <td>{lbl}</td>
-                          {!isBasement && <td className="num">{i.car} / {i.bike} / {i.auto} / {i.ambulance}</td>}
-                          <td className="num"><span className={`vc-pill ${isBasement ? 'base-in' : 'in'}`}>{bInTotal}</span></td>
-                          {!isBasement && <td className="num">{o.car} / {o.bike} / {o.auto} / {o.ambulance}</td>}
-                          <td className="num"><span className={`vc-pill ${isBasement ? 'base-out' : 'out'}`}>{bOutTotal}</span></td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-                <TablePaginator
-                  page={histSafePage}
-                  pageSize={histPageSize}
-                  totalItems={historyRows.length}
-                  onPageChange={setHistPage}
-                  onPageSizeChange={sz => { setHistPage(1); setHistPageSize(sz); }}
-                  pageSizeOptions={[10, 15, 25, 50]}
-                  itemLabel="periods"
-                />
-              </div>
-            ) : (
-              <div className="empty" style={{ border: '1px solid #eef2f7', borderRadius: 8 }}>
-                {isBasement ? 'No historical basement gate records in this selected window yet.' : 'No historical gate vehicle records in this selected window yet.'}
-              </div>
-            )}
-          </div>
-
-          {/* Detailed Security Audit Events */}
-          <div>
-            <h4 style={{ margin: '0 0 8px', fontSize: 12, color: '#334155', textTransform: 'uppercase', letterSpacing: .4 }}>
-              Recent Tracked Gate Events ({events.length})
-            </h4>
-            {events.length > 0 ? (
-              <div className="fixed-scroll" style={{ maxHeight: 280, overflowY: 'auto', border: '1px solid #eef2f7', borderRadius: 8 }}>
-                <table className="vc-matrix" style={{ marginTop: 0 }}>
-                  <thead style={{ position: 'sticky', top: 0, background: '#f8fafd' }}>
-                    <tr>
-                      <th>Time (IST)</th>
-                      <th>Direction</th>
-                      <th>Gate Camera</th>
-                      <th>Type</th>
-                      <th>Plate (If Read)</th>
-                      <th className="num">Conf</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {pagedEvents.map(ev => {
-                      const extraCams = (ev.merged_cameras && ev.merged_cameras.length > 1) ? ev.merged_cameras.length - 1 : 0;
-                      const dm = getDirectionMeta(ev.direction);
-                      return (
-                        <tr key={ev.id}>
-                          <td style={{ whiteSpace: 'nowrap' }}>{tsDate(ev.ts)}</td>
-                          <td><span className={`vc-pill ${dm.pill}`}>{dm.label}</span></td>
-                          <td>
-                            <span>{ev.camera}</span>
-                            {extraCams > 0 && (
-                              <span
-                                className="badge"
-                                style={{ marginLeft: 5, background: '#dcfce7', color: '#166534', fontSize: 8 }}
-                                title={`Merged across ${ev.merged_cameras.join(', ')}`}
-                              >
-                                +{extraCams} cam
-                              </span>
-                            )}
-                            {ev.gate_group && (
-                              <span style={{ marginLeft: 5, fontSize: 9, color: '#64748b' }}>({ev.gate_group})</span>
-                            )}
-                          </td>
-                          <td style={{ textTransform: 'capitalize' }}>{ev.vehicle_type}</td>
-                          <td><b>{ev.plate || '—'}</b></td>
-                          <td className="num">{ev.confidence != null ? `${Math.round(ev.confidence * 100)}%` : '—'}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-                <TablePaginator
-                  page={evSafePage}
-                  pageSize={evPageSize}
-                  totalItems={events.length}
-                  onPageChange={setEvPage}
-                  onPageSizeChange={sz => { setEvPage(1); setEvPageSize(sz); }}
-                  pageSizeOptions={[10, 15, 25, 50]}
-                  itemLabel="events"
-                />
-              </div>
-            ) : (
-              <div className="empty" style={{ border: '1px solid #eef2f7', borderRadius: 8 }}>No tracked events matching filter.</div>
-            )}
-          </div>
+            {/* Detailed Security Audit Events */}
+            <div>
+              <h4 style={{ margin: '0 0 8px', fontSize: 12, color: '#334155', textTransform: 'uppercase', letterSpacing: .4 }}>
+                Recent Tracked Gate Events ({events.length})
+              </h4>
+              {events.length > 0 ? (
+                <div className="fixed-scroll" style={{ maxHeight: 280, overflowY: 'auto', border: '1px solid #eef2f7', borderRadius: 8 }}>
+                  <table className="vc-matrix" style={{ marginTop: 0 }}>
+                    <thead style={{ position: 'sticky', top: 0, background: '#f8fafd' }}>
+                      <tr>
+                        <th>Time (IST)</th>
+                        <th>Direction</th>
+                        <th>Gate Camera</th>
+                        <th>Type</th>
+                        <th>Plate (If Read)</th>
+                        <th className="num">Conf</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pagedEvents.map(ev => {
+                        const extraCams = (ev.merged_cameras && ev.merged_cameras.length > 1) ? ev.merged_cameras.length - 1 : 0;
+                        const dm = getDirectionMeta(ev.direction);
+                        return (
+                          <tr key={ev.id}>
+                            <td style={{ whiteSpace: 'nowrap' }}>{tsDate(ev.ts)}</td>
+                            <td><span className={`vc-pill ${dm.pill}`}>{dm.label}</span></td>
+                            <td>
+                              <span>{ev.camera}</span>
+                              {extraCams > 0 && (
+                                <span
+                                  className="badge"
+                                  style={{ marginLeft: 5, background: '#dcfce7', color: '#166534', fontSize: 8 }}
+                                  title={`Merged across ${ev.merged_cameras.join(', ')}`}
+                                >
+                                  +{extraCams} cam
+                                </span>
+                              )}
+                              {ev.gate_group && (
+                                <span style={{ marginLeft: 5, fontSize: 9, color: '#64748b' }}>({ev.gate_group})</span>
+                              )}
+                            </td>
+                            <td style={{ textTransform: 'capitalize' }}>{ev.vehicle_type}</td>
+                            <td><b>{ev.plate || '—'}</b></td>
+                            <td className="num">{ev.confidence != null ? `${Math.round(ev.confidence * 100)}%` : '—'}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                  <TablePaginator
+                    page={evSafePage}
+                    pageSize={evPageSize}
+                    totalItems={events.length}
+                    onPageChange={setEvPage}
+                    onPageSizeChange={sz => { setEvPage(1); setEvPageSize(sz); }}
+                    pageSizeOptions={[10, 15, 25, 50]}
+                    itemLabel="events"
+                  />
+                </div>
+              ) : (
+                <div className="empty" style={{ border: '1px solid #eef2f7', borderRadius: 8 }}>No tracked events matching filter.</div>
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -3659,33 +3664,33 @@ function AmbulanceEmailDispatchModal({ alertData, onClose, onDispatched }) {
     const endpoint = alertData.endpoint || '/ambulances/dispatch-email';
     const reqBody = endpoint === '/alerts/dispatch-email'
       ? {
-          alert_id: alertData.alert_id || alertData.id || '',
-          alert_type: alertData.alert_type || 'zone_violation',
-          to: recipients,
-          subject: subject.trim(),
-          note: note.trim(),
-          metadata: alertData.metadata || {},
-        }
+        alert_id: alertData.alert_id || alertData.id || '',
+        alert_type: alertData.alert_type || 'zone_violation',
+        to: recipients,
+        subject: subject.trim(),
+        note: note.trim(),
+        metadata: alertData.metadata || {},
+      }
       : {
-          ref_id: alertData.ref_id || '',
-          to: recipients,
-          subject: subject.trim(),
-          title: alertData.title,
-          summary: alertData.summary,
-          status: alertData.status,
-          metadata: alertData.metadata || {},
-          note: note.trim(),
-          ...(endpoint === '/overcrowding/dispatch-email'
-            ? {
-                event_id: alertData.event_id || alertData.ref_id || '',
-                stream: alertData.stream || '',
-              }
-            : {
-                plate: alertData.plate || '',
-                entry_sighting_id: alertData.entry_sighting_id || null,
-                exit_sighting_id: alertData.exit_sighting_id || null,
-              }),
-        };
+        ref_id: alertData.ref_id || '',
+        to: recipients,
+        subject: subject.trim(),
+        title: alertData.title,
+        summary: alertData.summary,
+        status: alertData.status,
+        metadata: alertData.metadata || {},
+        note: note.trim(),
+        ...(endpoint === '/overcrowding/dispatch-email'
+          ? {
+            event_id: alertData.event_id || alertData.ref_id || '',
+            stream: alertData.stream || '',
+          }
+          : {
+            plate: alertData.plate || '',
+            entry_sighting_id: alertData.entry_sighting_id || null,
+            exit_sighting_id: alertData.exit_sighting_id || null,
+          }),
+      };
     try {
       const res = await api(endpoint, reqBody);
       if (!res || res.error || !res.success) {
@@ -4080,183 +4085,187 @@ function AmbulanceRegistryCard({ data, rangeHours, setRangeHours, onRefresh, onO
       <div className="loading-wrap">
         <LoadingOverlay show={loading} text="Loading ambulances…" />
         <div style={{ overflowX: 'auto', maxHeight: 420, overflowY: 'auto' }}>
-        <table className="tbl">
-          <thead style={{ position: 'sticky', top: 0, background: '#fff', zIndex: 2 }}>
-            <tr>
-              <th>Ambulance / Plate</th>
-              <th>Entry / Arrival Gate</th>
-              <th>Exit / Current Status</th>
-              <th>Dwell / Flow</th>
-              <th>Reads &amp; Dispatch History</th>
-              <th style={{ textAlign: 'right' }}>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {paginatedAmbulances.map(amb => {
-              const isOnSite = amb.status === 'on_site';
-              const plateStr = amb.plate || 'PLATE NOT READ';
-              return (
-                <tr key={amb.id}>
-                  <td>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                      <div
-                        className={amb.photo_url ? 'clickable-thumb' : undefined}
-                        onClick={() => amb.photo_url && onOpenSightingPhoto({
-                          photo_url: amb.photo_url,
-                          plate: plateStr,
-                          stream: amb.entry?.stream || amb.exit?.stream || 'ambulance',
-                          ts: amb.last_at || amb.first_at,
-                          confidence: amb.confidence
-                        })}
-                        style={{
-                          width: 44, height: 36, borderRadius: 7, overflow: 'hidden',
-                          border: isOnSite ? '1.5px solid #ef4444' : '1.5px solid #cbd5e1',
-                          background: '#fff5f5', flexShrink: 0, display: 'flex',
-                          alignItems: 'center', justifyContent: 'center'
-                        }}
-                        title={amb.photo_url ? 'Click to view ambulance capture' : 'No snapshot'}
-                      >
-                        {amb.photo_url ? (
-                          <img loading="lazy" src={`${API}${amb.photo_url}`} alt={plateStr} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                        ) : (
-                          <span style={{ fontSize: 17 }}>🚑</span>
-                        )}
-                      </div>
-                      <div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          {amb.plate ? (
-                            <span style={{ fontFamily: 'var(--font-mono, monospace)', fontWeight: 800, fontSize: 12, color: '#0f172a', background: '#f1f5f9', padding: '2px 7px', borderRadius: 5, border: '1px solid #cbd5e1' }}>
-                              {amb.plate}
-                            </span>
-                          ) : (
-                            <span style={{ fontSize: 10, fontWeight: 800, color: '#9a3412', background: '#ffedd5', padding: '2px 7px', borderRadius: 5, border: '1px solid #fdba74' }}>
-                              PLATE NOT READ
-                            </span>
-                          )}
-                          <span style={{
-                            fontSize: 9, fontWeight: 800, padding: '2px 6px', borderRadius: 4,
-                            background: isOnSite ? '#fee2e2' : '#dcfce7',
-                            color: isOnSite ? '#dc2626' : '#15803d',
-                            border: `1px solid ${isOnSite ? '#fca5a5' : '#86efac'}`
-                          }}>
-                            {isOnSite ? '● ON PREMISES' : '✓ EXITED'}
-                          </span>
-                        </div>
-                        <div style={{ fontSize: 10, color: '#64748b', marginTop: 2 }}>
-                          {(amb.cameras || []).map(c => c.name || c.stream).join(' → ') || 'Gate Detection'}
-                        </div>
-                      </div>
-                    </div>
-                  </td>
-
-                  <td style={{ whiteSpace: 'nowrap' }}>
-                    {amb.entry ? (
-                      <div>
-                        <div style={{ fontSize: 11, fontWeight: 700, color: '#166534' }}>{tsDate(amb.entry.at)}</div>
-                        <div style={{ fontSize: 10, color: '#64748b' }}>{amb.entry.device || amb.entry.stream}</div>
-                      </div>
-                    ) : (
-                      <span className="muted" style={{ fontSize: 10 }}>Detected at Exit only</span>
-                    )}
-                  </td>
-
-                  <td style={{ whiteSpace: 'nowrap' }}>
-                    {isOnSite ? (
-                      <div>
-                        <span style={{ fontSize: 11, fontWeight: 800, color: '#ea580c', background: '#fff7ed', padding: '2px 8px', borderRadius: 5, border: '1px solid #fed7aa' }}>
-                          🔴 Still On Premises
-                        </span>
-                        <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2 }}>Has not exited gate yet</div>
-                      </div>
-                    ) : (
-                      <div>
-                        <div style={{ fontSize: 11, fontWeight: 700, color: '#1d4ed8' }}>{tsDate(amb.exit?.at || amb.last_at)}</div>
-                        <div style={{ fontSize: 10, color: '#64748b' }}>
-                          {amb.exit_confirmed ? (amb.exit?.device || 'Exit Gate') : 'Inferred Exit (No Exit Read)'}
-                        </div>
-                      </div>
-                    )}
-                  </td>
-
-                  <td style={{ whiteSpace: 'nowrap' }}>
-                    {amb.source === 'journey' ? (
-                      <span style={{ padding: '3px 8px', borderRadius: 6, background: '#f1f5f9', color: '#0f172a', fontWeight: 800, fontSize: 11 }}>
-                        {dwell(amb.dwell_ms)}
-                      </span>
-                    ) : (
-                      <span style={{ padding: '3px 8px', borderRadius: 6, background: '#fff7ed', color: '#9a3412', fontWeight: 700, fontSize: 10 }}>
-                        {amb.direction === 'incoming' ? 'Gate Entry' : 'Gate Exit'}
-                      </span>
-                    )}
-                  </td>
-
-                  <td>
-                    <div style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-                      {amb.reads || 1} read{(amb.reads || 1) !== 1 ? 's' : ''}
-                      {amb.confidence > 0 && ` • ${Math.round(amb.confidence * 100)}%`}
-                    </div>
-                    {amb.last_dispatch ? (
-                      <div
-                        style={{
-                          display: 'inline-flex', alignItems: 'center', gap: 4, marginTop: 3,
-                          padding: '1px 6px', borderRadius: 4, background: '#dcfce7', color: '#166534',
-                          border: '1px solid #86efac', fontSize: 9, fontWeight: 800
-                        }}
-                        title={`Last emailed to ${amb.last_dispatch.recipients} at ${tsDate(amb.last_dispatch.ts)}`}
-                      >
-                        ✓ Emailed • {ts(amb.last_dispatch.ts)}
-                      </div>
-                    ) : (
-                      <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2 }}>No alert email sent yet</div>
-                    )}
-                  </td>
-
-                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      {amb.photo_url && (
-                        <button
-                          type="button"
-                          className="btn sm"
-                          onClick={() => onOpenSightingPhoto({
+          <table className="tbl">
+            <thead style={{ position: 'sticky', top: 0, background: '#fff', zIndex: 2 }}>
+              <tr>
+                <th>Ambulance / Plate</th>
+                <th>Entry / Arrival Gate</th>
+                <th>Exit / Current Status</th>
+                <th>Dwell / Flow</th>
+                <th>Reads &amp; Dispatch History</th>
+                <th style={{ textAlign: 'right' }}>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {paginatedAmbulances.map(amb => {
+                const isOnSite = amb.status === 'on_site';
+                const plateStr = amb.plate || 'PLATE NOT READ';
+                return (
+                  <tr key={amb.id}>
+                    <td>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                        <div
+                          className={amb.photo_url ? 'clickable-thumb' : undefined}
+                          onClick={() => amb.photo_url && onOpenSightingPhoto({
                             photo_url: amb.photo_url,
+                            plate_url: amb.plate_url || null,
                             plate: plateStr,
-                            stream: amb.entry?.stream || amb.exit?.stream || 'ambulance',
+                            vehicle_type: 'ambulance',
+                            stream: amb.entry?.stream || amb.exit?.stream || amb.cameras?.[0]?.stream || 'ambulance',
                             ts: amb.last_at || amb.first_at,
                             confidence: amb.confidence
                           })}
-                          style={{ fontSize: 11, padding: '4px 9px' }}
-                          title="Inspect captured ambulance snapshot"
+                          style={{
+                            width: 44, height: 36, borderRadius: 7, overflow: 'hidden',
+                            border: isOnSite ? '1.5px solid #ef4444' : '1.5px solid #cbd5e1',
+                            background: '#fff5f5', flexShrink: 0, display: 'flex',
+                            alignItems: 'center', justifyContent: 'center'
+                          }}
+                          title={amb.photo_url ? 'Click to view ambulance capture' : 'No snapshot'}
                         >
-                          📷 Photo
-                        </button>
+                          {amb.photo_url ? (
+                            <img loading="lazy" src={`${API}${amb.photo_url}`} alt={plateStr} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                          ) : (
+                            <span style={{ fontSize: 17 }}>🚑</span>
+                          )}
+                        </div>
+                        <div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            {amb.plate ? (
+                              <span style={{ fontFamily: 'var(--font-mono, monospace)', fontWeight: 800, fontSize: 12, color: '#0f172a', background: '#f1f5f9', padding: '2px 7px', borderRadius: 5, border: '1px solid #cbd5e1' }}>
+                                {amb.plate}
+                              </span>
+                            ) : (
+                              <span style={{ fontSize: 10, fontWeight: 800, color: '#9a3412', background: '#ffedd5', padding: '2px 7px', borderRadius: 5, border: '1px solid #fdba74' }}>
+                                PLATE NOT READ
+                              </span>
+                            )}
+                            <span style={{
+                              fontSize: 9, fontWeight: 800, padding: '2px 6px', borderRadius: 4,
+                              background: isOnSite ? '#fee2e2' : '#dcfce7',
+                              color: isOnSite ? '#dc2626' : '#15803d',
+                              border: `1px solid ${isOnSite ? '#fca5a5' : '#86efac'}`
+                            }}>
+                              {isOnSite ? '● ON PREMISES' : '✓ EXITED'}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 10, color: '#64748b', marginTop: 2 }}>
+                            {(amb.cameras || []).map(c => c.name || c.stream).join(' → ') || 'Gate Detection'}
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      {amb.entry ? (
+                        <div>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: '#166534' }}>{tsDate(amb.entry.at)}</div>
+                          <div style={{ fontSize: 10, color: '#64748b' }}>{amb.entry.device || amb.entry.stream}</div>
+                        </div>
+                      ) : (
+                        <span className="muted" style={{ fontSize: 10 }}>Detected at Exit only</span>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => onOpenDispatch(buildDispatchPayload(amb))}
-                        style={{
-                          padding: '4px 11px', borderRadius: 6, backgroundColor: '#fff7ed',
-                          border: '1px solid #fdba74', fontSize: 11, cursor: 'pointer',
-                          color: '#c2410c', fontWeight: 800, display: 'inline-flex',
-                          alignItems: 'center', gap: 4
-                        }}
-                        title="Dispatch AWS SES email alert for this ambulance"
-                      >
-                        ✉ Dispatch Email
-                      </button>
-                    </div>
+                    </td>
+
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      {isOnSite ? (
+                        <div>
+                          <span style={{ fontSize: 11, fontWeight: 800, color: '#ea580c', background: '#fff7ed', padding: '2px 8px', borderRadius: 5, border: '1px solid #fed7aa' }}>
+                            🔴 Still On Premises
+                          </span>
+                          <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2 }}>Has not exited gate yet</div>
+                        </div>
+                      ) : (
+                        <div>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: '#1d4ed8' }}>{tsDate(amb.exit?.at || amb.last_at)}</div>
+                          <div style={{ fontSize: 10, color: '#64748b' }}>
+                            {amb.exit_confirmed ? (amb.exit?.device || 'Exit Gate') : 'Inferred Exit (No Exit Read)'}
+                          </div>
+                        </div>
+                      )}
+                    </td>
+
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      {amb.source === 'journey' ? (
+                        <span style={{ padding: '3px 8px', borderRadius: 6, background: '#f1f5f9', color: '#0f172a', fontWeight: 800, fontSize: 11 }}>
+                          {dwell(amb.dwell_ms)}
+                        </span>
+                      ) : (
+                        <span style={{ padding: '3px 8px', borderRadius: 6, background: '#fff7ed', color: '#9a3412', fontWeight: 700, fontSize: 10 }}>
+                          {amb.direction === 'incoming' ? 'Gate Entry' : 'Gate Exit'}
+                        </span>
+                      )}
+                    </td>
+
+                    <td>
+                      <div style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                        {amb.reads || 1} read{(amb.reads || 1) !== 1 ? 's' : ''}
+                        {amb.confidence > 0 && ` • ${Math.round(amb.confidence * 100)}%`}
+                      </div>
+                      {amb.last_dispatch ? (
+                        <div
+                          style={{
+                            display: 'inline-flex', alignItems: 'center', gap: 4, marginTop: 3,
+                            padding: '1px 6px', borderRadius: 4, background: '#dcfce7', color: '#166534',
+                            border: '1px solid #86efac', fontSize: 9, fontWeight: 800
+                          }}
+                          title={`Last emailed to ${amb.last_dispatch.recipients} at ${tsDate(amb.last_dispatch.ts)}`}
+                        >
+                          ✓ Emailed • {ts(amb.last_dispatch.ts)}
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2 }}>No alert email sent yet</div>
+                      )}
+                    </td>
+
+                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        {amb.photo_url && (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => onOpenSightingPhoto({
+                              photo_url: amb.photo_url,
+                              plate_url: amb.plate_url || null,
+                              plate: plateStr,
+                              vehicle_type: 'ambulance',
+                              stream: amb.entry?.stream || amb.exit?.stream || amb.cameras?.[0]?.stream || 'ambulance',
+                              ts: amb.last_at || amb.first_at,
+                              confidence: amb.confidence
+                            })}
+                            style={{ fontSize: 11, padding: '4px 9px' }}
+                            title="Inspect captured ambulance snapshot"
+                          >
+                            📷 Photo
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onOpenDispatch(buildDispatchPayload(amb))}
+                          style={{
+                            padding: '4px 11px', borderRadius: 6, backgroundColor: '#fff7ed',
+                            border: '1px solid #fdba74', fontSize: 11, cursor: 'pointer',
+                            color: '#c2410c', fontWeight: 800, display: 'inline-flex',
+                            alignItems: 'center', gap: 4
+                          }}
+                          title="Dispatch AWS SES email alert for this ambulance"
+                        >
+                          ✉ Dispatch Email
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+              {filtered.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="empty">
+                    No ambulances detected in this selected time window.
                   </td>
                 </tr>
-              );
-            })}
-            {filtered.length === 0 && (
-              <tr>
-                <td colSpan={6} className="empty">
-                  No ambulances detected in this selected time window.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+              )}
+            </tbody>
+          </table>
         </div>
         <TablePaginator
           page={ambSafePage}
@@ -4654,7 +4663,7 @@ function _getAlertAudioCtx() {
       if (Ctx) _alertAudioCtx = new Ctx();
     }
     if (_alertAudioCtx && _alertAudioCtx.state === 'suspended') {
-      _alertAudioCtx.resume().catch(() => {});
+      _alertAudioCtx.resume().catch(() => { });
     }
     return _alertAudioCtx;
   } catch {
@@ -4735,21 +4744,21 @@ function buildViolationDispatchPayload(a, rules) {
     plate_url: a.plate_url,
     metadata: a.alert_type === 'overspeed'
       ? {
-          'License Plate': plateLbl,
-          'Vehicle Type': vTypeLbl,
-          'Camera': a.camera_name,
-          'Peak Speed': `${Number(a.peak_val || a.measured_val || 0).toFixed(1)} km/h`,
-          'Speed Limit': `${Number(a.limit_val || 20).toFixed(0)} km/h`,
-          'Detected (IST)': tsDate(a.triggered_at),
-        }
+        'License Plate': plateLbl,
+        'Vehicle Type': vTypeLbl,
+        'Camera': a.camera_name,
+        'Peak Speed': `${Number(a.peak_val || a.measured_val || 0).toFixed(1)} km/h`,
+        'Speed Limit': `${Number(a.limit_val || 20).toFixed(0)} km/h`,
+        'Detected (IST)': tsDate(a.triggered_at),
+      }
       : {
-          'License Plate': plateLbl,
-          'Vehicle Type': vTypeLbl,
-          'Camera': a.camera_name,
-          'Standing Duration': formatMinsLabel(a.measured_val),
-          'Limit': formatMinsLabel(a.limit_val),
-          'Started (IST)': tsDate(a.started_at),
-        },
+        'License Plate': plateLbl,
+        'Vehicle Type': vTypeLbl,
+        'Camera': a.camera_name,
+        'Standing Duration': formatMinsLabel(a.measured_val),
+        'Limit': formatMinsLabel(a.limit_val),
+        'Started (IST)': tsDate(a.started_at),
+      },
   };
 }
 
@@ -5910,8 +5919,8 @@ function ComplianceAlertsCard({
                       {crowdCameras.length === 0
                         ? 'No cameras have Crowd detection enabled. Edit a camera and check "Crowd detection" to start monitoring.'
                         : (alertStatusFilter === 'active'
-                            ? 'No active overcrowding triggers right now. Cleared events are automatically removed from Active Only view.'
-                            : 'No vehicle overcrowding triggers recorded for this filter.')}
+                          ? 'No active overcrowding triggers right now. Cleared events are automatically removed from Active Only view.'
+                          : 'No vehicle overcrowding triggers recorded for this filter.')}
                     </td>
                   </tr>
                 )}
