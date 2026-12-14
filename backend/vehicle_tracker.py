@@ -1938,17 +1938,12 @@ class Detector:
                     matched_v_indices.add(idx)
 
         # ── STAGE 1B: Direct License Plate Extraction (from vehicle.onnx) ──
+        # Always OCR direct YOLO 'no_plate' detections (~1ms on GPU) so a following car overlapping a locked box is never missed
         for p in direct_plates:
             px1, py1, px2, py2 = p['bbox']
             bw, bh = px2 - px1, py2 - py1
             if bw < 18 or bh < 8 or bw > 600 or bh > 200:
                 continue
-            pcx, pcy = (px1 + px2) / 2.0, (py1 + py2) / 2.0
-            m_pre, _ = self._match_vehicle(pcx, pcy, vehicles)
-            if m_pre is not None and m_pre in matched_v_indices and skip_bboxes:
-                # Only skip if it fell inside a locked track's vehicle box
-                if self._box_is_locked(vehicles[m_pre]['bbox'], skip_bboxes):
-                    continue
             quad = np.array([[px1, py1], [px2, py1], [px2, py2], [px1, py2]], dtype=np.float64)
             ok_rec, m_idx = self._try_record_plate(frame, quad, p['score'], None, vehicles, seen_quads, detections, night_mode=is_night_glare)
             if not ok_rec:
@@ -5456,6 +5451,7 @@ class Engine:
             self._finalize_worker_crowd(w)
     def capture(self, stream, my_gen):
         fps_history = collections.deque(maxlen=30)
+        reconnect_backoff = 1.0
         while True:
             with self.lock:
                 w = self.workers.get(stream)
@@ -5486,7 +5482,8 @@ class Engine:
                     with w_err['stream_cond']:
                         w_err['stream_cond'].notify_all()
                 cap.release()
-                time.sleep(15)
+                time.sleep(reconnect_backoff)
+                reconnect_backoff = min(15.0, reconnect_backoff * 2.0)
                 continue
             try:
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -5518,6 +5515,7 @@ class Engine:
             standing_enabled = False
             reserved_zones_list = []
             anpr_enabled = True
+            fast_read_streak = 0
 
             while True:
                 t_frame_start = time.monotonic()
@@ -5530,17 +5528,18 @@ class Engine:
                 if is_file:
                     ok, frame = cap.read()
                 else:
-                    ok = cap.grab()
-                    if ok:
-                        for _ in range(4):
-                            tg0 = time.monotonic()
-                            if not cap.grab():
-                                break
-                            if (time.monotonic() - tg0) >= 0.004:
-                                break
-                        ok, frame = cap.retrieve()
+                    t_r0 = time.monotonic()
+                    ok, frame = cap.read()
+                    if ok and (time.monotonic() - t_r0) < 0.0012:
+                        fast_read_streak += 1
+                        if fast_read_streak >= 4:
+                            # Mild 1-packet catch-up only when kernel socket buffer actually accumulated frames
+                            fast_read_streak = 0
+                            ok2, frame2 = cap.read()
+                            if ok2 and frame2 is not None:
+                                frame = frame2
                     else:
-                        frame = None
+                        fast_read_streak = 0
 
                 if not ok or frame is None:
                     if is_file and playlist:
@@ -5553,24 +5552,27 @@ class Engine:
                         time.sleep(0.02)
                         continue
                     consecutive_fails += 1
-                    if consecutive_fails > 10:
+                    if consecutive_fails > 40:
                         w_err = None
                         with self.lock:
                             if stream in self.workers and self.workers[stream].get('gen') == my_gen:
                                 w_err = self.workers[stream]
                                 w_err['jpeg'] = None
+                                w_err['active_boxes'] = ([], [])
                                 w_err['meta']['fps'] = 0
-                                w_err['meta']['error'] = 'Camera connection unavailable; auto-retry in 15s'
+                                w_err['meta']['error'] = f'Camera connection unavailable; auto-retry in {int(reconnect_backoff)}s'
                         if w_err and w_err.get('stream_cond'):
                             with w_err['stream_cond']:
                                 w_err['stream_cond'].notify_all()
                         cap.release()
-                        time.sleep(15)
+                        time.sleep(reconnect_backoff)
+                        reconnect_backoff = min(10.0, reconnect_backoff * 2.0)
                         break
-                    time.sleep(0.05)
+                    time.sleep(0.04)
                     continue
 
                 consecutive_fails = 0
+                reconnect_backoff = 1.0
                 now = time.monotonic()
 
                 # Refresh per-camera monitoring config whenever meta/rules bump
@@ -5866,6 +5868,8 @@ class Engine:
         pos_votes = tr.setdefault('plate_pos_votes', {})
         votes[plate] = votes.get(plate, 0.0) + q
         counts[plate] = counts.get(plate, 0) + 1
+        tr['last_plate_read'] = plate
+        tr['last_plate_read_mono'] = now_mono
         slots = pos_votes.setdefault(len(plate), [collections.defaultdict(float) for _ in range(len(plate))])
         for i, ch in enumerate(plate):
             slots[i][ch] += q
@@ -5907,15 +5911,21 @@ class Engine:
         pb = best_det.get('bbox') or [0, 0, 0, 0]
         pw = pb[2] if len(pb) >= 3 else 0
 
-        confirmed = (cluster_cnt >= 2) or (best_ocr >= 0.85 and pw >= 70 and bool(STRICT_RE.match(consensus.lower())))
+        is_strict = bool(STRICT_RE.match(consensus.lower()))
+        confirmed = (
+            (cluster_cnt >= 2)
+            or (is_strict and best_ocr >= 0.78 and pw >= 42)
+            or (is_strict and best_ocr >= 0.85 and pw >= 34)
+        )
         locked = confirmed and (cluster_cnt >= 3 or (cluster_cnt >= 2 and best_ocr >= 0.88)) and (cluster_w >= max(0.45, unrelated_w * 1.5))
 
         cur_plate = tr.get('plate')
         if cur_plate and tr.get('plate_locked'):
             cur_w = sum(w for k, w in votes.items() if are_plates_similar_vc(k, cur_plate, allow_single_edit=True))
-            if not are_plates_similar_vc(consensus, cur_plate, allow_single_edit=True) and cluster_w <= cur_w * 1.35:
-                consensus = cur_plate
-            elif are_plates_similar_vc(consensus, cur_plate, allow_single_edit=True) and cluster_w <= votes.get(cur_plate, 0.0) * 1.20:
+            if not are_plates_similar_vc(consensus, cur_plate, allow_single_edit=True):
+                if counts.get(consensus, 0) < 2 and cluster_w <= cur_w * 1.35:
+                    consensus = cur_plate
+            elif cluster_w <= votes.get(cur_plate, 0.0) * 1.20:
                 if counts.get(cur_plate, 0) >= 2:
                     consensus = cur_plate
 
@@ -5991,8 +6001,11 @@ class Engine:
         tracks = worker.setdefault('tracks', {})
         retired = worker.setdefault('retired_tracks', {})
 
-        # Retire tracks unseen > 8.0s into a 12.0s stitching buffer; purge stale retired tracks
-        for tid in [k for k, tr in tracks.items() if now_mono - tr['last_mono'] > 8.0]:
+        # Retire exited/unseen tracks promptly (1.4s if edge-exiting, 2.5s otherwise) so departed cars cannot hijack next car
+        for tid in [
+            k for k, tr in tracks.items()
+            if (now_mono - tr['last_mono']) > (1.4 if tr.get('last_edge_clipped') else 2.5)
+        ]:
             retired[tid] = tracks.pop(tid)
         for tid in [k for k, tr in retired.items() if now_mono - tr['last_mono'] > 12.0]:
             retired.pop(tid, None)
@@ -6006,21 +6019,33 @@ class Engine:
             dt = max(0.0, min(2.0, now_mono - tr['last_mono']))
             vx, vy = tr.get('vel', (0.0, 0.0))
             tx1, ty1, tx2, ty2 = tr['bbox']
+            th = max(1.0, float(ty2 - ty1))
             dx_p, dy_p = vx * dt, vy * dt
             pred_bbox = [tx1 + dx_p, ty1 + dy_p, tx2 + dx_p, ty2 + dy_p]
             pred_cx, pred_cy = tr['center'][0] + dx_p, tr['center'][1] + dy_p
             tdiag = float(np.hypot(tx2 - tx1, ty2 - ty1))
             t_area = max(1.0, (tx2 - tx1) * (ty2 - ty1))
+            is_plated_tr = bool(tr.get('plate_confirmed') and tr.get('plate'))
             for di, dv in enumerate(valid_vehicles):
                 iou = max(self._bbox_iou(tr['bbox'], dv['bbox']), self._bbox_iou(pred_bbox, dv['bbox']))
                 area_ratio = dv['area'] / t_area
                 if (area_ratio < 0.30 or area_ratio > 3.3) and iou < 0.40:
                     continue
+                if is_plated_tr and not dv.get('matched_dets'):
+                    # Prevent an exiting plated car from snapping backward onto the following unplated car in queue
+                    if vy > 30.0 and dv['center'][1] < (tr['center'][1] - 0.18 * th) and iou < 0.45:
+                        continue
+                    if vy < -30.0 and dv['center'][1] > (tr['center'][1] + 0.18 * th) and iou < 0.45:
+                        continue
                 dist_raw = float(np.hypot(tr['center'][0] - dv['center'][0], tr['center'][1] - dv['center'][1]))
                 dist_pred = float(np.hypot(pred_cx - dv['center'][0], pred_cy - dv['center'][1]))
                 dist = min(dist_raw, dist_pred)
                 max_diag = max(tdiag, dv['diag'], 1.0)
-                if iou >= 0.20 or dist <= 0.55 * max_diag:
+                if is_plated_tr and tr.get('misses', 0) >= 1 and not dv.get('matched_dets'):
+                    allowed = (iou >= 0.32 or dist <= 0.35 * max_diag)
+                else:
+                    allowed = (iou >= 0.20 or dist <= 0.55 * max_diag)
+                if allowed:
                     type_pen = 0.0 if Store._are_vtypes_compatible(tr.get('resolved_type', dv['vtype']), dv['vtype']) else 0.15
                     score = iou + max(0.0, 1.0 - dist / max_diag) * 0.45 - type_pen
                     pairs.append((score, tid, di))
@@ -6029,6 +6054,9 @@ class Engine:
         matched_tids, matched_didx = set(), set()
         for _, tid, di in pairs:
             if tid in matched_tids or di in matched_didx:
+                continue
+            # Never let a plated track swallow a different clearly-read plate (next car in queue)
+            if self._plate_conflict(tracks[tid], valid_vehicles[di]):
                 continue
             matched_tids.add(tid)
             matched_didx.add(di)
@@ -6155,7 +6183,7 @@ class Engine:
                     continue
                 tr['type_confirmed'] = True
                 v_type = self._resolve_track_type_from_track(tr)
-                coactive = tuple(p for other_tid, p in visible_plates_by_tid.items() if other_tid != tid)
+                coactive = tuple(p for other_tid, p in visible_plates_by_tid.items() if other_tid != tid and p != tr.get('plate'))
                 want_amb_photo = False
                 vbox_snap, pbox_snap, cur_q = None, None, 0.0
                 if v_type == 'ambulance' and tr.get('misses', 0) == 0:
@@ -6307,6 +6335,24 @@ class Engine:
         worker['crowd_alert'] = None
         return None, False
 
+    @staticmethod
+    def _plate_conflict(tr, dv):
+        """True when detection carries a readable plate that differs from the track's plate (different vehicle)."""
+        t_plate = tr.get('plate') or tr.get('best_plate_candidate')
+        if not t_plate:
+            return False
+        strong = []
+        for d in dv.get('matched_dets', ()):
+            p = str(d.get('plate') or '').upper()
+            if not p:
+                continue
+            if are_plates_similar_vc(p, t_plate, allow_single_edit=True):
+                return False
+            ocr_c = float(d.get('ocr_conf', 0.0))
+            if (ocr_c >= 0.65 and len(p) >= 8) or (ocr_c >= 0.72 and STRICT_RE.match(p.lower())):
+                strong.append(p)
+        return bool(strong)
+
     def _apply_det_to_track(self, tr, dv, fh, fw, now_mono):
         dt = now_mono - tr['last_mono']
         if 0.05 < dt < 2.5:
@@ -6342,7 +6388,11 @@ class Engine:
                     if rank > best_rank:
                         best_rank, best_tid = rank, tid
                     continue
-            if dt <= 5.0 and Store._are_vtypes_compatible(rtr.get('resolved_type', dv['vtype']), dv['vtype']):
+            if self._plate_conflict(rtr, dv):
+                continue
+            # Locked-plate tracks only resurrect by position for a very brief occlusion gap (1.2s) so next car never inherits old plate
+            pos_win = 1.2 if (rtr.get('plate_confirmed') and not dv_plates) else 5.0
+            if dt <= pos_win and Store._are_vtypes_compatible(rtr.get('resolved_type', dv['vtype']), dv['vtype']):
                 rx1, ry1, rx2, ry2 = rtr['bbox']
                 r_area = max(1.0, (rx2 - rx1) * (ry2 - ry1))
                 ratio = dv['area'] / r_area
@@ -7152,9 +7202,13 @@ class Engine:
                     dev_crowd = bool(dev_cfg.get('crowd_detection', False))
                     dev_name = dev_cfg.get('name', stream)
                     with self.lock:
+                        now_skip = time.monotonic()
+                        # Skip OCR only for locked tracks whose SAME plate was re-read within the last 1.2s (alternate scans)
                         skip_bboxes = [
                             tr['bbox'] for tr in worker.get('tracks', {}).values()
-                            if tr.get('plate_locked') and tr.get('misses', 0) == 0 and (tr.get('hits', 0) % 5 != 0)
+                            if tr.get('plate_locked') and tr.get('misses', 0) == 0 and (tr.get('hits', 0) % 2 == 1)
+                            and (now_skip - tr.get('last_plate_read_mono', -1e9)) <= 1.2
+                            and are_plates_similar_vc(tr.get('last_plate_read') or '', tr.get('plate') or '', allow_single_edit=True)
                         ] if dev_anpr else None
                     with self.model_lock:
                         scan_start = time.monotonic()
@@ -7207,8 +7261,8 @@ class Engine:
                             if dev_anpr and tr.get('best_crop_stale') and tr.get('best_plate_det') and not tr.get('sighting_id'):
                                 stale_crops.append((tid, tr['bbox'], tr['best_plate_det']['bbox']))
                                 tr['best_crop_stale'] = False
-                            visible_hud = (tr['misses'] == 0) or (tr['misses'] == 1 and tr['hits'] >= 3 and not tr.get('last_edge_clipped', False))
-                            if visible_hud and (tr['hits'] >= 2 or tr['best_score'] >= 0.42):
+                            visible_hud = (tr['misses'] == 0)
+                            if visible_hud and (tr['hits'] >= 2 or tr['best_score'] >= 0.42 or bool(tr.get('plate_confirmed'))):
                                 pdet_tr = tr.get('best_plate_det') or {}
                                 hud_vehicles.append({
                                     'tid': tid,
@@ -7222,23 +7276,27 @@ class Engine:
                                     'standing_exceeded': bool(tr.get('standing_exceeded')),
                                     'rz_violations': list(tr.get('rz_violations') or ()),
                                 })
-                                if dev_anpr and tid not in fresh_plate_tids and tr.get('plate_locked') and tr.get('plate') and tr.get('best_plate_offset') is not None:
-                                    tx1, ty1 = tr['bbox'][0], tr['bbox'][1]
+                                if (dev_anpr and tid not in fresh_plate_tids and tr.get('plate_locked') and tr.get('plate')
+                                        and tr.get('best_plate_offset') is not None
+                                        and (now - tr.get('last_plate_read_mono', -1e9)) <= 1.2):
+                                    tx1, ty1, tx2, ty2 = tr['bbox']
                                     quad = tr['best_plate_offset'] + np.array([tx1, ty1], dtype=np.float64)
                                     xb, yb, wb, hb = cv2.boundingRect(quad.astype(np.int32))
-                                    hud_detections.append({
-                                        'plate': tr['plate'],
-                                        'quad': quad,
-                                        'bbox': [xb, yb, wb, hb]
-                                    })
+                                    if xb >= (tx1 - 12) and yb >= (ty1 - 12) and (xb + wb) <= (tx2 + 12) and (yb + hb) <= (ty2 + 12):
+                                        hud_detections.append({
+                                            'plate': tr['plate'],
+                                            'quad': quad,
+                                            'bbox': [xb, yb, wb, hb]
+                                        })
 
                             if dev_anpr and tr.get('plate_confirmed') and tr.get('plate') and tr['misses'] == 0:
                                 plate = tr['plate']
                                 v_type = tr.get('resolved_type', 'car')
-                                coactive = {p for o_tid, p in visible_plates.items() if o_tid != tid}
+                                coactive = {p for o_tid, p in visible_plates.items() if o_tid != tid and p != plate}
                                 best_det = tr.get('best_plate_det') or {}
                                 det_score = float(best_det.get('score', tr['best_score']))
-                                ready_for_sighting = (tr['hits'] >= 2)
+                                best_ocr_s = float(best_det.get('ocr_conf', 0.0))
+                                ready_for_sighting = (tr['hits'] >= 2) or (best_ocr_s >= 0.80 and bool(STRICT_RE.match(plate.lower())))
                                 if ready_for_sighting and not tr.get('sighting_id') and not tr.get('sighting_suppressed'):
                                     seen_match = next(
                                         (sp for sp in worker['seen'] if sp not in coactive and are_plates_similar_vc(sp, plate, allow_single_edit=True)),
