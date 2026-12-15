@@ -5006,6 +5006,10 @@ function ComplianceAlertsCard({
   setActiveTab,
   longStayDays,
   setLongStayDays,
+  longStayCustomStart,
+  setLongStayCustomStart,
+  longStayCustomEnd,
+  setLongStayCustomEnd,
   longStayMinFilter,
   setLongStayMinFilter,
   longStayStatus,
@@ -5171,11 +5175,17 @@ function ComplianceAlertsCard({
         setExportingTab(true);
         try {
           const eqs = new URLSearchParams({
-            days: String(longStayDays || '30'),
+            days: String(longStayDays === 'custom' ? '30' : (longStayDays || '1')),
             status: String(longStayStatus || 'on_site'),
             limit: '20000',
             offset: '0',
           });
+          if (longStayDays === 'custom') {
+            const fMs = longStayCustomStart ? new Date(longStayCustomStart).getTime() : NaN;
+            const tMs = longStayCustomEnd ? new Date(longStayCustomEnd).getTime() : NaN;
+            if (Number.isFinite(fMs)) eqs.set('from_ts', String(fMs));
+            if (Number.isFinite(tMs)) eqs.set('to_ts', String(tMs));
+          }
           if (longStayMinFilter && longStayMinFilter !== 'cam' && longStayMinFilter !== 'custom') {
             eqs.set('min_minutes', String(longStayMinFilter));
           }
@@ -5351,7 +5361,26 @@ function ComplianceAlertsCard({
                 <option value="7">Lookback: 7 Days</option>
                 <option value="14">Lookback: 14 Days</option>
                 <option value="30">Lookback: 30 Days (Max)</option>
+                <option value="custom">Lookback: Custom Date…</option>
               </select>
+              {longStayDays === 'custom' && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', background: '#f0f9f5', border: '1px solid #cce8de', borderRadius: 6, padding: '2px 6px' }}>
+                  <span style={{ fontSize: 10, fontWeight: 700, color: '#17835c' }}>From:</span>
+                  <input
+                    type="datetime-local"
+                    value={longStayCustomStart || ''}
+                    onChange={e => setLongStayCustomStart && setLongStayCustomStart(e.target.value)}
+                    style={{ border: '1px solid #bfe2d4', borderRadius: 5, fontSize: 11, padding: '2px 5px', background: '#fff' }}
+                  />
+                  <span style={{ fontSize: 10, fontWeight: 700, color: '#64748b' }}>To:</span>
+                  <input
+                    type="datetime-local"
+                    value={longStayCustomEnd || ''}
+                    onChange={e => setLongStayCustomEnd && setLongStayCustomEnd(e.target.value)}
+                    style={{ border: '1px solid #bfe2d4', borderRadius: 5, fontSize: 11, padding: '2px 5px', background: '#fff' }}
+                  />
+                </div>
+              )}
               <select value={longStayMinFilter} onChange={e => setLongStayMinFilter(e.target.value)} style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>
                 <option value="cam">Min Stay: Configured Limit</option>
                 <option value="30">Min Stay: &gt; 30 Mins</option>
@@ -6135,13 +6164,25 @@ function App() {
   const [soundEnabled, setSoundEnabled] = useState(() => {
     try { return localStorage.getItem('vt_alert_sound') !== '0'; } catch { return true; }
   });
-  const [longStayDays, setLongStayDays] = useState('30');
+  const [longStayDays, setLongStayDays] = useState('1');
+  const [longStayCustomStart, setLongStayCustomStart] = useState(() => {
+    const d = new Date(Date.now() - 86400000);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  });
+  const [longStayCustomEnd, setLongStayCustomEnd] = useState(() => {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  });
   const [longStayMinFilter, setLongStayMinFilter] = useState('cam');
   const [longStayStatus, setLongStayStatus] = useState('on_site');
   const [longStayPage, setLongStayPage] = useState(1);
   const [longStayPageSize, setLongStayPageSize] = useState(25);
   const [longStaySearch, setLongStaySearch] = useState('');
   const handleSetLongStayDays = useCallback((v) => { setLongStayPage(1); setLongStayDays(v); }, []);
+  const handleSetLongStayCustomStart = useCallback((v) => { setLongStayPage(1); setLongStayCustomStart(v); }, []);
+  const handleSetLongStayCustomEnd = useCallback((v) => { setLongStayPage(1); setLongStayCustomEnd(v); }, []);
   const handleSetLongStayMinFilter = useCallback((v) => { if (v !== 'custom') setLongStayPage(1); setLongStayMinFilter(v); }, []);
   const handleSetLongStayStatus = useCallback((v) => { setLongStayPage(1); setLongStayStatus(v); }, []);
   const handleSetLongStayPageSize = useCallback((sz) => { setLongStayPage(1); setLongStayPageSize(sz); }, []);
@@ -6369,11 +6410,17 @@ function App() {
     if (showLoader) setCompLoading(true);
     try {
       const qs = new URLSearchParams({
-        days: String(longStayDays || '30'),
+        days: String(longStayDays === 'custom' ? '30' : (longStayDays || '1')),
         status: String(longStayStatus || 'on_site'),
         page: String(longStayPage || 1),
         limit: String(longStayPageSize || 25),
       });
+      if (longStayDays === 'custom') {
+        const fMs = longStayCustomStart ? new Date(longStayCustomStart).getTime() : NaN;
+        const tMs = longStayCustomEnd ? new Date(longStayCustomEnd).getTime() : NaN;
+        if (Number.isFinite(fMs)) qs.set('from_ts', String(fMs));
+        if (Number.isFinite(tMs)) qs.set('to_ts', String(tMs));
+      }
       if (longStayMinFilter && longStayMinFilter !== 'cam' && longStayMinFilter !== 'custom') {
         qs.set('min_minutes', String(longStayMinFilter));
       }
@@ -6391,7 +6438,7 @@ function App() {
     } finally {
       if (reqId === compReqRef.current) setCompLoading(false);
     }
-  }, [longStayDays, longStayMinFilter, longStayStatus, longStayPage, longStayPageSize, longStaySearch, fetchAlerts]);
+  }, [longStayDays, longStayCustomStart, longStayCustomEnd, longStayMinFilter, longStayStatus, longStayPage, longStayPageSize, longStaySearch, fetchAlerts]);
 
   useEffect(() => {
     const maxP = longStayData?.pagination?.total_pages;
@@ -7437,6 +7484,10 @@ function App() {
         setActiveTab={setComplianceTab}
         longStayDays={longStayDays}
         setLongStayDays={handleSetLongStayDays}
+        longStayCustomStart={longStayCustomStart}
+        setLongStayCustomStart={handleSetLongStayCustomStart}
+        longStayCustomEnd={longStayCustomEnd}
+        setLongStayCustomEnd={handleSetLongStayCustomEnd}
         longStayMinFilter={longStayMinFilter}
         setLongStayMinFilter={handleSetLongStayMinFilter}
         longStayStatus={longStayStatus}

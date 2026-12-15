@@ -4817,11 +4817,28 @@ def build_overcrowding_email_html(subject, title=None, summary=None, metadata=No
         footer_app_label='Vehicle Overcrowding &amp; Gate Monitor.',
     )
 
-def _compute_long_stay_sessions(store, lookback_days=30):
-    """Cluster sightings over up to 30+ days across every camera until Exit Gate departure."""
+def _compute_long_stay_sessions(store, lookback_days=30, from_ts=None, to_ts=None):
+    """Cluster sightings over up to 30+ days or custom window across every camera until Exit Gate departure."""
     now_ms = int(time.time() * 1000)
     days = min(30.0, max(0.04, float(lookback_days or 30.0)))
-    since_ms = now_ms - int(days * 86400000)
+    has_custom = (from_ts is not None) or (to_ts is not None)
+    if has_custom:
+        since_ms = max(0, int(float(from_ts))) if from_ts is not None else (now_ms - int(days * 86400000))
+        until_ms = min(now_ms, int(float(to_ts))) if to_ts is not None else now_ms
+        if until_ms < since_ms:
+            until_ms = since_ms
+        sql = (
+            'SELECT id,stream,plate,confidence,ts,has_photo,has_plate_photo,vehicle_type '
+            'FROM sightings_meta WHERE ts>=? AND ts<=? ORDER BY ts LIMIT 200000'
+        )
+        sql_params = (since_ms, until_ms)
+    else:
+        since_ms = now_ms - int(days * 86400000)
+        sql = (
+            'SELECT id,stream,plate,confidence,ts,has_photo,has_plate_photo,vehicle_type '
+            'FROM sightings_meta WHERE ts>=? ORDER BY ts LIMIT 200000'
+        )
+        sql_params = (since_ms,)
     devices = {d['stream']: d for d in store.devices()}
 
     def _is_exit_cam(dev):
@@ -4834,13 +4851,9 @@ def _compute_long_stay_sessions(store, lookback_days=30):
     def _is_main_entry_cam(dev):
         return str(dev.get('role') or '').lower() == 'entry'
 
-    sql = (
-        'SELECT id,stream,plate,confidence,ts,has_photo,has_plate_photo,vehicle_type '
-        'FROM sightings_meta WHERE ts>=? ORDER BY ts LIMIT 200000'
-    )
     conn, rlock = store._read_conn()
     with rlock:
-        raw_rows = conn.execute(sql, (since_ms,)).fetchall()
+        raw_rows = conn.execute(sql, sql_params).fetchall()
 
     def _row_to_dict(r):
         if not r:
@@ -4997,18 +5010,31 @@ def _compute_long_stay_sessions(store, lookback_days=30):
 
 def build_long_stay_vehicles(store, lookback_days=30, min_minutes=None, scope='all', status_filter='all',
                              vtype_filter='all', plate_filter=None, search_q=None, limit=500, offset=0,
-                             fresh=False, sort_by='dwell'):
-    """Build multi-hour & multi-day (up to 30+ days) long-stay list automatically across every camera."""
+                             fresh=False, sort_by='dwell', from_ts=None, to_ts=None):
+    """Build multi-hour & multi-day (up to 30+ days or custom window) long-stay list automatically across every camera."""
     now_ms = int(time.time() * 1000)
     days = min(30.0, max(0.04, float(lookback_days or 30.0)))
-    since_ms = now_ms - int(days * 86400000)
+    has_custom = (from_ts is not None) or (to_ts is not None)
+    if has_custom:
+        since_ms = max(0, int(float(from_ts))) if from_ts is not None else (now_ms - int(days * 86400000))
+        until_ms = min(now_ms, int(float(to_ts))) if to_ts is not None else now_ms
+        if until_ms < since_ms:
+            until_ms = since_ms
+        ref_end_ms = until_ms
+        cache_key = ('long_stay_custom', since_ms // 60000, until_ms // 60000)
+        compute_fn = lambda: _compute_long_stay_sessions(store, days, from_ts=since_ms, to_ts=until_ms)
+    else:
+        since_ms = now_ms - int(days * 86400000)
+        ref_end_ms = now_ms
+        cache_key = ('long_stay_base', round(days, 2))
+        compute_fn = lambda: _compute_long_stay_sessions(store, days)
     rules = store.rules()
     devices = {d['stream']: d for d in store.devices()}
     resolved_map = store.resolved_long_stay_keys(since_ms=since_ms)
     base_sessions = store._cached_fetch(
-        ('long_stay_base', round(days, 2)),
+        cache_key,
         ('meta', 'sightings'),
-        lambda: _compute_long_stay_sessions(store, days),
+        compute_fn,
         max_age_on_clean=30.0,
         min_fresh_on_dirty=20.0,
         swr_max_age=45.0,
@@ -5035,7 +5061,7 @@ def build_long_stay_vehicles(store, lookback_days=30, min_minutes=None, scope='a
     out = []
     for sess in base_sessions:
         st_cur = sess['status']
-        end_ts = sess['ended_at'] if sess['ended_at'] is not None else now_ms
+        end_ts = sess['ended_at'] if sess['ended_at'] is not None else ref_end_ms
         exit_reason = sess['exit_reason']
         if sess['track_key'] in resolved_map and st_cur == 'on_site':
             st_cur = 'resolved'
@@ -7860,6 +7886,16 @@ class Handler(BaseHTTPRequestHandler):
                 })
             if path_str == '/long-stay':
                 lookback_days = min(30.0, max(0.04, float(query.get('days', ['30'])[0] or 30)))
+                from_ts_raw = query.get('from_ts', [None])[0]
+                to_ts_raw = query.get('to_ts', [None])[0]
+                try:
+                    from_ts_q = max(0, int(float(from_ts_raw))) if from_ts_raw not in (None, '') else None
+                except (TypeError, ValueError):
+                    from_ts_q = None
+                try:
+                    to_ts_q = max(0, int(float(to_ts_raw))) if to_ts_raw not in (None, '') else None
+                except (TypeError, ValueError):
+                    to_ts_q = None
                 min_min_raw = query.get('min_minutes', [None])[0]
                 status_q = query.get('status', ['all'])[0]
                 vtype_q = query.get('vtype', ['all'])[0]
@@ -7892,6 +7928,8 @@ class Handler(BaseHTTPRequestHandler):
                     limit=limit_q,
                     offset=offset_q,
                     fresh=fresh_q,
+                    from_ts=from_ts_q,
+                    to_ts=to_ts_q,
                 )
                 return self.send_json(200, res)
             match_alert = re.match(r'^/alerts/([a-f0-9]+)/(photo|plate)$', path_str)
