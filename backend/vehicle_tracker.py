@@ -18,7 +18,6 @@ import json
 import math
 import os
 import pathlib
-import queue
 import re
 import socket
 import sqlite3
@@ -687,29 +686,6 @@ def are_plates_similar_vc(p1, p2, allow_single_edit=False):
     if abs(len(na) - len(nb)) == 1 and (na[-3:] == nb[-3:] or na[:4] == nb[:4]):
         return _levenshtein_le_one(na, nb)
     return False
-
-def _are_plates_2edit_ocr_jitter(p1, p2):
-    """Match <=2-char OCR flicker on the same long plate at the exact same spot without merging distinct plates."""
-    if are_plates_similar_vc(p1, p2, allow_single_edit=True):
-        return True
-    if not p1 or not p2:
-        return False
-    na = _CLEAN_PLATE_RE.sub('', str(p1).upper()).translate(_VC_CONFUSABLE)
-    nb = _CLEAN_PLATE_RE.sub('', str(p2).upper()).translate(_VC_CONFUSABLE)
-    la, lb = len(na), len(nb)
-    if min(la, lb) < 8 or abs(la - lb) > 1:
-        return False
-    if na[:2] != nb[:2] or not (na[:4] == nb[:4] or na[-3:] == nb[-3:]):
-        return False
-    prev = list(range(lb + 1))
-    for i, ca in enumerate(na, 1):
-        curr = [i]
-        for j, cb in enumerate(nb, 1):
-            curr.append(prev[j - 1] if ca == cb else 1 + min(prev[j], curr[j - 1], prev[j - 1]))
-        if min(curr) > 2:
-            return False
-        prev = curr
-    return prev[-1] <= 2
 
 def _merge_stream_csv(raw_csv, *extra_streams):
     """Build an ordered unique comma-separated camera stream list."""
@@ -1866,29 +1842,23 @@ class Detector:
                     v['score'] = round(car_sc, 3)
                 continue
             raw_amb = float(v.get('raw_amb') or cs.get('ambulance', 0.0))
-            is_liv_pre, _, red_f_pre, _, _, pure_w_pre = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])
-            meta_pre = (is_liv_pre, red_f_pre, pure_w_pre)
+            is_liv_pre = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])[0]
             if v.get('name') == 'ambulance' or raw_amb >= 0.06 or v.get('coco_cid') in (5, 7) or is_liv_pre:
-                priority_eval.append((idx_v, v, meta_pre, raw_amb))
+                priority_eval.append((idx_v, v, is_liv_pre, raw_amb))
             elif bw >= 68 and bh >= 54 and area >= 4400:
-                general_cars.append((area, idx_v, v, meta_pre, raw_amb))
+                general_cars.append((area, idx_v, v, is_liv_pre, raw_amb))
 
         general_cars.sort(key=lambda item: item[0], reverse=True)
-        eval_items = priority_eval + [(idx_v, v, meta_pre, raw_amb) for _, idx_v, v, meta_pre, raw_amb in general_cars[:6]]
+        eval_items = priority_eval + [(idx_v, v, is_liv_pre, raw_amb) for _, idx_v, v, is_liv_pre, raw_amb in general_cars[:6]]
 
-        for _, v, meta_pre, raw_amb in eval_items:
-            is_liv_pre, red_f_pre, pure_w_pre = meta_pre
-            heavy_glare_car = (pure_w_pre >= 0.68 and red_f_pre < 0.004 and raw_amb < 0.12)
+        for _, v, is_liv_pre, raw_amb in eval_items:
             p_amb = amb_cls.predict(frame, v['bbox'])
             v['amb_cls_prob'] = round(p_amb, 4)
             cs = dict(v.get('cls_scores') or {})
             if v.get('name') == 'ambulance':
-                if heavy_glare_car:
-                    confirmed = (p_amb >= 0.96) or (p_amb >= 0.72 and self._has_ambulance_ocr_keyword(frame, v['bbox']))
-                else:
-                    confirmed = (p_amb >= 0.70) or (
-                        p_amb >= 0.45 and is_liv_pre and self._has_ambulance_ocr_keyword(frame, v['bbox'])
-                    )
+                confirmed = (p_amb >= 0.65) or (
+                    p_amb >= 0.42 and is_liv_pre and self._has_ambulance_ocr_keyword(frame, v['bbox'])
+                )
                 if confirmed:
                     promo = max(0.72, float(p_amb))
                     v['cls'] = 4
@@ -1907,16 +1877,9 @@ class Detector:
                     cs['car'] = max(car_prev, new_sc)
                     cs['ambulance'] = round(float(p_amb) * 0.20, 4)
             else:
-                if heavy_glare_car:
-                    promoted = (p_amb >= 0.72 and self._has_ambulance_ocr_keyword(frame, v['bbox']))
-                elif raw_amb >= 0.08 or is_liv_pre or v.get('coco_cid') in (5, 7):
-                    promoted = (p_amb >= 0.82) or (
-                        p_amb >= 0.65 and self._has_ambulance_ocr_keyword(frame, v['bbox'])
-                    )
-                else:
-                    promoted = (p_amb >= 0.96) or (p_amb >= 0.86 and red_f_pre >= 0.004) or (
-                        p_amb >= 0.72 and self._has_ambulance_ocr_keyword(frame, v['bbox'])
-                    )
+                promoted = (p_amb >= 0.80) or (
+                    p_amb >= 0.62 and (is_liv_pre or raw_amb >= 0.25) and self._has_ambulance_ocr_keyword(frame, v['bbox'])
+                )
                 if promoted:
                     promo = max(0.80, float(p_amb))
                     v['cls'] = 4
@@ -1975,12 +1938,17 @@ class Detector:
                     matched_v_indices.add(idx)
 
         # ── STAGE 1B: Direct License Plate Extraction (from vehicle.onnx) ──
-        # Always OCR direct YOLO 'no_plate' detections (~1ms on GPU) so a following car overlapping a locked box is never missed
         for p in direct_plates:
             px1, py1, px2, py2 = p['bbox']
             bw, bh = px2 - px1, py2 - py1
             if bw < 18 or bh < 8 or bw > 600 or bh > 200:
                 continue
+            pcx, pcy = (px1 + px2) / 2.0, (py1 + py2) / 2.0
+            m_pre, _ = self._match_vehicle(pcx, pcy, vehicles)
+            if m_pre is not None and m_pre in matched_v_indices and skip_bboxes:
+                # Only skip if it fell inside a locked track's vehicle box
+                if self._box_is_locked(vehicles[m_pre]['bbox'], skip_bboxes):
+                    continue
             quad = np.array([[px1, py1], [px2, py1], [px2, py2], [px1, py2]], dtype=np.float64)
             ok_rec, m_idx = self._try_record_plate(frame, quad, p['score'], None, vehicles, seen_quads, detections, night_mode=is_night_glare)
             if not ok_rec:
@@ -2126,7 +2094,7 @@ def _apply_sighting_to_visit_dict(v, sid, stream, role, plate, conf_key, conf, t
     """Merge a sighting into an in-memory visit summary dictionary consistently."""
     norm_vt = normalize_vehicle_type(vtype)
     conf_f = round(float(conf if conf is not None else 0.70), 3)
-    v['reads_meta'].append([plate, conf_f, norm_vt, sid])
+    v['reads_meta'].append([plate, conf_f, norm_vt])
     v['reads_count'] += 1
     v['all_plates_set'].add(plate)
     v['all_conf_set'].add(conf_key)
@@ -3438,344 +3406,12 @@ class Store:
             self.db.commit()
         self._bump_version('sightings')
         return sid
-    def _rebuild_visits_for_keys_locked(self, seed_keys, anchor_ts, gap_ms, grace_ms, devices):
-        """Rebuild visits ONLY for the plate/conf_key component intersecting seed_keys (caller holds self.lock)."""
-        ck_set = {str(k).upper() for k in (seed_keys or ()) if k}
-        if not ck_set:
-            return
-        visit_cols = (
-            'visit_id, plate, conf_key, all_plates, all_conf_plates, p3, s3, vehicle_type, '
-            'entry_id, entry_stream, entry_ts, entry_has_photo, entry_has_plate, entry_conf, '
-            'last_id, last_stream, last_role, last_ts, last_has_photo, last_has_plate, last_conf, '
-            'exit_confirmed, auto_closed, has_checkpoint_cam, reads_count, '
-            'camera_streams_csv, camera_roles_csv, search_blob, cameras_json, reads_meta_json'
-        )
-        pad_win = max(gap_ms, grace_ms, 3600000) * 2
-        win_lo = max(0, int(anchor_ts) - pad_win) if gap_ms > 0 else 0
-        win_hi = (int(anchor_ts) + pad_win) if gap_ms > 0 else (int(anchor_ts) + 365 * 86400000)
-
-        matched_vids = set()
-        for _ in range(4):
-            p3_set = {k[:3] for k in ck_set if len(k) >= 7}
-            s3_set = {k[-3:] for k in ck_set if len(k) >= 7}
-            cand_rows = {}
-            for vr in self.db.execute(
-                f"SELECT {visit_cols} FROM visits WHERE conf_key IN ({','.join(['?'] * len(ck_set))}) AND last_ts >= ? AND entry_ts <= ?",
-                list(ck_set) + [win_lo, win_hi]
-            ).fetchall():
-                cand_rows[vr[0]] = vr
-            if p3_set:
-                for vr in self.db.execute(
-                    f"SELECT {visit_cols} FROM visits WHERE exit_confirmed = 0 AND auto_closed = 0 AND p3 IN ({','.join(['?'] * len(p3_set))}) AND last_ts >= ? AND entry_ts <= ?",
-                    list(p3_set) + [win_lo, win_hi]
-                ).fetchall():
-                    cand_rows[vr[0]] = vr
-            if s3_set:
-                for vr in self.db.execute(
-                    f"SELECT {visit_cols} FROM visits WHERE exit_confirmed = 0 AND auto_closed = 0 AND s3 IN ({','.join(['?'] * len(s3_set))}) AND last_ts >= ? AND entry_ts <= ?",
-                    list(s3_set) + [win_lo, win_hi]
-                ).fetchall():
-                    cand_rows[vr[0]] = vr
-            grew = False
-            for vid, vr in cand_rows.items():
-                row_aks = {ak for ak in str(vr[4] or '').split(',') if ak}
-                if not row_aks and vr[2]:
-                    row_aks = {str(vr[2]).upper()}
-                related = any(
-                    ak in ck_set or (len(ak) >= 7 and any(len(ck) >= 7 and _fast_confusable_1edit(ak, ck) for ck in ck_set))
-                    for ak in row_aks
-                )
-                if not related:
-                    continue
-                if vid not in matched_vids:
-                    matched_vids.add(vid)
-                    grew = True
-                if int(vr[10]) - (gap_ms or pad_win) < win_lo and gap_ms > 0:
-                    win_lo = max(0, int(vr[10]) - gap_ms)
-                    grew = True
-                if int(vr[17]) + (gap_ms or pad_win) > win_hi and gap_ms > 0:
-                    win_hi = int(vr[17]) + gap_ms
-                    grew = True
-                for ak in row_aks:
-                    if ak not in ck_set:
-                        ck_set.add(ak)
-                        grew = True
-            if not grew:
-                break
-
-        if matched_vids:
-            vid_list = list(matched_vids)
-            self.db.execute(f"DELETE FROM visits WHERE visit_id IN ({','.join(['?'] * len(vid_list))})", vid_list)
-
-        p3_set = {k[:3] for k in ck_set if len(k) >= 7}
-        s3_set = {k[-3:] for k in ck_set if len(k) >= 7}
-        sm_clauses = [f"conf_key IN ({','.join(['?'] * len(ck_set))})"]
-        sm_params = [win_lo, win_hi] + list(ck_set)
-        if p3_set:
-            sm_clauses.append(f"(length(conf_key) >= 7 AND substr(conf_key, 1, 3) IN ({','.join(['?'] * len(p3_set))}))")
-            sm_params.extend(p3_set)
-        if s3_set:
-            sm_clauses.append(f"(length(conf_key) >= 7 AND substr(conf_key, -3) IN ({','.join(['?'] * len(s3_set))}))")
-            sm_params.extend(s3_set)
-        rows = self.db.execute(
-            'SELECT id, stream, plate, conf_key, confidence, ts, has_photo, has_plate_photo, vehicle_type '
-            f"FROM sightings_meta WHERE ts >= ? AND ts <= ? AND ({' OR '.join(sm_clauses)}) ORDER BY ts, rowid",
-            sm_params
-        ).fetchall()
-
-        built = []
-        exact_buckets = collections.defaultdict(list)
-        p3_buckets = collections.defaultdict(list)
-        s3_buckets = collections.defaultdict(list)
-        for r in rows:
-            r_sid, stream, plate_raw, conf_raw, conf_score, ts_val, has_ph, has_pl, vtype = r
-            plate = str(plate_raw or '').upper()
-            conf_key = conf_raw or _normalize_conf_key(plate)
-            if not plate or not conf_key:
-                continue
-            if conf_key not in ck_set and not (len(conf_key) >= 7 and any(len(ck) >= 7 and _fast_confusable_1edit(conf_key, ck) for ck in ck_set)):
-                continue
-            ts = int(ts_val)
-            role = str(devices.get(stream, {}).get('role') or 'checkpoint').lower()
-            matched = None
-            to_auto_close = None
-            for v in reversed(exact_buckets.get(conf_key, ())):
-                ok, should_close = _can_match_visit_candidate(v, ts, stream, role, gap_ms, grace_ms, allow_1edit=False)
-                if should_close:
-                    to_auto_close = v
-                    break
-                if ok:
-                    matched = v
-                    break
-            if matched is None and to_auto_close is None and len(conf_key) >= 7:
-                pk, sk = conf_key[:3], conf_key[-3:]
-                cands = {}
-                for bucket in (p3_buckets.get(pk), s3_buckets.get(sk)):
-                    if not bucket:
-                        continue
-                    for v in bucket:
-                        if v['exit_confirmed'] or v['auto_closed']:
-                            continue
-                        if gap_ms > 0 and (ts - v['last_ts']) > gap_ms:
-                            continue
-                        cands[v['_idx']] = v
-                for _, v in sorted(cands.items(), key=lambda kv: kv[0], reverse=True):
-                    ok, should_close = _can_match_visit_candidate(v, ts, stream, role, gap_ms, grace_ms, allow_1edit=True)
-                    if should_close:
-                        if any(_fast_confusable_1edit(ck, conf_key) for ck in v['all_conf_set']):
-                            to_auto_close = v
-                            break
-                        continue
-                    if ok and any(_fast_confusable_1edit(ck, conf_key) for ck in v['all_conf_set']):
-                        matched = v
-                        break
-            if to_auto_close is not None:
-                to_auto_close['auto_closed'] = 1
-                matched = None
-            is_new = False
-            if matched is None:
-                is_new = True
-                matched = {
-                    '_idx': len(built),
-                    'plate': plate, 'conf_key': conf_key,
-                    'all_plates_set': set(), 'all_conf_set': set(),
-                    'p3': '', 's3': '', 'vehicle_type': normalize_vehicle_type(vtype),
-                    'entry_id': r_sid, 'entry_stream': stream, 'entry_ts': ts,
-                    'entry_has_photo': int(bool(has_ph)), 'entry_has_plate': int(bool(has_pl)),
-                    'entry_conf': float(conf_score or 0.0),
-                    'last_id': r_sid, 'last_stream': stream, 'last_role': role, 'last_ts': ts,
-                    'last_has_photo': int(bool(has_ph)), 'last_has_plate': int(bool(has_pl)),
-                    'last_conf': float(conf_score or 0.0),
-                    'exit_confirmed': 0, 'auto_closed': 0, 'has_checkpoint_cam': 0, 'reads_count': 0,
-                    'camera_streams_csv': '', 'camera_roles_csv': '', 'search_blob': '',
-                    'cameras': [], 'reads_meta': [],
-                    '_b_keys': set(), '_p3_keys': set(), '_s3_keys': set(),
-                }
-                built.append(matched)
-            _apply_sighting_to_visit_dict(
-                matched, r_sid, stream, role, plate, conf_key, conf_score, ts,
-                bool(has_ph), bool(has_pl), vtype, devices, gap_ms, is_new=is_new
-            )
-            for ck_item in (conf_key, matched['conf_key']):
-                if ck_item and ck_item not in matched['_b_keys']:
-                    matched['_b_keys'].add(ck_item)
-                    exact_buckets[ck_item].append(matched)
-                if len(ck_item) >= 7:
-                    pk_i, sk_i = ck_item[:3], ck_item[-3:]
-                    if pk_i not in matched['_p3_keys']:
-                        matched['_p3_keys'].add(pk_i)
-                        p3_buckets[pk_i].append(matched)
-                    if sk_i not in matched['_s3_keys']:
-                        matched['_s3_keys'].add(sk_i)
-                        s3_buckets[sk_i].append(matched)
-
-        insert_sql = '''
-            INSERT INTO visits(
-                plate, conf_key, all_plates, all_conf_plates, p3, s3, vehicle_type,
-                entry_id, entry_stream, entry_ts, entry_has_photo, entry_has_plate, entry_conf,
-                last_id, last_stream, last_role, last_ts, last_has_photo, last_has_plate, last_conf,
-                exit_confirmed, auto_closed, has_checkpoint_cam, reads_count,
-                camera_streams_csv, camera_roles_csv, search_blob, cameras_json, reads_meta_json
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        '''
-        if built:
-            self.db.executemany(insert_sql, [self._visit_insert_params(v) for v in built])
-
-    def _sync_visit_for_updated_sighting_locked(self, old_meta, sid, new_plate, new_conf, new_vtype):
-        """Sync visits in <2ms for an updated sighting without rebuilding hundreds of unrelated rows."""
-        old_stream, old_plate, old_ck, old_conf, row_ts, has_ph, has_pl, old_vt = old_meta
-        row_ts = int(row_ts)
-        old_ck = str(old_ck or _normalize_conf_key(old_plate)).upper()
-        eff_plate = str(new_plate or old_plate or '').upper()
-        new_ck = _normalize_conf_key(eff_plate) or old_ck
-        eff_vt = normalize_vehicle_type(new_vtype or old_vt)
-        eff_conf = float(new_conf if new_conf is not None else (old_conf or 0.70))
-        rules = self.rules()
-        devices = {d['stream']: d for d in self.devices()}
-        gap_ms = rules['visit_gap_min'] * 60000
-        grace_ms = rules['exit_grace_min'] * 60000
-
-        visit_cols = (
-            'visit_id, plate, conf_key, all_plates, all_conf_plates, p3, s3, vehicle_type, '
-            'entry_id, entry_stream, entry_ts, entry_has_photo, entry_has_plate, entry_conf, '
-            'last_id, last_stream, last_role, last_ts, last_has_photo, last_has_plate, last_conf, '
-            'exit_confirmed, auto_closed, has_checkpoint_cam, reads_count, '
-            'camera_streams_csv, camera_roles_csv, search_blob, cameras_json, reads_meta_json'
-        )
-        cands = []
-        if old_ck:
-            cands = self.db.execute(
-                f'SELECT {visit_cols} FROM visits WHERE conf_key=? AND last_ts>=? AND entry_ts<=? ORDER BY last_ts DESC LIMIT 12',
-                (old_ck, row_ts, row_ts)
-            ).fetchall()
-        if not cands:
-            cands = self.db.execute(
-                f'SELECT {visit_cols} FROM visits WHERE last_ts>=? AND entry_ts<=? ORDER BY last_ts DESC LIMIT 64',
-                (row_ts, row_ts)
-            ).fetchall()
-
-        target_v = None
-        fallback_v = None
-        for cr in cands:
-            vc = self._row_to_visit_state(cr)
-            cams = vc['cameras']
-            rmeta = vc['reads_meta']
-            has_sid = (
-                vc['entry_id'] == sid or vc['last_id'] == sid
-                or any(c.get('id') == sid or c.get('photo_id') == sid or c.get('plate_id') == sid for c in cams)
-                or any(len(rm) >= 4 and rm[3] == sid for rm in rmeta)
-            )
-            if has_sid:
-                target_v = vc
-                break
-            if fallback_v is None and old_ck in vc['all_conf_set'] and old_stream in {c.get('stream') for c in cams}:
-                fallback_v = vc
-        if target_v is None:
-            target_v = fallback_v
-
-        if target_v is not None:
-            same_key = (new_ck == old_ck)
-            can_inplace = same_key
-            if not can_inplace and len(target_v['reads_meta']) <= 1 and new_ck:
-                min_l = (row_ts - gap_ms) if gap_ms > 0 else 0
-                max_e = (row_ts + gap_ms) if gap_ms > 0 else (row_ts + 365 * 86400000)
-                has_sib = self.db.execute(
-                    'SELECT visit_id FROM visits WHERE visit_id!=? AND auto_closed=0 AND conf_key=? AND last_ts>=? AND entry_ts<=? LIMIT 1',
-                    (target_v['visit_id'], new_ck, min_l, max_e)
-                ).fetchone() is not None
-                if not has_sib and len(new_ck) >= 7:
-                    for col_idx, val_idx in (('p3', new_ck[:3]), ('s3', new_ck[-3:])):
-                        sib_rows = self.db.execute(
-                            f'SELECT visit_id, all_conf_plates FROM visits WHERE visit_id!=? AND exit_confirmed=0 AND auto_closed=0 AND {col_idx}=? AND last_ts>=? AND entry_ts<=?',
-                            (target_v['visit_id'], val_idx, min_l, max_e)
-                        ).fetchall()
-                        for sr in sib_rows:
-                            sr_aks = [ak for ak in str(sr[1] or '').split(',') if ak]
-                            if new_ck in sr_aks or any(len(ak) >= 7 and _fast_confusable_1edit(ak, new_ck) for ak in sr_aks):
-                                has_sib = True
-                                break
-                        if has_sib:
-                            break
-                can_inplace = not has_sib
-
-            if can_inplace:
-                rmeta = list(target_v['reads_meta'] or [])
-                repl_idx = None
-                for idx_r, rm in enumerate(rmeta):
-                    if len(rm) >= 4 and rm[3] == sid:
-                        repl_idx = idx_r
-                        break
-                if repl_idx is None:
-                    for idx_r, rm in enumerate(rmeta):
-                        if str(rm[0] or '').upper() == str(old_plate or '').upper():
-                            repl_idx = idx_r
-                            break
-                if repl_idx is None and len(rmeta) == 1:
-                    repl_idx = 0
-                new_rm_entry = [eff_plate, round(eff_conf, 3), eff_vt, sid]
-                if repl_idx is not None:
-                    rmeta[repl_idx] = new_rm_entry
-                else:
-                    rmeta.append(new_rm_entry)
-                target_v['reads_meta'] = rmeta
-                target_v['all_plates_set'] = {str(rm[0] or '').upper() for rm in rmeta if rm and rm[0]}
-                target_v['all_conf_set'] = {_normalize_conf_key(rm[0]) for rm in rmeta if rm and rm[0]} - {''}
-                pseudo_reads = [{'plate': rm[0], 'confidence': rm[1], 'vehicle_type': rm[2]} for rm in rmeta]
-                target_v['plate'] = _pick_journey_plate(pseudo_reads) or eff_plate
-                target_v['conf_key'] = _normalize_conf_key(target_v['plate']) or new_ck
-                target_v['p3'] = target_v['conf_key'][:3] if len(target_v['conf_key']) >= 7 else ''
-                target_v['s3'] = target_v['conf_key'][-3:] if len(target_v['conf_key']) >= 7 else ''
-                target_v['vehicle_type'] = _pick_journey_vtype(pseudo_reads) or eff_vt
-                if target_v['entry_id'] == sid:
-                    target_v['entry_conf'] = eff_conf
-                if target_v['last_id'] == sid:
-                    target_v['last_conf'] = eff_conf
-                for cam in target_v['cameras']:
-                    if cam.get('stream') == old_stream:
-                        cam['confidence'] = max(float(cam.get('confidence') or 0.0), eff_conf)
-                streams_ord = [c['stream'] for c in target_v['cameras']]
-                cam_names = []
-                for st in streams_ord:
-                    c_nm = str(devices.get(st, {}).get('name') or st).strip().upper()
-                    if c_nm:
-                        cam_names.append(c_nm)
-                raw_clean_set = {_CLEAN_PLATE_RE.sub('', p) for p in target_v['all_plates_set']}
-                blob_tokens = sorted(
-                    {t for t in (target_v['all_plates_set'] | raw_clean_set | target_v['all_conf_set'] | {s.upper() for s in streams_ord} | set(cam_names)) if t}
-                )
-                target_v['search_blob'] = ' '.join(blob_tokens)
-                self.db.execute('''
-                    UPDATE visits SET
-                        plate=?, conf_key=?, all_plates=?, all_conf_plates=?, p3=?, s3=?, vehicle_type=?,
-                        entry_conf=?, last_conf=?, search_blob=?, cameras_json=?, reads_meta_json=?
-                    WHERE visit_id=?
-                ''', (
-                    target_v['plate'], target_v['conf_key'],
-                    ','.join(sorted(target_v['all_plates_set'])), ','.join(sorted(target_v['all_conf_set'])),
-                    target_v['p3'], target_v['s3'], target_v['vehicle_type'],
-                    target_v['entry_conf'], target_v['last_conf'], target_v['search_blob'],
-                    json.dumps(target_v['cameras'], separators=(',', ':')),
-                    json.dumps(target_v['reads_meta'], separators=(',', ':')),
-                    target_v['visit_id'],
-                ))
-                return
-
-        seed_keys = {old_ck, new_ck}
-        if target_v is not None:
-            seed_keys.add(target_v['conf_key'])
-            seed_keys.update(target_v['all_conf_set'])
-        self._rebuild_visits_for_keys_locked(seed_keys, row_ts, gap_ms, grace_ms, devices)
-
     def update_sighting(self, sid, plate=None, vehicle_type=None, confidence=None):
         """Refine an already-saved sighting in place when multi-frame voting improves plate or type."""
         if not sid:
             return
         with self.lock:
             cols = set(self._sightings_cols or [r[1] for r in self.db.execute('PRAGMA table_info(sightings)').fetchall()])
-            old_meta = self.db.execute(
-                'SELECT stream, plate, conf_key, confidence, ts, has_photo, has_plate_photo, vehicle_type FROM sightings_meta WHERE id=?',
-                (sid,)
-            ).fetchone()
             updates, meta_updates, params, meta_params = [], [], [], []
             if plate:
                 p_up = plate.upper()
@@ -3798,17 +3434,17 @@ class Store:
                 meta_params.append(c_val)
             if not updates and not meta_updates:
                 return
+            row_ts = self.db.execute('SELECT ts FROM sightings_meta WHERE id=?', (sid,)).fetchone()
             if updates:
                 self.db.execute(f"UPDATE sightings SET {','.join(updates)} WHERE id=?", params + [sid])
             if meta_updates:
                 self.db.execute(f"UPDATE sightings_meta SET {','.join(meta_updates)} WHERE id=?", meta_params + [sid])
-            if old_meta is not None:
-                self._sync_visit_for_updated_sighting_locked(old_meta, sid, plate, confidence, vehicle_type)
-            else:
-                rules = self.rules()
-                self.rebuild_visits(since_ts=int(time.time() * 1000) - 60000 if rules['visit_gap_min'] > 0 else None)
             self.db.commit()
-            self._max_visit_last_ts = int(self.db.execute('SELECT COALESCE(MAX(last_ts), 0) FROM visits').fetchone()[0] or 0)
+            if row_ts is not None:
+                rules = self.rules()
+                self.rebuild_visits(since_ts=int(row_ts[0]) if rules['visit_gap_min'] > 0 else None)
+            else:
+                self.rebuild_visits()
         self._bump_version('sightings')
     def sightings(self, since=0, plate=None, limit=500, to_ts=None):
         query = 'SELECT id,stream,plate,confidence,ts,has_photo,has_plate_photo,vehicle_type FROM sightings_meta WHERE ts>=?'
@@ -4142,10 +3778,7 @@ class Store:
                     claimed = set(_merge_stream_csv(row[5] or row[1], row[1]).split(','))
                     in_same_stream = (stream in claimed) and (dt_row <= same_cam_win)
                     in_peer_gate = (stream not in claimed) and (normalize_gate_group(row[6]) == norm_grp) and (dt_row <= gate_dedup_ms)
-                    if (in_same_stream or in_peer_gate) and (
-                        are_plates_similar_vc(row[3], clean_plate, allow_single_edit=True)
-                        or (in_same_stream and dt_row <= 3000 and _are_plates_2edit_ocr_jitter(row[3], clean_plate))
-                    ):
+                    if (in_same_stream or in_peer_gate) and are_plates_similar_vc(row[3], clean_plate, allow_single_edit=True):
                         return self._claim_gate_row(row[:6], stream, vtype, clean_plate, conf_val, prefer_new_plate=True, photo=photo, plate_photo=plate_photo, ts_val=ts_val), True
 
             # Tier 2 & 3: Dynamic multi-camera 1-to-1 consumption within gate_dedup_ms for same (direction, gate_group)
@@ -5676,208 +5309,9 @@ class Engine:
         self.detector_error = None
         self._email_cooldowns = {}
         self._email_lock = threading.Lock()
-        self._db_q = queue.Queue(maxsize=256)
         threading.Thread(target=self.infer_loop, daemon=True).start()
-        threading.Thread(target=self._db_write_loop, daemon=True).start()
         threading.Thread(target=self.objects_loop, daemon=True).start()
         threading.Thread(target=self.alerts_sync_loop, daemon=True).start()
-    def flush_db(self):
-        """Block until all currently queued async DB operations finish."""
-        self._db_q.join()
-    def _db_write_loop(self):
-        """Execute queued SQLite writes sequentially off the GPU inference thread so inference never stalls."""
-        while True:
-            if getattr(self.store, '_closed', False):
-                return
-            try:
-                job = self._db_q.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            try:
-                if not getattr(self.store, '_closed', False):
-                    self._execute_db_job(job)
-            except Exception as exc:
-                if not getattr(self.store, '_closed', False):
-                    print(f"[DB writer note] {exc}", flush=True)
-            finally:
-                self._db_q.task_done()
-    def _execute_db_job(self, job):
-        stream = job['stream']
-        dev_cfg = job['dev_cfg']
-        dev_name = job['dev_name']
-        dev_gate_group = job['dev_gate_group']
-        dedup_gap_ms = job['dedup_gap_ms']
-        gate_dedup_ms = job['gate_dedup_ms']
-        rules_cfg = job['rules_cfg']
-
-        for sop in job['sighting_ops']:
-            kind = sop[0]
-            if kind == 'insert':
-                _, tid, sref, plate, conf, ts_ms, ph_b, pl_b, v_type = sop
-                if ph_b:
-                    sid = self.store.save_sighting(stream, plate, conf, ts_ms, ph_b, pl_b, v_type)
-                    sref[0] = sid
-                    self.stats['sightings'] += 1
-                    with self.lock:
-                        tr_cur = self.workers.get(stream, {}).get('tracks', {}).get(tid)
-                        if tr_cur:
-                            tr_cur['sighting_id'] = sid
-                            tr_cur['sighting_queued'] = False
-                            if pl_b:
-                                tr_cur['stand_best_plate_jpeg'] = pl_b
-                            tr_cur['best_photo_jpeg'] = None
-                            tr_cur['best_plate_jpeg'] = None
-                else:
-                    with self.lock:
-                        tr_cur = self.workers.get(stream, {}).get('tracks', {}).get(tid)
-                        if tr_cur:
-                            tr_cur['sighting_queued'] = False
-            elif kind == 'update':
-                _, tid, sid_or_ref, plate, v_type, conf = sop
-                sid = sid_or_ref[0] if isinstance(sid_or_ref, list) else sid_or_ref
-                if sid:
-                    self.store.update_sighting(sid, plate=plate, vehicle_type=v_type, confidence=conf)
-            elif kind == 'insert_orphan':
-                _, plate, conf, ts_ms, ph_b, pl_b, v_type = sop
-                if ph_b:
-                    self.store.save_sighting(stream, plate, conf, ts_ms, ph_b, pl_b, v_type)
-                    self.stats['sightings'] += 1
-
-        for op in job['track_db_ops']:
-            kind = op[0]
-            if kind == 'insert':
-                _, tid, vref, direction, v_type, plate, conf, first_ts, coactive, ph_b, pl_b = op
-                row_id, _ = self.store.record_vehicle_count(
-                    stream, direction, v_type, plate, tid, conf, first_ts,
-                    dedup_gap_ms=dedup_gap_ms, gate_group=dev_gate_group, gate_dedup_ms=gate_dedup_ms,
-                    coactive_plates=coactive, photo=ph_b, plate_photo=pl_b
-                )
-                vref[0] = row_id
-                with self.lock:
-                    tr_cur = self.workers.get(stream, {}).get('tracks', {}).get(tid)
-                    if tr_cur:
-                        tr_cur['db_id'] = row_id
-            elif kind == 'update':
-                _, tid, rid_or_ref, v_type, plate, conf, coactive, ph_b, pl_b = op
-                row_id = rid_or_ref[0] if isinstance(rid_or_ref, list) else rid_or_ref
-                if row_id:
-                    new_id = self.store.update_vehicle_count(
-                        row_id, v_type, plate, dedup_gap_ms=dedup_gap_ms, gate_dedup_ms=gate_dedup_ms,
-                        confidence=conf, coactive_plates=coactive, photo=ph_b, plate_photo=pl_b
-                    )
-                    if isinstance(rid_or_ref, list):
-                        rid_or_ref[0] = new_id
-                    if new_id != row_id:
-                        with self.lock:
-                            tr_cur = self.workers.get(stream, {}).get('tracks', {}).get(tid)
-                            if tr_cur:
-                                tr_cur['db_id'] = new_id
-            elif kind == 'photo_upgrade':
-                _, tid, rid_or_ref, first_ts, ph_b, pl_b = op
-                row_id = rid_or_ref[0] if isinstance(rid_or_ref, list) else rid_or_ref
-                if row_id and ph_b:
-                    self.store.save_vehicle_count_photo(row_id, first_ts, ph_b, pl_b)
-
-        for sop_st in job['standing_ops']:
-            if sop_st[0] == 'clear':
-                _, skey, end_ms = sop_st
-                self.store.resolve_vehicle_alert(track_key=skey, alert_type='standing', status='cleared', ended_at=end_ms)
-            elif sop_st[0] == 'upsert':
-                _, tid_s, skey, plate_s, vtype_s, el_min, lim_min, st_ms, u_ms, ph_b, pl_b = sop_st
-                cap_mode = 'plate_and_car' if (plate_s or pl_b) else 'car_only'
-                ar = self.store.upsert_vehicle_alert(
-                    alert_type='standing',
-                    stream=stream,
-                    camera_name=dev_cfg.get('name', stream),
-                    plate=plate_s,
-                    vehicle_type=vtype_s,
-                    track_key=skey,
-                    status='active',
-                    measured_val=el_min,
-                    limit_val=lim_min,
-                    peak_val=el_min,
-                    started_at=st_ms,
-                    triggered_at=st_ms + int(lim_min * 60000),
-                    updated_at=u_ms,
-                    details={
-                        'zone': dev_cfg.get('standing_zone') or 'full_frame',
-                        'track_id': tid_s,
-                        'capture_mode': cap_mode,
-                    },
-                    photo=ph_b,
-                    plate_photo=pl_b,
-                )
-                if ar.get('is_new'):
-                    self._dispatch_violation_email_async(ar, dev_cfg, rules_cfg)
-
-        for zop in job['zone_ops']:
-            if zop[0] == 'clear':
-                _, zkey, end_ms = zop
-                self.store.resolve_vehicle_alert(track_key=zkey, alert_type='zone_violation', status='cleared', ended_at=end_ms)
-            elif zop[0] == 'upsert':
-                _, tid_z, zkey, plate_z, vtype_z, zcfg, el_min_z, el_sec_z, st_ms_z, u_ms_z, ph_b, pl_b = zop
-                cap_mode = 'plate_and_car' if (plate_z or pl_b) else 'car_only'
-                grace_s = int(zcfg.get('grace_sec', 15) or 15)
-                ar_z = self.store.upsert_vehicle_alert(
-                    alert_type='zone_violation',
-                    stream=stream,
-                    camera_name=dev_cfg.get('name', stream),
-                    plate=plate_z,
-                    vehicle_type=vtype_z,
-                    track_key=zkey,
-                    status='active',
-                    measured_val=el_min_z,
-                    limit_val=float(grace_s),
-                    peak_val=el_sec_z,
-                    started_at=st_ms_z,
-                    triggered_at=st_ms_z + grace_s * 1000,
-                    updated_at=u_ms_z,
-                    details={
-                        'zone_id': zcfg['id'],
-                        'zone_name': zcfg['name'],
-                        'allowed_types': list(zcfg['allowed_types']),
-                        'detected_type': vtype_z,
-                        'grace_sec': grace_s,
-                        'elapsed_sec': el_sec_z,
-                        'rect': list(zcfg['rect']),
-                        'email_to': zcfg.get('email_to', ''),
-                        'track_id': tid_z,
-                        'capture_mode': cap_mode,
-                    },
-                    photo=ph_b,
-                    plate_photo=pl_b,
-                )
-                if ar_z.get('is_new'):
-                    self._dispatch_violation_email_async(ar_z, dev_cfg, rules_cfg)
-
-        crowd_op = job['crowd_op']
-        if crowd_op:
-            op_kind = crowd_op[0]
-            if op_kind == 'insert':
-                _, cref, cnt, thr, dur_s, bd, ts_ms, snap_b = crowd_op
-                eid = self.store.save_overcrowding_event(
-                    stream, dev_name, cnt, thr, dur_s, bd, ts_ms, snapshot=snap_b
-                )
-                cref[0] = eid
-                with self.lock:
-                    if stream in self.workers:
-                        self.workers[stream]['crowd_state']['event_id'] = eid
-            elif op_kind == 'update':
-                _, eid_or_ref, cnt, peak_c, dur_s, bd, snap_b = crowd_op
-                eid = eid_or_ref[0] if isinstance(eid_or_ref, list) else eid_or_ref
-                if eid:
-                    self.store.update_overcrowding_event(
-                        eid, vehicle_count=cnt, peak_count=peak_c, duration_sec=dur_s,
-                        breakdown=bd, snapshot=snap_b
-                    )
-            elif op_kind == 'resolve':
-                _, eid_or_ref, cnt, peak_c, dur_s, bd, res_ms = crowd_op
-                eid = eid_or_ref[0] if isinstance(eid_or_ref, list) else eid_or_ref
-                if eid:
-                    self.store.update_overcrowding_event(
-                        eid, vehicle_count=cnt, peak_count=peak_c, duration_sec=dur_s,
-                        breakdown=bd, resolved_ts=res_ms, status='resolved'
-                    )
     def ensure_detector(self):
         if self.detector is None and self.detector_error is None:
             try:
@@ -6022,7 +5456,6 @@ class Engine:
             self._finalize_worker_crowd(w)
     def capture(self, stream, my_gen):
         fps_history = collections.deque(maxlen=30)
-        reconnect_backoff = 1.0
         while True:
             with self.lock:
                 w = self.workers.get(stream)
@@ -6048,13 +5481,12 @@ class Engine:
                         w_err = self.workers[stream]
                         w_err['jpeg'] = None
                         w_err['meta']['fps'] = 0
-                        w_err['meta']['error'] = f'Camera connection unavailable; auto-retry in {int(reconnect_backoff)}s'
+                        w_err['meta']['error'] = 'Camera connection unavailable; auto-retry in 15s'
                 if w_err and w_err.get('stream_cond'):
                     with w_err['stream_cond']:
                         w_err['stream_cond'].notify_all()
                 cap.release()
-                time.sleep(reconnect_backoff)
-                reconnect_backoff = min(15.0, reconnect_backoff * 2.0)
+                time.sleep(15)
                 continue
             try:
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -6086,7 +5518,6 @@ class Engine:
             standing_enabled = False
             reserved_zones_list = []
             anpr_enabled = True
-            fast_read_streak = 0
 
             while True:
                 t_frame_start = time.monotonic()
@@ -6099,18 +5530,17 @@ class Engine:
                 if is_file:
                     ok, frame = cap.read()
                 else:
-                    t_r0 = time.monotonic()
-                    ok, frame = cap.read()
-                    if ok and (time.monotonic() - t_r0) < 0.0012:
-                        fast_read_streak += 1
-                        if fast_read_streak >= 4:
-                            # Mild 1-packet catch-up only when kernel socket buffer actually accumulated frames
-                            fast_read_streak = 0
-                            ok2, frame2 = cap.read()
-                            if ok2 and frame2 is not None:
-                                frame = frame2
+                    ok = cap.grab()
+                    if ok:
+                        for _ in range(4):
+                            tg0 = time.monotonic()
+                            if not cap.grab():
+                                break
+                            if (time.monotonic() - tg0) >= 0.004:
+                                break
+                        ok, frame = cap.retrieve()
                     else:
-                        fast_read_streak = 0
+                        frame = None
 
                 if not ok or frame is None:
                     if is_file and playlist:
@@ -6123,27 +5553,24 @@ class Engine:
                         time.sleep(0.02)
                         continue
                     consecutive_fails += 1
-                    if consecutive_fails > 40:
+                    if consecutive_fails > 10:
                         w_err = None
                         with self.lock:
                             if stream in self.workers and self.workers[stream].get('gen') == my_gen:
                                 w_err = self.workers[stream]
                                 w_err['jpeg'] = None
-                                w_err['active_boxes'] = ([], [])
                                 w_err['meta']['fps'] = 0
-                                w_err['meta']['error'] = f'Camera connection unavailable; auto-retry in {int(reconnect_backoff)}s'
+                                w_err['meta']['error'] = 'Camera connection unavailable; auto-retry in 15s'
                         if w_err and w_err.get('stream_cond'):
                             with w_err['stream_cond']:
                                 w_err['stream_cond'].notify_all()
                         cap.release()
-                        time.sleep(reconnect_backoff)
-                        reconnect_backoff = min(10.0, reconnect_backoff * 2.0)
+                        time.sleep(15)
                         break
-                    time.sleep(0.04)
+                    time.sleep(0.05)
                     continue
 
                 consecutive_fails = 0
-                reconnect_backoff = 1.0
                 now = time.monotonic()
 
                 # Refresh per-camera monitoring config whenever meta/rules bump
@@ -6439,8 +5866,6 @@ class Engine:
         pos_votes = tr.setdefault('plate_pos_votes', {})
         votes[plate] = votes.get(plate, 0.0) + q
         counts[plate] = counts.get(plate, 0) + 1
-        tr['last_plate_read'] = plate
-        tr['last_plate_read_mono'] = now_mono
         slots = pos_votes.setdefault(len(plate), [collections.defaultdict(float) for _ in range(len(plate))])
         for i, ch in enumerate(plate):
             slots[i][ch] += q
@@ -6482,21 +5907,15 @@ class Engine:
         pb = best_det.get('bbox') or [0, 0, 0, 0]
         pw = pb[2] if len(pb) >= 3 else 0
 
-        is_strict = bool(STRICT_RE.match(consensus.lower()))
-        confirmed = (
-            (cluster_cnt >= 2)
-            or (is_strict and best_ocr >= 0.78 and pw >= 42)
-            or (is_strict and best_ocr >= 0.85 and pw >= 34)
-        )
+        confirmed = (cluster_cnt >= 2) or (best_ocr >= 0.85 and pw >= 70 and bool(STRICT_RE.match(consensus.lower())))
         locked = confirmed and (cluster_cnt >= 3 or (cluster_cnt >= 2 and best_ocr >= 0.88)) and (cluster_w >= max(0.45, unrelated_w * 1.5))
 
         cur_plate = tr.get('plate')
         if cur_plate and tr.get('plate_locked'):
             cur_w = sum(w for k, w in votes.items() if are_plates_similar_vc(k, cur_plate, allow_single_edit=True))
-            if not are_plates_similar_vc(consensus, cur_plate, allow_single_edit=True):
-                if counts.get(consensus, 0) < 2 and cluster_w <= cur_w * 1.35:
-                    consensus = cur_plate
-            elif cluster_w <= votes.get(cur_plate, 0.0) * 1.20:
+            if not are_plates_similar_vc(consensus, cur_plate, allow_single_edit=True) and cluster_w <= cur_w * 1.35:
+                consensus = cur_plate
+            elif are_plates_similar_vc(consensus, cur_plate, allow_single_edit=True) and cluster_w <= votes.get(cur_plate, 0.0) * 1.20:
                 if counts.get(cur_plate, 0) >= 2:
                     consensus = cur_plate
 
@@ -6572,11 +5991,8 @@ class Engine:
         tracks = worker.setdefault('tracks', {})
         retired = worker.setdefault('retired_tracks', {})
 
-        # Retire exited/unseen tracks promptly (1.4s if edge-exiting, 2.5s otherwise) so departed cars cannot hijack next car
-        for tid in [
-            k for k, tr in tracks.items()
-            if (now_mono - tr['last_mono']) > (1.4 if tr.get('last_edge_clipped') else 2.5)
-        ]:
+        # Retire tracks unseen > 8.0s into a 12.0s stitching buffer; purge stale retired tracks
+        for tid in [k for k, tr in tracks.items() if now_mono - tr['last_mono'] > 8.0]:
             retired[tid] = tracks.pop(tid)
         for tid in [k for k, tr in retired.items() if now_mono - tr['last_mono'] > 12.0]:
             retired.pop(tid, None)
@@ -6590,33 +6006,21 @@ class Engine:
             dt = max(0.0, min(2.0, now_mono - tr['last_mono']))
             vx, vy = tr.get('vel', (0.0, 0.0))
             tx1, ty1, tx2, ty2 = tr['bbox']
-            th = max(1.0, float(ty2 - ty1))
             dx_p, dy_p = vx * dt, vy * dt
             pred_bbox = [tx1 + dx_p, ty1 + dy_p, tx2 + dx_p, ty2 + dy_p]
             pred_cx, pred_cy = tr['center'][0] + dx_p, tr['center'][1] + dy_p
             tdiag = float(np.hypot(tx2 - tx1, ty2 - ty1))
             t_area = max(1.0, (tx2 - tx1) * (ty2 - ty1))
-            is_plated_tr = bool(tr.get('plate_confirmed') and tr.get('plate'))
             for di, dv in enumerate(valid_vehicles):
                 iou = max(self._bbox_iou(tr['bbox'], dv['bbox']), self._bbox_iou(pred_bbox, dv['bbox']))
                 area_ratio = dv['area'] / t_area
                 if (area_ratio < 0.30 or area_ratio > 3.3) and iou < 0.40:
                     continue
-                if is_plated_tr and not dv.get('matched_dets'):
-                    # Prevent an exiting plated car from snapping backward onto the following unplated car in queue
-                    if vy > 30.0 and dv['center'][1] < (tr['center'][1] - 0.18 * th) and iou < 0.45:
-                        continue
-                    if vy < -30.0 and dv['center'][1] > (tr['center'][1] + 0.18 * th) and iou < 0.45:
-                        continue
                 dist_raw = float(np.hypot(tr['center'][0] - dv['center'][0], tr['center'][1] - dv['center'][1]))
                 dist_pred = float(np.hypot(pred_cx - dv['center'][0], pred_cy - dv['center'][1]))
                 dist = min(dist_raw, dist_pred)
                 max_diag = max(tdiag, dv['diag'], 1.0)
-                if is_plated_tr and tr.get('misses', 0) >= 1 and not dv.get('matched_dets'):
-                    allowed = (iou >= 0.32 or dist <= 0.35 * max_diag)
-                else:
-                    allowed = (iou >= 0.20 or dist <= 0.55 * max_diag)
-                if allowed:
+                if iou >= 0.20 or dist <= 0.55 * max_diag:
                     type_pen = 0.0 if Store._are_vtypes_compatible(tr.get('resolved_type', dv['vtype']), dv['vtype']) else 0.15
                     score = iou + max(0.0, 1.0 - dist / max_diag) * 0.45 - type_pen
                     pairs.append((score, tid, di))
@@ -6625,10 +6029,6 @@ class Engine:
         matched_tids, matched_didx = set(), set()
         for _, tid, di in pairs:
             if tid in matched_tids or di in matched_didx:
-                continue
-            # Never let a plated track swallow a different clearly-read plate (next car in queue)
-            bbox_iou = self._bbox_iou(tracks[tid]['bbox'], valid_vehicles[di]['bbox'])
-            if self._plate_conflict(tracks[tid], valid_vehicles[di], bbox_iou=bbox_iou):
                 continue
             matched_tids.add(tid)
             matched_didx.add(di)
@@ -6749,13 +6149,13 @@ class Engine:
                     tr['hits'] >= 3
                     or (tr['hits'] >= 2 and not tr.get('last_edge_clipped', False) and avg_score >= min_2hit_avg)
                     or (tr['hits'] >= 2 and (tr.get('plate_confirmed') or tr['best_score'] >= 0.55))
-                    or (bool(tr.get('amb_verified')) and tr['hits'] >= 1 and tr.get('resolved_type') == 'ambulance' and (int(tr.get('amb_cls_evals', 0)) == 0 or float(tr.get('amb_cls_max', 0.0)) >= 0.96))
+                    or (bool(tr.get('amb_verified')) and tr['hits'] >= 1 and tr.get('resolved_type') == 'ambulance' and (int(tr.get('amb_cls_evals', 0)) == 0 or float(tr.get('amb_cls_max', 0.0)) >= 0.88))
                 )
                 if not is_confirmed:
                     continue
                 tr['type_confirmed'] = True
                 v_type = self._resolve_track_type_from_track(tr)
-                coactive = tuple(p for other_tid, p in visible_plates_by_tid.items() if other_tid != tid and p != tr.get('plate'))
+                coactive = tuple(p for other_tid, p in visible_plates_by_tid.items() if other_tid != tid)
                 want_amb_photo = False
                 vbox_snap, pbox_snap, cur_q = None, None, 0.0
                 if v_type == 'ambulance' and tr.get('misses', 0) == 0:
@@ -6773,15 +6173,13 @@ class Engine:
                     tr['counted'] = True
                     tr['saved_type'] = v_type
                     tr['saved_plate'] = tr['plate']
-                    tr['vc_ref'] = [None]
                     if want_amb_photo:
                         tr['vc_photo_saved'] = True
                         tr['vc_photo_q'] = cur_q
                         db_ops.append(('insert', tid, direction, v_type, tr['plate'], tr['best_score'], tr['first_ts'], coactive, vbox_snap, pbox_snap))
                     else:
                         db_ops.append(('insert', tid, direction, v_type, tr['plate'], tr['best_score'], tr['first_ts'], coactive))
-                elif (tr.get('db_id') or tr.get('vc_ref')) and (v_type != tr['saved_type'] or (tr['plate'] and tr['plate'] != tr['saved_plate'])):
-                    rid_ref = tr.get('db_id') or tr.get('vc_ref')
+                elif tr['db_id'] and (v_type != tr['saved_type'] or (tr['plate'] and tr['plate'] != tr['saved_plate'])):
                     tr['saved_type'] = v_type
                     if tr['plate']:
                         tr['saved_plate'] = tr['plate']
@@ -6790,15 +6188,15 @@ class Engine:
                             tr['vc_photo_upgrades'] = int(tr.get('vc_photo_upgrades', 0)) + 1
                         tr['vc_photo_saved'] = True
                         tr['vc_photo_q'] = cur_q
-                        db_ops.append(('update', tid, rid_ref, v_type, tr['plate'], tr['best_score'], coactive, vbox_snap, pbox_snap))
+                        db_ops.append(('update', tid, tr['db_id'], v_type, tr['plate'], tr['best_score'], coactive, vbox_snap, pbox_snap))
                     else:
-                        db_ops.append(('update', tid, rid_ref, v_type, tr['plate'], tr['best_score'], coactive))
-                elif want_amb_photo and (tr.get('db_id') or tr.get('vc_ref')):
+                        db_ops.append(('update', tid, tr['db_id'], v_type, tr['plate'], tr['best_score'], coactive))
+                elif want_amb_photo and tr.get('db_id'):
                     if tr.get('vc_photo_saved'):
                         tr['vc_photo_upgrades'] = int(tr.get('vc_photo_upgrades', 0)) + 1
                     tr['vc_photo_saved'] = True
                     tr['vc_photo_q'] = cur_q
-                    db_ops.append(('photo_upgrade', tid, tr.get('db_id') or tr.get('vc_ref'), tr['first_ts'], vbox_snap, pbox_snap))
+                    db_ops.append(('photo_upgrade', tid, tr['db_id'], tr['first_ts'], vbox_snap, pbox_snap))
         else:
             # Remaining cameras (or gate cameras with count_enabled=False): update live-only session counts without DB writes
             sess = live['session']
@@ -6841,12 +6239,11 @@ class Engine:
 
         if not crowd_enabled:
             op = None
-            eid_ref = st.get('event_id') or st.get('crowd_ref')
-            if st['active'] and eid_ref:
+            if st['active'] and st.get('event_id'):
                 dur_s = max(0.0, (now_ms - st.get('started_ms', now_ms)) / 1000.0)
-                op = ('resolve', eid_ref, total, st['peak_count'], dur_s, breakdown, now_ms)
+                op = ('resolve', st['event_id'], total, st['peak_count'], dur_s, breakdown, now_ms)
             st.update(active=False, over_hits=0, under_hits=0, over_start_mono=None,
-                      started_ms=0, last_db_sync_ms=0, event_id=None, crowd_ref=None, peak_count=0, last_count=0)
+                      started_ms=0, last_db_sync_ms=0, event_id=None, peak_count=0, last_count=0)
             worker['crowd_alert'] = None
             return op, False
 
@@ -6871,7 +6268,6 @@ class Engine:
                     st['last_db_sync_ms'] = now_ms
                     st['peak_count'] = total
                     st['last_count'] = total
-                    st['crowd_ref'] = [None]
                     worker['crowd_alert'] = {'count': total, 'threshold': max_vehicles}
                     return ('insert', total, max_vehicles, elapsed_s, breakdown, now_ms), True
 
@@ -6879,12 +6275,11 @@ class Engine:
                 if new_peak:
                     st['peak_count'] = total
                 worker['crowd_alert'] = {'count': total, 'threshold': max_vehicles}
-                eid_ref = st.get('event_id') or st.get('crowd_ref')
-                if eid_ref and (new_peak or (total != st['last_count'] and (now_ms - st['last_db_sync_ms']) >= 3000)):
+                if st.get('event_id') and (new_peak or (total != st['last_count'] and (now_ms - st['last_db_sync_ms']) >= 3000)):
                     st['last_count'] = total
                     st['last_db_sync_ms'] = now_ms
                     dur_s = max(elapsed_s, (now_ms - st.get('started_ms', now_ms)) / 1000.0)
-                    return ('update', eid_ref, total, st['peak_count'], dur_s, breakdown, new_peak), True
+                    return ('update', st['event_id'], total, st['peak_count'], dur_s, breakdown, new_peak), True
                 return None, True
         else:
             st['under_hits'] += 1
@@ -6894,11 +6289,10 @@ class Engine:
                 if (below_band and st['under_hits'] >= 3) or st['under_hits'] >= 4:
                     dur_s = max(0.0, (now_ms - st.get('started_ms', now_ms)) / 1000.0)
                     op = None
-                    eid_ref = st.get('event_id') or st.get('crowd_ref')
-                    if eid_ref:
-                        op = ('resolve', eid_ref, total, st['peak_count'], dur_s, breakdown, now_ms)
+                    if st.get('event_id'):
+                        op = ('resolve', st['event_id'], total, st['peak_count'], dur_s, breakdown, now_ms)
                     st.update(active=False, over_hits=0, under_hits=0, over_start_mono=None,
-                              started_ms=0, last_db_sync_ms=0, event_id=None, crowd_ref=None, peak_count=0, last_count=0)
+                              started_ms=0, last_db_sync_ms=0, event_id=None, peak_count=0, last_count=0)
                     worker['crowd_alert'] = None
                     return op, False
                 worker['crowd_alert'] = {'count': total, 'threshold': max_vehicles}
@@ -6912,27 +6306,6 @@ class Engine:
 
         worker['crowd_alert'] = None
         return None, False
-
-    @staticmethod
-    def _plate_conflict(tr, dv, bbox_iou=0.0):
-        """True when detection carries a readable plate that differs from the track's plate (different vehicle)."""
-        t_plate = tr.get('plate') or tr.get('best_plate_candidate')
-        if not t_plate:
-            return False
-        strong = []
-        for d in dv.get('matched_dets', ()):
-            p = str(d.get('plate') or '').upper()
-            if not p:
-                continue
-            if are_plates_similar_vc(p, t_plate, allow_single_edit=True):
-                return False
-            # Same stationary/overlapping vehicle box (>=0.55 IoU) with <=2-char long-plate OCR flicker stays same track
-            if bbox_iou >= 0.55 and _are_plates_2edit_ocr_jitter(p, t_plate):
-                return False
-            ocr_c = float(d.get('ocr_conf', 0.0))
-            if (ocr_c >= 0.65 and len(p) >= 8) or (ocr_c >= 0.72 and STRICT_RE.match(p.lower())):
-                strong.append(p)
-        return bool(strong)
 
     def _apply_det_to_track(self, tr, dv, fh, fw, now_mono):
         dt = now_mono - tr['last_mono']
@@ -6969,11 +6342,7 @@ class Engine:
                     if rank > best_rank:
                         best_rank, best_tid = rank, tid
                     continue
-            if self._plate_conflict(rtr, dv):
-                continue
-            # Locked-plate tracks only resurrect by position for a very brief occlusion gap (1.2s) so next car never inherits old plate
-            pos_win = 1.2 if (rtr.get('plate_confirmed') and not dv_plates) else 5.0
-            if dt <= pos_win and Store._are_vtypes_compatible(rtr.get('resolved_type', dv['vtype']), dv['vtype']):
+            if dt <= 5.0 and Store._are_vtypes_compatible(rtr.get('resolved_type', dv['vtype']), dv['vtype']):
                 rx1, ry1, rx2, ry2 = rtr['bbox']
                 r_area = max(1.0, (rx2 - rx1) * (ry2 - ry1))
                 ratio = dv['area'] / r_area
@@ -7682,8 +7051,6 @@ class Engine:
         """Periodically sync active multi-day long-stay alerts automatically across all cameras."""
         time.sleep(25.0)
         while True:
-            if getattr(self.store, '_closed', False):
-                return
             try:
                 cur_store = self.store
                 if cur_store is not None:
@@ -7697,11 +7064,10 @@ class Engine:
                                 "FROM vehicle_alerts WHERE alert_type='long_stay' AND status='active' AND track_key!=''"
                             ).fetchall()
                         }
-                    res_breach = build_long_stay_vehicles(cur_store, lookback_days=30, status_filter='on_site', limit=20000, sort_by='recent_breach')
-                    all_ls_items = res_breach.get('items', [])
-                    top_dwell = sorted(all_ls_items, key=lambda x: -float(x.get('dwell_ms') or 0))[:100]
+                    res_breach = build_long_stay_vehicles(cur_store, lookback_days=30, status_filter='on_site', limit=100, sort_by='recent_breach')
+                    res_dwell = build_long_stay_vehicles(cur_store, lookback_days=30, status_filter='on_site', limit=100, sort_by='dwell')
                     sync_items = {}
-                    for it_ls in (all_ls_items[:100] + top_dwell):
+                    for it_ls in (res_breach.get('items', []) + res_dwell.get('items', [])):
                         if it_ls['track_key'] not in sync_items:
                             sync_items[it_ls['track_key']] = it_ls
                     now_sync_ms = int(time.time() * 1000)
@@ -7745,12 +7111,10 @@ class Engine:
         last_frame = {}
         last_infer_time = {}
         while True:
-            if getattr(self.store, '_closed', False):
-                return
             now = time.monotonic()
             dev_map = {d['stream']: d for d in self.store.devices()}
             with self.lock:
-                items = [(stream, w.get('latest'), w) for stream, w in self.workers.items()]
+                items = [(stream, w['latest'], w) for stream, w in self.workers.items()]
             # Skip inference only when ANPR and all vehicle monitoring features are disabled (live-only cameras)
             def _needs_veh_scan(dc):
                 return bool(
@@ -7775,7 +7139,6 @@ class Engine:
             crowd_max_vehicles = int(rules_cfg.get('crowd_max_vehicles', 5))
             crowd_min_seconds = int(rules_cfg.get('crowd_min_seconds', 0))
             for stream, (original, captured), worker in items:
-                t_it0 = time.monotonic()
                 last_frame[stream] = captured
                 last_infer_time[stream] = time.monotonic()
                 detector = self.ensure_detector()
@@ -7789,13 +7152,9 @@ class Engine:
                     dev_crowd = bool(dev_cfg.get('crowd_detection', False))
                     dev_name = dev_cfg.get('name', stream)
                     with self.lock:
-                        now_skip = time.monotonic()
-                        # Skip OCR only for locked tracks whose SAME plate was re-read within the last 1.2s (alternate scans)
                         skip_bboxes = [
                             tr['bbox'] for tr in worker.get('tracks', {}).values()
-                            if tr.get('plate_locked') and tr.get('misses', 0) == 0 and (tr.get('hits', 0) % 2 == 1)
-                            and (now_skip - tr.get('last_plate_read_mono', -1e9)) <= 1.2
-                            and are_plates_similar_vc(tr.get('last_plate_read') or '', tr.get('plate') or '', allow_single_edit=True)
+                            if tr.get('plate_locked') and tr.get('misses', 0) == 0 and (tr.get('hits', 0) % 5 != 0)
                         ] if dev_anpr else None
                     with self.model_lock:
                         scan_start = time.monotonic()
@@ -7829,11 +7188,6 @@ class Engine:
                         )
                         in_frame = (worker.get('live_counts') or {}).get('in_frame') or Store._empty_vtype_bucket()
                         tracks = worker.get('tracks', {})
-                        vc_refs = {
-                            op[1]: tracks[op[1]].get('vc_ref')
-                            for op in track_db_ops
-                            if op[0] == 'insert' and op[1] in tracks
-                        }
                         standing_ops = self._update_standing_alerts(
                             worker, stream, dev_cfg, tracks, frame.shape, now, now_ms, rules_cfg
                         )
@@ -7843,7 +7197,6 @@ class Engine:
                         crowd_op, crowd_active = self._evaluate_overcrowding(
                             worker, in_frame, dev_crowd, crowd_max_vehicles, crowd_min_seconds, now, now_ms
                         )
-                        crowd_ref = (worker.get('crowd_state') or {}).get('crowd_ref') if (crowd_op and crowd_op[0] == 'insert') else None
                         visible_plates = {
                             tid: tr['plate'] for tid, tr in tracks.items()
                             if tr.get('plate') and tr.get('misses', 0) == 0
@@ -7851,11 +7204,11 @@ class Engine:
                         fresh_plate_tids = {det['_tid'] for det in detections if '_tid' in det}
 
                         for tid, tr in tracks.items():
-                            if dev_anpr and tr.get('best_crop_stale') and tr.get('best_plate_det') and not tr.get('sighting_id') and not tr.get('sighting_queued'):
+                            if dev_anpr and tr.get('best_crop_stale') and tr.get('best_plate_det') and not tr.get('sighting_id'):
                                 stale_crops.append((tid, tr['bbox'], tr['best_plate_det']['bbox']))
                                 tr['best_crop_stale'] = False
-                            visible_hud = (tr['misses'] == 0)
-                            if visible_hud and (tr['hits'] >= 2 or tr['best_score'] >= 0.42 or bool(tr.get('plate_confirmed'))):
+                            visible_hud = (tr['misses'] == 0) or (tr['misses'] == 1 and tr['hits'] >= 3 and not tr.get('last_edge_clipped', False))
+                            if visible_hud and (tr['hits'] >= 2 or tr['best_score'] >= 0.42):
                                 pdet_tr = tr.get('best_plate_det') or {}
                                 hud_vehicles.append({
                                     'tid': tid,
@@ -7869,30 +7222,26 @@ class Engine:
                                     'standing_exceeded': bool(tr.get('standing_exceeded')),
                                     'rz_violations': list(tr.get('rz_violations') or ()),
                                 })
-                                if (dev_anpr and tid not in fresh_plate_tids and tr.get('plate_locked') and tr.get('plate')
-                                        and tr.get('best_plate_offset') is not None
-                                        and (now - tr.get('last_plate_read_mono', -1e9)) <= 1.2):
-                                    tx1, ty1, tx2, ty2 = tr['bbox']
+                                if dev_anpr and tid not in fresh_plate_tids and tr.get('plate_locked') and tr.get('plate') and tr.get('best_plate_offset') is not None:
+                                    tx1, ty1 = tr['bbox'][0], tr['bbox'][1]
                                     quad = tr['best_plate_offset'] + np.array([tx1, ty1], dtype=np.float64)
                                     xb, yb, wb, hb = cv2.boundingRect(quad.astype(np.int32))
-                                    if xb >= (tx1 - 12) and yb >= (ty1 - 12) and (xb + wb) <= (tx2 + 12) and (yb + hb) <= (ty2 + 12):
-                                        hud_detections.append({
-                                            'plate': tr['plate'],
-                                            'quad': quad,
-                                            'bbox': [xb, yb, wb, hb]
-                                        })
+                                    hud_detections.append({
+                                        'plate': tr['plate'],
+                                        'quad': quad,
+                                        'bbox': [xb, yb, wb, hb]
+                                    })
 
                             if dev_anpr and tr.get('plate_confirmed') and tr.get('plate') and tr['misses'] == 0:
                                 plate = tr['plate']
                                 v_type = tr.get('resolved_type', 'car')
-                                coactive = {p for o_tid, p in visible_plates.items() if o_tid != tid and p != plate}
+                                coactive = {p for o_tid, p in visible_plates.items() if o_tid != tid}
                                 best_det = tr.get('best_plate_det') or {}
                                 det_score = float(best_det.get('score', tr['best_score']))
-                                best_ocr_s = float(best_det.get('ocr_conf', 0.0))
-                                ready_for_sighting = (tr['hits'] >= 2) or (best_ocr_s >= 0.80 and bool(STRICT_RE.match(plate.lower())))
-                                if ready_for_sighting and not tr.get('sighting_id') and not tr.get('sighting_queued') and not tr.get('sighting_suppressed'):
+                                ready_for_sighting = (tr['hits'] >= 2)
+                                if ready_for_sighting and not tr.get('sighting_id') and not tr.get('sighting_suppressed'):
                                     seen_match = next(
-                                        (sp for sp, sp_ts in worker['seen'].items() if sp not in coactive and (are_plates_similar_vc(sp, plate, allow_single_edit=True) or ((now - sp_ts) <= 3.0 and _are_plates_2edit_ocr_jitter(sp, plate)))),
+                                        (sp for sp in worker['seen'] if sp not in coactive and are_plates_similar_vc(sp, plate, allow_single_edit=True)),
                                         None
                                     )
                                     if seen_match:
@@ -7902,19 +7251,16 @@ class Engine:
                                         worker['seen'][plate] = now
                                         tr['sighting_plate'] = plate
                                         tr['sighting_vtype'] = v_type
-                                        sref = [None]
-                                        tr['sighting_ref'] = sref
-                                        tr['sighting_queued'] = True
                                         sighting_ops.append((
-                                            'insert', tid, sref, plate, det_score, now_ms,
+                                            'insert', tid, plate, det_score, now_ms,
                                             tr['bbox'], best_det.get('bbox'),
                                             tr.get('best_photo_jpeg'), tr.get('best_plate_jpeg'), v_type
                                         ))
-                                elif (tr.get('sighting_id') or tr.get('sighting_ref')) and (plate != tr.get('sighting_plate') or v_type != tr.get('sighting_vtype')):
+                                elif tr.get('sighting_id') and (plate != tr.get('sighting_plate') or v_type != tr.get('sighting_vtype')):
                                     worker['seen'][plate] = now
                                     tr['sighting_plate'] = plate
                                     tr['sighting_vtype'] = v_type
-                                    sighting_ops.append(('update', tid, tr.get('sighting_id') or tr.get('sighting_ref'), plate, v_type, det_score))
+                                    sighting_ops.append(('update', tid, tr['sighting_id'], plate, v_type, det_score))
 
                         # Display track consensus plate on live HUD detections + fallback for rare unboxed orphan plates
                         for det in (detections if dev_anpr else ()):
@@ -7967,12 +7313,9 @@ class Engine:
                             crowd_threshold=crowd_max_vehicles,
                             frame_age_ms=round((time.monotonic() - captured) * 1000)
                         )
-                        worker['active_boxes'] = (hud_vehicles, hud_detections)
-                        worker['scan_seq'] = worker.get('scan_seq', 0) + 1
                         self.stats['scans'] += 1
 
-                    # Encode crops outside engine.lock, then enqueue SQLite writes asynchronously so inference never blocks
-                    t_db0 = time.monotonic()
+                    # Encode crops & execute SQLite writes outside engine.lock so MJPEG streaming never stalls
                     cached_jpegs = {}
                     for tid, vbox, pbox in stale_crops:
                         ph_b, pl_b = self._encode_sighting_crops(original, vbox, pbox)
@@ -7985,69 +7328,147 @@ class Engine:
                                 if tid in tmap:
                                     if pl_b:
                                         tmap[tid]['stand_best_plate_jpeg'] = pl_b
-                                    if not tmap[tid].get('sighting_id') and not tmap[tid].get('sighting_queued'):
+                                    if not tmap[tid].get('sighting_id'):
                                         tmap[tid]['best_photo_jpeg'] = ph_b
                                         tmap[tid]['best_plate_jpeg'] = pl_b
 
-                    prep_sops = []
                     for sop in sighting_ops:
                         if sop[0] == 'insert':
-                            _, tid, sref, plate, conf, ts_ms, vbox, pbox, ph_b, pl_b, v_type = sop
+                            _, tid, plate, conf, ts_ms, vbox, pbox, ph_b, pl_b, v_type = sop
                             if tid in cached_jpegs:
                                 ph_b, pl_b = cached_jpegs[tid]
                             elif ph_b is None and pbox is not None:
                                 ph_b, pl_b = self._encode_sighting_crops(original, vbox, pbox)
-                            prep_sops.append(('insert', tid, sref, plate, conf, ts_ms, ph_b, pl_b, v_type))
+                            if ph_b:
+                                sid = self.store.save_sighting(stream, plate, conf, ts_ms, ph_b, pl_b, v_type)
+                                self.stats['sightings'] += 1
+                                with self.lock:
+                                    tr_cur = self.workers.get(stream, {}).get('tracks', {}).get(tid)
+                                    if tr_cur:
+                                        tr_cur['sighting_id'] = sid
+                                        if pl_b:
+                                            tr_cur['stand_best_plate_jpeg'] = pl_b
+                                        tr_cur['best_photo_jpeg'] = None
+                                        tr_cur['best_plate_jpeg'] = None
                         elif sop[0] == 'update':
-                            prep_sops.append(sop)
+                            _, tid, sid, plate, v_type, conf = sop
+                            self.store.update_sighting(sid, plate=plate, vehicle_type=v_type, confidence=conf)
                         elif sop[0] == 'insert_orphan':
                             _, plate, conf, ts_ms, vbox, pbox, v_type = sop
                             ph_b, pl_b = self._encode_sighting_crops(original, vbox, pbox)
                             if ph_b:
-                                prep_sops.append(('insert_orphan', plate, conf, ts_ms, ph_b, pl_b, v_type))
+                                self.store.save_sighting(stream, plate, conf, ts_ms, ph_b, pl_b, v_type)
+                                self.stats['sightings'] += 1
 
-                    prep_vops = []
                     for op in track_db_ops:
                         if op[0] == 'insert':
                             _, tid, direction, v_type, plate, conf, first_ts, coactive = op[:8]
                             vbox_op, pbox_op = op[8:10] if len(op) >= 10 else (None, None)
                             ph_b, pl_b = self._encode_alert_crops(original, vbox_op, pbox_op) if vbox_op else (None, None)
-                            vref = vc_refs.get(tid) or [None]
-                            prep_vops.append(('insert', tid, vref, direction, v_type, plate, conf, first_ts, coactive, ph_b, pl_b))
+                            row_id, _ = self.store.record_vehicle_count(
+                                stream, direction, v_type, plate, tid, conf, first_ts,
+                                dedup_gap_ms=dedup_gap_ms, gate_group=dev_gate_group, gate_dedup_ms=gate_dedup_ms,
+                                coactive_plates=coactive, photo=ph_b, plate_photo=pl_b
+                            )
+                            with self.lock:
+                                if stream in self.workers and tid in self.workers[stream].get('tracks', {}):
+                                    self.workers[stream]['tracks'][tid]['db_id'] = row_id
                         elif op[0] == 'update':
-                            _, tid, rid_or_ref, v_type, plate, conf, coactive = op[:7]
+                            _, tid, row_id, v_type, plate, conf, coactive = op[:7]
                             vbox_op, pbox_op = op[7:9] if len(op) >= 9 else (None, None)
                             ph_b, pl_b = self._encode_alert_crops(original, vbox_op, pbox_op) if vbox_op else (None, None)
-                            prep_vops.append(('update', tid, rid_or_ref, v_type, plate, conf, coactive, ph_b, pl_b))
+                            new_id = self.store.update_vehicle_count(
+                                row_id, v_type, plate, dedup_gap_ms=dedup_gap_ms, gate_dedup_ms=gate_dedup_ms,
+                                confidence=conf, coactive_plates=coactive, photo=ph_b, plate_photo=pl_b
+                            )
+                            if new_id != row_id:
+                                with self.lock:
+                                    if stream in self.workers and tid in self.workers[stream].get('tracks', {}):
+                                        self.workers[stream]['tracks'][tid]['db_id'] = new_id
                         elif op[0] == 'photo_upgrade':
-                            _, tid, rid_or_ref, first_ts, vbox_op, pbox_op = op
+                            _, tid, row_id, first_ts, vbox_op, pbox_op = op
                             ph_b, pl_b = self._encode_alert_crops(original, vbox_op, pbox_op)
                             if ph_b:
-                                prep_vops.append(('photo_upgrade', tid, rid_or_ref, first_ts, ph_b, pl_b))
+                                self.store.save_vehicle_count_photo(row_id, first_ts, ph_b, pl_b)
 
-                    prep_st_ops = []
                     for sop_st in standing_ops:
                         if sop_st[0] == 'clear':
-                            prep_st_ops.append(sop_st)
+                            _, skey, end_ms = sop_st
+                            self.store.resolve_vehicle_alert(track_key=skey, alert_type='standing', status='cleared', ended_at=end_ms)
                         elif sop_st[0] == 'upsert':
                             _, tid_s, skey, plate_s, vtype_s, el_min, lim_min, st_ms, u_ms, vbox_s, pbox_s, pl_cached = sop_st
                             ph_b, pl_b = self._encode_alert_crops(original, vbox_s, pbox_s)
                             if pl_b is None and pl_cached:
                                 pl_b = pl_cached
-                            prep_st_ops.append(('upsert', tid_s, skey, plate_s, vtype_s, el_min, lim_min, st_ms, u_ms, ph_b, pl_b))
+                            cap_mode = 'plate_and_car' if (plate_s or pl_b) else 'car_only'
+                            ar = self.store.upsert_vehicle_alert(
+                                alert_type='standing',
+                                stream=stream,
+                                camera_name=dev_cfg.get('name', stream),
+                                plate=plate_s,
+                                vehicle_type=vtype_s,
+                                track_key=skey,
+                                status='active',
+                                measured_val=el_min,
+                                limit_val=lim_min,
+                                peak_val=el_min,
+                                started_at=st_ms,
+                                triggered_at=st_ms + int(lim_min * 60000),
+                                updated_at=u_ms,
+                                details={
+                                    'zone': dev_cfg.get('standing_zone') or 'full_frame',
+                                    'track_id': tid_s,
+                                    'capture_mode': cap_mode,
+                                },
+                                photo=ph_b,
+                                plate_photo=pl_b,
+                            )
+                            if ar.get('is_new'):
+                                self._dispatch_violation_email_async(ar, dev_cfg, rules_cfg)
 
-                    prep_z_ops = []
                     for zop in zone_ops:
                         if zop[0] == 'clear':
-                            prep_z_ops.append(zop)
+                            _, zkey, end_ms = zop
+                            self.store.resolve_vehicle_alert(track_key=zkey, alert_type='zone_violation', status='cleared', ended_at=end_ms)
                         elif zop[0] == 'upsert':
                             _, tid_z, zkey, plate_z, vtype_z, zcfg, el_min_z, el_sec_z, st_ms_z, u_ms_z, vbox_z, pbox_z, pl_cached_z = zop
                             ph_b, pl_b = self._encode_alert_crops(original, vbox_z, pbox_z)
                             if pl_b is None and pl_cached_z:
                                 pl_b = pl_cached_z
-                            prep_z_ops.append(('upsert', tid_z, zkey, plate_z, vtype_z, zcfg, el_min_z, el_sec_z, st_ms_z, u_ms_z, ph_b, pl_b))
+                            cap_mode = 'plate_and_car' if (plate_z or pl_b) else 'car_only'
+                            grace_s = int(zcfg.get('grace_sec', 15) or 15)
+                            ar_z = self.store.upsert_vehicle_alert(
+                                alert_type='zone_violation',
+                                stream=stream,
+                                camera_name=dev_cfg.get('name', stream),
+                                plate=plate_z,
+                                vehicle_type=vtype_z,
+                                track_key=zkey,
+                                status='active',
+                                measured_val=el_min_z,
+                                limit_val=float(grace_s),
+                                peak_val=el_sec_z,
+                                started_at=st_ms_z,
+                                triggered_at=st_ms_z + grace_s * 1000,
+                                updated_at=u_ms_z,
+                                details={
+                                    'zone_id': zcfg['id'],
+                                    'zone_name': zcfg['name'],
+                                    'allowed_types': list(zcfg['allowed_types']),
+                                    'detected_type': vtype_z,
+                                    'grace_sec': grace_s,
+                                    'elapsed_sec': el_sec_z,
+                                    'rect': list(zcfg['rect']),
+                                    'email_to': zcfg.get('email_to', ''),
+                                    'track_id': tid_z,
+                                    'capture_mode': cap_mode,
+                                },
+                                photo=ph_b,
+                                plate_photo=pl_b,
+                            )
+                            if ar_z.get('is_new'):
+                                self._dispatch_violation_email_async(ar_z, dev_cfg, rules_cfg)
 
-                    prep_crowd = None
                     if crowd_op:
                         op_kind = crowd_op[0]
                         if op_kind == 'insert':
@@ -8055,39 +7476,32 @@ class Engine:
                             snap_b = self._encode_crowd_snapshot(
                                 original, hud_vehicles, hud_detections, {'count': cnt, 'threshold': thr}
                             )
-                            prep_crowd = ('insert', crowd_ref or [None], cnt, thr, dur_s, bd, ts_ms, snap_b)
+                            eid = self.store.save_overcrowding_event(
+                                stream, dev_name, cnt, thr, dur_s, bd, ts_ms, snapshot=snap_b
+                            )
+                            with self.lock:
+                                if stream in self.workers:
+                                    self.workers[stream]['crowd_state']['event_id'] = eid
                         elif op_kind == 'update':
-                            _, eid_or_ref, cnt, peak_c, dur_s, bd, is_peak = crowd_op
+                            _, eid, cnt, peak_c, dur_s, bd, is_peak = crowd_op
                             snap_b = self._encode_crowd_snapshot(
                                 original, hud_vehicles, hud_detections, {'count': cnt, 'threshold': crowd_max_vehicles}
                             ) if is_peak else None
-                            prep_crowd = ('update', eid_or_ref, cnt, peak_c, dur_s, bd, snap_b)
+                            self.store.update_overcrowding_event(
+                                eid, vehicle_count=cnt, peak_count=peak_c, duration_sec=dur_s,
+                                breakdown=bd, snapshot=snap_b
+                            )
                         elif op_kind == 'resolve':
-                            prep_crowd = crowd_op
+                            _, eid, cnt, peak_c, dur_s, bd, res_ms = crowd_op
+                            self.store.update_overcrowding_event(
+                                eid, vehicle_count=cnt, peak_count=peak_c, duration_sec=dur_s,
+                                breakdown=bd, resolved_ts=res_ms, status='resolved'
+                            )
 
-                    if prep_sops or prep_vops or prep_st_ops or prep_z_ops or prep_crowd:
-                        try:
-                            self._db_q.put_nowait({
-                                'stream': stream,
-                                'dev_cfg': dev_cfg,
-                                'dev_name': dev_name,
-                                'dev_gate_group': dev_gate_group,
-                                'dedup_gap_ms': dedup_gap_ms,
-                                'gate_dedup_ms': gate_dedup_ms,
-                                'rules_cfg': rules_cfg,
-                                'sighting_ops': prep_sops,
-                                'track_db_ops': prep_vops,
-                                'standing_ops': prep_st_ops,
-                                'zone_ops': prep_z_ops,
-                                'crowd_op': prep_crowd,
-                            })
-                        except queue.Full:
-                            print(f"[DB queue full] dropped stale batch on {stream}", flush=True)
-
-                    tot_ms = (time.monotonic() - t_it0) * 1000.0
-                    db_ms = (time.monotonic() - t_db0) * 1000.0
-                    if tot_ms >= 2000.0:
-                        print(f"[SLOW_ITER] stream={stream} total={tot_ms:.0f}ms scan={scan_ms:.0f}ms prep={db_ms:.0f}ms veh={len(vehicles)} det={len(detections)} s_ops={len(prep_sops)} vc_ops={len(prep_vops)}", flush=True)
+                    with self.lock:
+                        if stream in self.workers:
+                            worker['active_boxes'] = (hud_vehicles, hud_detections)
+                            worker['scan_seq'] = worker.get('scan_seq', 0) + 1
                 except Exception as err:
                     print(f"[ANPR error] {stream}: {err}", flush=True)
                     with self.lock:
