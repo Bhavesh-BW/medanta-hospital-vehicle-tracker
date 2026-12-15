@@ -505,6 +505,78 @@ def parse_zone_rect(raw):
     except Exception:
         return None
 
+def normalize_master_zone(raw):
+    """Normalize a polygon master zone to a JSON string of [[x, y], ...] in [0, 1] or ''."""
+    if raw is None or raw == '':
+        return ''
+    pts = raw
+    if isinstance(pts, str):
+        s = pts.strip()
+        if not s:
+            return ''
+        try:
+            pts = json.loads(s)
+        except Exception:
+            return ''
+    if not isinstance(pts, (list, tuple)) or len(pts) < 3:
+        return ''
+    norm_pts = []
+    for p in pts[:20]:
+        if isinstance(p, dict):
+            px, py = p.get('x'), p.get('y')
+        elif isinstance(p, (list, tuple)) and len(p) >= 2:
+            px, py = p[0], p[1]
+        else:
+            return ''
+        try:
+            fx = round(max(0.0, min(1.0, float(px))), 4)
+            fy = round(max(0.0, min(1.0, float(py))), 4)
+        except Exception:
+            return ''
+        norm_pts.append([fx, fy])
+    return json.dumps(norm_pts) if len(norm_pts) >= 3 else ''
+
+def parse_master_zone(raw):
+    """Parse stored normalized [[x, y], ...] master polygon or return None."""
+    norm = normalize_master_zone(raw)
+    if not norm:
+        return None
+    try:
+        pts = json.loads(norm)
+        return pts if isinstance(pts, list) and len(pts) >= 3 else None
+    except Exception:
+        return None
+
+def _point_in_polygon(px, py, pts):
+    """Ray-casting check for whether (px, py) lies inside or on polygon pts."""
+    if not pts or len(pts) < 3:
+        return True
+    inside = False
+    x1, y1 = pts[-1]
+    for x2, y2 in pts:
+        if (y2 > py) != (y1 > py):
+            x_intersect = (x1 - x2) * (py - y2) / ((y1 - y2) if abs(y1 - y2) > 1e-12 else 1e-12) + x2
+            if px <= x_intersect:
+                inside = not inside
+        x1, y1 = x2, y2
+    return inside
+
+def _point_in_master_zone(px, py, fw, fh, zone_pts):
+    """Check if pixel point (px, py) falls inside normalized master polygon zone_pts."""
+    if not zone_pts or len(zone_pts) < 3 or fw <= 0 or fh <= 0:
+        return True
+    return _point_in_polygon(float(px) / float(fw), float(py) / float(fh), zone_pts)
+
+def _bbox_in_master_zone(bbox, fw, fh, zone_pts):
+    """Check if vehicle ground-footprint point (cx, y2 - 0.12*vh) falls inside master zone_pts."""
+    if not zone_pts or len(zone_pts) < 3 or fw <= 0 or fh <= 0:
+        return True
+    vx1, vy1, vx2, vy2 = bbox
+    vh = max(1.0, float(vy2) - float(vy1))
+    gx = ((float(vx1) + float(vx2)) * 0.5) / float(fw)
+    gy = (float(vy2) - 0.12 * vh) / float(fh)
+    return _point_in_polygon(gx, gy, zone_pts)
+
 def parse_reserved_zones(raw):
     """Parse normalized list of reserved vehicle-type parking zones [{id,name,rect,allowed_types,grace_sec,enabled,email_to}]."""
     if not raw:
@@ -1892,7 +1964,7 @@ class Detector:
                     cs['ambulance'] = min(float(cs.get('ambulance', 0.0)), round(float(p_amb) * 0.20, 4))
             v['cls_scores'] = cs
 
-    def scan(self, frame, skip_bboxes=None, run_anpr=True, include_coco_vehicles=False):
+    def scan(self, frame, skip_bboxes=None, run_anpr=True, include_coco_vehicles=False, master_zone_pts=None):
         h, w = frame.shape[:2]
         is_night_glare, mean_v, p75_v, glare_pct = self._scene_lighting_stats(frame)
         self.last_scan_night = is_night_glare
@@ -1909,10 +1981,17 @@ class Detector:
         vehicles = [d for d in raw_detections if d['name'] != 'no_plate']
         if self.coco_guard is not None:
             vehicles = self.coco_guard.filter_and_merge(vehicles, frame, include_coco_vehicles=include_coco_vehicles)
+        if master_zone_pts:
+            vehicles = [v for v in vehicles if _bbox_in_master_zone(v['bbox'], w, h, master_zone_pts)]
         self._rescue_verified_ambulances(frame, vehicles)
         if not run_anpr:
             return [], vehicles
         direct_plates = [d for d in raw_detections if d['name'] == 'no_plate']
+        if master_zone_pts:
+            direct_plates = [
+                p for p in direct_plates
+                if _point_in_master_zone((p['bbox'][0] + p['bbox'][2]) * 0.5, (p['bbox'][1] + p['bbox'][3]) * 0.5, w, h, master_zone_pts)
+            ]
         mask = self.timestamp_mask(frame)
         detections = []
         seen_quads = []
@@ -1923,6 +2002,8 @@ class Detector:
             if is_night_glare and glare_pct >= 1.5 and self.plate_detector is not None and night_frame is not None:
                 glare_rois = self._headlight_glare_rois(frame, vehicles, mask)
                 for rx0, ry0, rx1, ry1 in glare_rois:
+                    if master_zone_pts and not _bbox_in_master_zone([rx0, ry0, rx1, ry1], w, h, master_zone_pts):
+                        continue
                     roi_enh = night_frame[ry0:ry1, rx0:rx1].copy()
                     roi_mask = mask[ry0:ry1, rx0:rx1]
                     roi_enh[roi_mask == 0] = 128
@@ -2051,6 +2132,8 @@ class Detector:
         # Stage 2C: Check any unpaired glaring headlight clusters missed by Stage 1
         if is_night_glare and glare_pct >= 1.5 and self.plate_detector is not None and night_frame is not None:
             for rx0, ry0, rx1, ry1 in self._headlight_glare_rois(frame, vehicles, mask):
+                if master_zone_pts and not _bbox_in_master_zone([rx0, ry0, rx1, ry1], w, h, master_zone_pts):
+                    continue
                 roi_enh = night_frame[ry0:ry1, rx0:rx1].copy()
                 roi_mask = mask[ry0:ry1, rx0:rx1]
                 roi_enh[roi_mask == 0] = 128
@@ -2208,7 +2291,7 @@ class Store:
         self._devices_cols = None
         with self.lock:
             self.db.executescript('''
-                CREATE TABLE IF NOT EXISTS devices(stream TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, anpr INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, url TEXT DEFAULT '', masks TEXT DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, gate_group TEXT DEFAULT '', count_enabled INTEGER NOT NULL DEFAULT 1, crowd_detection INTEGER NOT NULL DEFAULT 0, long_stay_enabled INTEGER NOT NULL DEFAULT 0, long_stay_limit_min INTEGER DEFAULT NULL, standing_enabled INTEGER NOT NULL DEFAULT 0, standing_limit_min INTEGER DEFAULT NULL, standing_zone TEXT DEFAULT '', speed_enabled INTEGER NOT NULL DEFAULT 0, speed_limit_kmh REAL DEFAULT NULL, speed_calib TEXT DEFAULT '', reserved_zones TEXT DEFAULT '[]');
+                CREATE TABLE IF NOT EXISTS devices(stream TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, anpr INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, url TEXT DEFAULT '', masks TEXT DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, gate_group TEXT DEFAULT '', count_enabled INTEGER NOT NULL DEFAULT 1, crowd_detection INTEGER NOT NULL DEFAULT 0, long_stay_enabled INTEGER NOT NULL DEFAULT 0, long_stay_limit_min INTEGER DEFAULT NULL, standing_enabled INTEGER NOT NULL DEFAULT 0, standing_limit_min INTEGER DEFAULT NULL, standing_zone TEXT DEFAULT '', speed_enabled INTEGER NOT NULL DEFAULT 0, speed_limit_kmh REAL DEFAULT NULL, speed_calib TEXT DEFAULT '', reserved_zones TEXT DEFAULT '[]', master_zone_enabled INTEGER NOT NULL DEFAULT 0, master_zone TEXT DEFAULT '');
                 CREATE TABLE IF NOT EXISTS sightings(id TEXT PRIMARY KEY, stream TEXT NOT NULL, plate TEXT NOT NULL, confidence REAL, ts INTEGER NOT NULL, photo BLOB, plate_photo BLOB);
                 CREATE INDEX IF NOT EXISTS sight_plate ON sightings(plate, ts);
                 CREATE INDEX IF NOT EXISTS sight_ts ON sightings(ts);
@@ -2331,6 +2414,8 @@ class Store:
                 ("devices", "speed_limit_kmh", "REAL DEFAULT NULL"),
                 ("devices", "speed_calib", "TEXT DEFAULT ''"),
                 ("devices", "reserved_zones", "TEXT DEFAULT '[]'"),
+                ("devices", "master_zone_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("devices", "master_zone", "TEXT DEFAULT ''"),
                 ("sightings", "vehicle_type", "TEXT DEFAULT 'car'"),
                 ("vehicle_counts", "gate_group", "TEXT DEFAULT ''"),
                 ("vehicle_counts", "merged_streams", "TEXT DEFAULT ''"),
@@ -3072,6 +3157,8 @@ class Store:
             d['speed_limit_kmh'] = float(d['speed_limit_kmh']) if d.get('speed_limit_kmh') is not None else None
             d['speed_calib'] = str(d.get('speed_calib') or '')
             d['reserved_zones'] = parse_reserved_zones(d.get('reserved_zones'))
+            d['master_zone_enabled'] = bool(d.get('master_zone_enabled', 0))
+            d['master_zone'] = str(d.get('master_zone') or '')
             result.append(d)
         with self._cache_lock:
             self._devices_cache = [dict(d) for d in result]
@@ -3079,7 +3166,7 @@ class Store:
     def add_device(self, stream, name, role, anpr=True, url='', masks=None, enabled=True, gate_group='', count_enabled=True,
                    crowd_detection=False, long_stay_enabled=False, long_stay_limit_min=None, standing_enabled=False,
                    standing_limit_min=None, standing_zone='', speed_enabled=False, speed_limit_kmh=None, speed_calib='',
-                   reserved_zones=None):
+                   reserved_zones=None, master_zone_enabled=False, master_zone=''):
         url = str(url or '').strip()
         if not stream and url:
             clean = url.split('?')[0].rstrip('/')
@@ -3100,6 +3187,7 @@ class Store:
         st_zone = normalize_zone_rect(standing_zone)
         sp_cal = normalize_speed_calib(speed_calib)
         rz_json = normalize_reserved_zones(reserved_zones)
+        mz_json = normalize_master_zone(master_zone)
         with self.lock:
             cols = self._devices_cols or [r[1] for r in self.db.execute('PRAGMA table_info(devices)').fetchall()]
             self._devices_cols = cols
@@ -3140,6 +3228,10 @@ class Store:
                 data_map['speed_calib'] = sp_cal
             if 'reserved_zones' in cols:
                 data_map['reserved_zones'] = rz_json
+            if 'master_zone_enabled' in cols:
+                data_map['master_zone_enabled'] = 1 if master_zone_enabled else 0
+            if 'master_zone' in cols:
+                data_map['master_zone'] = mz_json
             active_cols = [c for c in cols if c in data_map]
             placeholders = ','.join(['?'] * len(active_cols))
             col_names = ','.join(active_cols)
@@ -5543,6 +5635,9 @@ class Engine:
             standing_zone_rect = None
             standing_enabled = False
             reserved_zones_list = []
+            master_zone_enabled = False
+            master_zone_pts = None
+            master_poly = None
             anpr_enabled = True
 
             while True:
@@ -5615,9 +5710,12 @@ class Engine:
                     standing_enabled = bool(d_cfg.get('standing_enabled'))
                     standing_zone_rect = parse_zone_rect(d_cfg.get('standing_zone')) if standing_enabled else None
                     reserved_zones_list = [z for z in parse_reserved_zones(d_cfg.get('reserved_zones')) if z.get('enabled', True)]
+                    master_zone_enabled = bool(d_cfg.get('master_zone_enabled', False))
+                    master_zone_pts = parse_master_zone(d_cfg.get('master_zone')) if master_zone_enabled else None
                     has_vehicle_features = anpr_enabled or crowd_enabled_cap or speed_enabled or standing_enabled or bool(reserved_zones_list)
                     speed_H = None
                     speed_poly = None
+                    master_poly = None
                     speed_shape = None
                     if not speed_enabled:
                         speed_tracks.clear()
@@ -5664,7 +5762,8 @@ class Engine:
                 if w.get('jpeg') is None or (now - last_enc_mono) >= enc_interval:
                     last_enc_mono = now
                     has_overlay = bool(
-                        (standing_enabled and standing_zone_rect is not None)
+                        (master_zone_enabled and master_zone_pts is not None)
+                        or (standing_enabled and standing_zone_rect is not None)
                         or reserved_zones_list
                         or (speed_enabled and speed_poly is not None)
                         or active_v
@@ -5673,6 +5772,14 @@ class Engine:
                     )
                     if has_overlay:
                         hud_frame = frame.copy()
+                        if master_zone_enabled and master_zone_pts is not None:
+                            if master_poly is None or len(master_poly) != len(master_zone_pts):
+                                master_poly = np.array([[int(px * fw_f), int(py * fh_f)] for px, py in master_zone_pts], dtype=np.int32)
+                            cv2.polylines(hud_frame, [master_poly], True, (235, 195, 20), 2, cv2.LINE_AA)
+                            for mpt in master_poly:
+                                cv2.circle(hud_frame, (int(mpt[0]), int(mpt[1])), 4, (235, 195, 20), -1, cv2.LINE_AA)
+                            cv2.putText(hud_frame, "MASTER ZONE", (int(master_poly[0][0]) + 6, max(18, int(master_poly[0][1]) - 6)),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 195, 20), 2, cv2.LINE_AA)
                         if standing_enabled and standing_zone_rect is not None:
                             zx1, zy1, zx2, zy2 = standing_zone_rect
                             cv2.rectangle(hud_frame, (int(zx1 * fw_f), int(zy1 * fh_f)), (int(zx2 * fw_f), int(zy2 * fh_f)), (245, 158, 11), 2)
@@ -5955,7 +6062,7 @@ class Engine:
             tr['plate_locked'] = True
         return tr.get('plate')
 
-    def _update_tracks_and_collect_ops(self, worker, stream, role, count_enabled, vehicles, detections, frame_shape, now_mono, now_ms, night_mode=False, crowd_enabled=False):
+    def _update_tracks_and_collect_ops(self, worker, stream, role, count_enabled, vehicles, detections, frame_shape, now_mono, now_ms, night_mode=False, crowd_enabled=False, master_zone_pts=None):
         """Match detected vehicles to persistent per-camera tracks with motion prediction, stitching, and multi-frame voting."""
         fh, fw = frame_shape[:2]
         min_v_score = 0.20 if night_mode else 0.24
@@ -5970,6 +6077,8 @@ class Engine:
                 continue
             cx, cy = (vx1 + vx2) / 2.0, (vy1 + vy2) / 2.0
             if is_watermark_zone(int(cx), int(cy), fw, fh):
+                continue
+            if master_zone_pts and not _bbox_in_master_zone(v['bbox'], fw, fh, master_zone_pts):
                 continue
             vtype = normalize_vehicle_type(v.get('name'))
             valid_vehicles.append({
@@ -5990,6 +6099,8 @@ class Engine:
         orphan_dets = []
         for det in detections:
             dc = det['quad'].mean(axis=0)
+            if master_zone_pts and not _point_in_master_zone(dc[0], dc[1], fw, fh, master_zone_pts):
+                continue
             has_vbox = bool(det.get('matched_v', True))
             best_di, best_dm = None, 0.0
             for di, dv in enumerate(valid_vehicles):
@@ -7177,6 +7288,7 @@ class Engine:
                     dev_anpr = bool(dev_cfg.get('anpr', True))
                     dev_crowd = bool(dev_cfg.get('crowd_detection', False))
                     dev_name = dev_cfg.get('name', stream)
+                    dev_master_zone_pts = parse_master_zone(dev_cfg.get('master_zone')) if dev_cfg.get('master_zone_enabled') else None
                     with self.lock:
                         skip_bboxes = [
                             tr['bbox'] for tr in worker.get('tracks', {}).values()
@@ -7189,6 +7301,7 @@ class Engine:
                             skip_bboxes=skip_bboxes,
                             run_anpr=dev_anpr,
                             include_coco_vehicles=True,
+                            master_zone_pts=dev_master_zone_pts,
                         )
                         scan_ms = (time.monotonic() - scan_start) * 1000
 
@@ -7210,7 +7323,8 @@ class Engine:
                             worker, stream, dev_role, dev_count_enabled,
                             vehicles, detections, frame.shape, now, now_ms,
                             night_mode=bool(getattr(detector, 'last_scan_night', False)),
-                            crowd_enabled=dev_crowd
+                            crowd_enabled=dev_crowd,
+                            master_zone_pts=dev_master_zone_pts,
                         )
                         in_frame = (worker.get('live_counts') or {}).get('in_frame') or Store._empty_vtype_bucket()
                         tracks = worker.get('tracks', {})
@@ -7595,6 +7709,8 @@ class Engine:
                         speed_limit_kmh=d.get('speed_limit_kmh'),
                         speed_calib=d.get('speed_calib', ''),
                         reserved_zones=d.get('reserved_zones', []),
+                        master_zone_enabled=d.get('master_zone_enabled', False),
+                        master_zone=d.get('master_zone', ''),
                     )
             self.store = new_store
             Handler.store = new_store
@@ -8120,7 +8236,9 @@ class Handler(BaseHTTPRequestHandler):
                     speed_enabled=data.get('speed_enabled', False),
                     speed_limit_kmh=data.get('speed_limit_kmh'),
                     speed_calib=data.get('speed_calib', ''),
-                    reserved_zones=data.get('reserved_zones', prev.get('reserved_zones', []) if prev else [])
+                    reserved_zones=data.get('reserved_zones', prev.get('reserved_zones', []) if prev else []),
+                    master_zone_enabled=data.get('master_zone_enabled', prev.get('master_zone_enabled', False) if prev else False),
+                    master_zone=data.get('master_zone', prev.get('master_zone', '') if prev else ''),
                 )
                 need_restart = (
                     prev is None

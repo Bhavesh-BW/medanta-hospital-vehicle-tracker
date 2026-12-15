@@ -87,6 +87,30 @@ function parseZoneRectSafe(raw) {
   return null;
 }
 
+const DEFAULT_MASTER_ZONE_PTS = [[0.14, 0.26], [0.86, 0.26], [0.90, 0.92], [0.10, 0.92]];
+
+function parseMasterZoneSafe(raw) {
+  if (!raw) return null;
+  try {
+    const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!Array.isArray(arr) || arr.length < 3) return null;
+    const pts = [];
+    for (const p of arr.slice(0, 20)) {
+      const px = Array.isArray(p) ? p[0] : p?.x;
+      const py = Array.isArray(p) ? p[1] : p?.y;
+      const nx = Number(px);
+      const ny = Number(py);
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) return null;
+      pts.push([
+        Number(Math.max(0, Math.min(1, nx)).toFixed(4)),
+        Number(Math.max(0, Math.min(1, ny)).toFixed(4)),
+      ]);
+    }
+    return pts.length >= 3 ? pts : null;
+  } catch { }
+  return null;
+}
+
 const ZONE_VEHICLE_CHOICES = [
   { key: 'ambulance', icon: '🚑', label: 'Ambulance' },
   { key: 'car', icon: '🚗', label: 'Car' },
@@ -385,6 +409,218 @@ function CameraCalibrationModal({ open, mode, stream, initialSpeedCalib, initial
             >
               ✓ Apply {isSpeed ? 'Road Calibration' : 'Zone Box'}
             </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function MasterZoneModal({ open, stream, initialMasterZone, initialEnabled, onSave, onClose }) {
+  const [pts, setPts] = useState(() => parseMasterZoneSafe(initialMasterZone) || DEFAULT_MASTER_ZONE_PTS);
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [dragIdx, setDragIdx] = useState(null);
+  const [snapVer, setSnapVer] = useState(() => Date.now());
+  const [snapFailed, setSnapFailed] = useState(false);
+  const imgBoxRef = useRef(null);
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      setDragIdx(null);
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    const parsed = parseMasterZoneSafe(initialMasterZone) || DEFAULT_MASTER_ZONE_PTS;
+    setPts(parsed);
+    setActiveIdx(0);
+    setDragIdx(null);
+    setSnapVer(Date.now());
+    setSnapFailed(false);
+  }, [open, initialMasterZone]);
+
+  if (!open) return null;
+
+  const getRel = (e) => {
+    const rect = imgBoxRef.current?.getBoundingClientRect();
+    if (!rect || !rect.width || !rect.height) return [0.5, 0.5];
+    const x = Math.max(0.01, Math.min(0.99, (e.clientX - rect.left) / rect.width));
+    const y = Math.max(0.01, Math.min(0.99, (e.clientY - rect.top) / rect.height));
+    return [Number(x.toFixed(4)), Number(y.toFixed(4))];
+  };
+
+  const handleMouseMove = (e) => {
+    if (dragIdx === null) return;
+    const [nx, ny] = getRel(e);
+    setPts(prev => prev.map((p, i) => (i === dragIdx ? [nx, ny] : p)));
+  };
+
+  const handleMouseUp = () => {
+    if (dragIdx !== null) setDragIdx(null);
+  };
+
+  const handleCanvasClick = (e) => {
+    if (dragIdx !== null) return;
+    const [nx, ny] = getRel(e);
+    setPts(prev => prev.map((p, i) => (i === activeIdx ? [nx, ny] : p)));
+    setActiveIdx(i => (i + 1) % pts.length);
+  };
+
+  const handleAddCorner = () => {
+    if (pts.length >= 20) return;
+    const idx = Math.min(activeIdx, pts.length - 1);
+    const nextIdx = (idx + 1) % pts.length;
+    const mid = [
+      Number(((pts[idx][0] + pts[nextIdx][0]) * 0.5).toFixed(4)),
+      Number(((pts[idx][1] + pts[nextIdx][1]) * 0.5).toFixed(4)),
+    ];
+    const nextPts = [...pts.slice(0, idx + 1), mid, ...pts.slice(idx + 1)];
+    setPts(nextPts);
+    setActiveIdx(idx + 1);
+  };
+
+  const handleRemoveCorner = () => {
+    if (pts.length <= 3) return;
+    const rmIdx = Math.min(activeIdx, pts.length - 1);
+    const nextPts = pts.filter((_, i) => i !== rmIdx);
+    setPts(nextPts);
+    setActiveIdx(Math.max(0, rmIdx % nextPts.length));
+  };
+
+  const polyStr = pts.map(p => `${(p[0] * 100).toFixed(2)},${(p[1] * 100).toFixed(2)}`).join(' ');
+  const snapUrl = stream ? `${API}/devices/${stream}/frame.jpg?t=${snapVer}` : null;
+  const serializedZone = JSON.stringify(pts.map(p => [Number(p[0].toFixed(4)), Number(p[1].toFixed(4))]));
+
+  return (
+    <div className="modal-overlay" style={{ zIndex: 10025 }} onClick={onClose}>
+      <div className="card modal-box" style={{ width: 700, maxWidth: '95vw' }} onClick={e => e.stopPropagation()}>
+        <div className="head">
+          <div>
+            <h3>🔲 Draw Master Detection Zone ({pts.length}-Point Polygon)</h3>
+            <small>
+              Drag corners P1–P{pts.length} or click image to set the selected point. Vehicles outside the bright area are completely ignored across counting, ANPR, overcrowding, standing, speed &amp; zones.
+            </small>
+          </div>
+          <button type="button" className="btn sm" onClick={onClose}>✕</button>
+        </div>
+
+        <div style={{ padding: 14, display: 'grid', gap: 12 }}>
+          <div
+            ref={imgBoxRef}
+            onMouseMove={handleMouseMove}
+            onMouseUp={handleMouseUp}
+            onMouseLeave={handleMouseUp}
+            onClick={handleCanvasClick}
+            style={{
+              position: 'relative', width: '100%', aspectRatio: '16 / 9',
+              background: '#0b1220', borderRadius: 10, overflow: 'hidden',
+              cursor: dragIdx !== null ? 'grabbing' : 'crosshair', userSelect: 'none', border: '1px solid #cbd5e1'
+            }}
+          >
+            {snapUrl && !snapFailed ? (
+              <img
+                src={snapUrl}
+                alt="Camera snapshot"
+                style={{ width: '100%', height: '100%', objectFit: 'fill', display: 'block', pointerEvents: 'none' }}
+                onError={() => setSnapFailed(true)}
+              />
+            ) : (
+              <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: '#94a3b8', fontSize: 12 }}>
+                Live snapshot available after camera starts streaming — adjust polygon corners below.
+              </div>
+            )}
+            <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}>
+              <defs>
+                <mask id="mz-cutout-mask">
+                  <rect x="0" y="0" width="100" height="100" fill="white" />
+                  <polygon points={polyStr} fill="black" />
+                </mask>
+              </defs>
+              <rect x="0" y="0" width="100" height="100" fill="rgba(2, 6, 23, 0.52)" mask="url(#mz-cutout-mask)" />
+              <polygon points={polyStr} fill="rgba(20, 184, 166, 0.14)" stroke="#14b8a6" strokeWidth="0.7" />
+            </svg>
+            {pts.map((p, idx) => (
+              <button
+                key={idx}
+                type="button"
+                title={`Drag P${idx + 1}`}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  setActiveIdx(idx);
+                  setDragIdx(idx);
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setActiveIdx(idx);
+                }}
+                style={{
+                  position: 'absolute',
+                  left: `${p[0] * 100}%`,
+                  top: `${p[1] * 100}%`,
+                  transform: 'translate(-50%, -50%)',
+                  width: activeIdx === idx ? 20 : 16,
+                  height: activeIdx === idx ? 20 : 16,
+                  borderRadius: '999px',
+                  border: '2px solid #ffffff',
+                  background: activeIdx === idx ? '#f59e0b' : '#0d9488',
+                  color: '#fff',
+                  fontSize: 9,
+                  fontWeight: 800,
+                  cursor: 'grab',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  boxShadow: '0 1px 4px rgba(0,0,0,0.45)',
+                  padding: 0,
+                }}
+              >
+                {idx + 1}
+              </button>
+            ))}
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', background: '#f8fafd', padding: '10px 12px', borderRadius: 8, border: '1px solid #e2e8f0' }}>
+            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+              {pts.map((_, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  className={`vc-range-btn ${activeIdx === idx ? 'active' : ''}`}
+                  onClick={() => setActiveIdx(idx)}
+                >
+                  P{idx + 1}
+                </button>
+              ))}
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button type="button" className="btn sm" onClick={handleAddCorner} disabled={pts.length >= 20}>+ Add Corner</button>
+              <button type="button" className="btn sm" onClick={handleRemoveCorner} disabled={pts.length <= 3}>− Remove Corner</button>
+              <button type="button" className="btn sm" onClick={() => { setPts(DEFAULT_MASTER_ZONE_PTS); setActiveIdx(0); }}>Reset 4 Corners</button>
+              {stream && <button type="button" className="btn sm" onClick={() => { setSnapFailed(false); setSnapVer(Date.now()); }}>↻ Refresh Snapshot</button>}
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => onSave({ enabled: false, zone: serializedZone })}
+              title="Keep polygon saved and switch camera back to Full Frame"
+            >
+              🌐 Switch to Full Frame (Keep Polygon)
+            </button>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" className="btn" onClick={onClose}>Cancel</button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => onSave({ enabled: true, zone: serializedZone })}
+              >
+                ✓ Enable &amp; Apply Master Zone
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -773,6 +1009,8 @@ function ReservedZonesModal({ open, stream, initialZones, rules, onSave, onClose
 
 function CameraComplianceFields({
   stream,
+  masterZoneEnabled, setMasterZoneEnabled,
+  masterZone, setMasterZone,
   standingEnabled, setStandingEnabled,
   standingLimitMin, setStandingLimitMin,
   standingZone, setStandingZone,
@@ -784,8 +1022,10 @@ function CameraComplianceFields({
 }) {
   const [calibModalMode, setCalibModalMode] = useState(null);
   const [rzModalOpen, setRzModalOpen] = useState(false);
+  const [mzModalOpen, setMzModalOpen] = useState(false);
   const defStand = rules?.standing_limit_min ?? 10;
   const defSpeed = rules?.speed_limit_kmh ?? 20;
+  const mzPts = useMemo(() => parseMasterZoneSafe(masterZone), [masterZone]);
   const rzList = useMemo(() => parseReservedZonesSafe(reservedZones), [reservedZones]);
   const rzActive = rzList.some(z => z.enabled !== false);
   const [rzExpanded, setRzExpanded] = useState(rzActive);
@@ -797,6 +1037,49 @@ function CameraComplianceFields({
     <div style={{ padding: '10px 12px', background: '#f8fafd', border: '1px solid #dbe4f0', borderRadius: 8, marginBottom: 12, display: 'grid', gap: 10 }}>
       <div style={{ fontSize: 10, fontWeight: 800, color: '#334155', textTransform: 'uppercase', letterSpacing: 0.4 }}>
         Smart Monitoring Features (Per Camera)
+      </div>
+
+      {/* 0. Switchable Master Detection Zone */}
+      <div style={{ padding: '8px 10px', background: '#fff', border: masterZoneEnabled ? '1px solid #14b8a6' : '1px solid #e2e8f0', borderRadius: 7 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>🔲 Master Detection Scope</span>
+            {masterZoneEnabled && mzPts && (
+              <span className="badge" style={{ background: '#ccfbf1', color: '#0f766e', fontSize: 9 }}>
+                Active • {mzPts.length} pts
+              </span>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 4 }}>
+            <button
+              type="button"
+              className={`vc-range-btn ${!masterZoneEnabled ? 'active' : ''}`}
+              onClick={() => setMasterZoneEnabled && setMasterZoneEnabled(false)}
+            >
+              Full Frame
+            </button>
+            <button
+              type="button"
+              className={`vc-range-btn ${masterZoneEnabled ? 'active' : ''}`}
+              onClick={() => {
+                if (!mzPts && setMasterZone) setMasterZone(JSON.stringify(DEFAULT_MASTER_ZONE_PTS));
+                if (setMasterZoneEnabled) setMasterZoneEnabled(true);
+              }}
+            >
+              Master Zone Only
+            </button>
+          </div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginTop: 6 }}>
+          <small style={{ color: '#64748b', fontSize: 10, flex: 1 }}>
+            {masterZoneEnabled
+              ? 'Only vehicles inside the drawn Master Polygon are processed for counting, ANPR, overcrowding, standing, speed & zones (ignores distant/road cars).'
+              : 'Scanning full camera frame. Toggle Master Zone Only to exclude outside road or far background vehicles.'}
+          </small>
+          <button type="button" className="btn sm" onClick={() => setMzModalOpen(true)}>
+            {mzPts ? `📐 Edit Polygon (${mzPts.length} pts)` : '📐 Draw Master Polygon'}
+          </button>
+        </div>
       </div>
 
       {/* 1. Single-Frame Standing Monitor */}
@@ -938,6 +1221,19 @@ function CameraComplianceFields({
           setRzModalOpen(false);
         }}
         onClose={() => setRzModalOpen(false)}
+      />
+
+      <MasterZoneModal
+        open={mzModalOpen}
+        stream={stream}
+        initialMasterZone={masterZone}
+        initialEnabled={masterZoneEnabled}
+        onSave={({ enabled, zone }) => {
+          if (setMasterZone) setMasterZone(zone);
+          if (setMasterZoneEnabled) setMasterZoneEnabled(Boolean(enabled));
+          setMzModalOpen(false);
+        }}
+        onClose={() => setMzModalOpen(false)}
       />
     </div>
   );
@@ -1728,6 +2024,8 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
   const [speedLimitKmh, setSpeedLimitKmh] = useState('');
   const [speedCalib, setSpeedCalib] = useState('');
   const [reservedZones, setReservedZones] = useState([]);
+  const [masterZoneEnabled, setMasterZoneEnabled] = useState(false);
+  const [masterZone, setMasterZone] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -1773,6 +2071,8 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
         speed_limit_kmh: speedLimitKmh !== '' && Number.isFinite(Number(speedLimitKmh)) ? Number(speedLimitKmh) : null,
         speed_calib: speedCalib || '',
         reserved_zones: parseReservedZonesSafe(reservedZones),
+        master_zone_enabled: Boolean(masterZoneEnabled),
+        master_zone: masterZone || '',
       });
       if (result?.error) throw new Error(result.error);
       saveCrowdDetectionFlag(stream, crowdDetection);
@@ -1781,6 +2081,7 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
       setStandingEnabled(false); setStandingLimitMin(''); setStandingZone('');
       setSpeedEnabled(false); setSpeedLimitKmh(''); setSpeedCalib('');
       setReservedZones([]);
+      setMasterZoneEnabled(false); setMasterZone('');
       onClose();
     } catch (err) {
       setError(err?.message || 'Failed to add camera');
@@ -1839,6 +2140,10 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
             />
             <CameraComplianceFields
               stream={previewStream}
+              masterZoneEnabled={masterZoneEnabled}
+              setMasterZoneEnabled={setMasterZoneEnabled}
+              masterZone={masterZone}
+              setMasterZone={setMasterZone}
               standingEnabled={standingEnabled}
               setStandingEnabled={setStandingEnabled}
               standingLimitMin={standingLimitMin}
@@ -1887,6 +2192,8 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
   const [speedLimitKmh, setSpeedLimitKmh] = useState(device?.speed_limit_kmh ?? '');
   const [speedCalib, setSpeedCalib] = useState(device?.speed_calib || '');
   const [reservedZones, setReservedZones] = useState(() => parseReservedZonesSafe(device?.reserved_zones));
+  const [masterZoneEnabled, setMasterZoneEnabled] = useState(Boolean(device?.master_zone_enabled));
+  const [masterZone, setMasterZone] = useState(device?.master_zone || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -1908,6 +2215,8 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
       setSpeedLimitKmh(device.speed_limit_kmh ?? '');
       setSpeedCalib(device.speed_calib || '');
       setReservedZones(parseReservedZonesSafe(device.reserved_zones));
+      setMasterZoneEnabled(Boolean(device.master_zone_enabled));
+      setMasterZone(device.master_zone || '');
       setError('');
     }
   }, [open, device]);
@@ -1936,6 +2245,8 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
         speed_limit_kmh: speedLimitKmh !== '' && Number.isFinite(Number(speedLimitKmh)) ? Number(speedLimitKmh) : null,
         speed_calib: speedCalib || '',
         reserved_zones: parseReservedZonesSafe(reservedZones),
+        master_zone_enabled: Boolean(masterZoneEnabled),
+        master_zone: masterZone || '',
       });
       if (result?.error) throw new Error(result.error);
       saveCrowdDetectionFlag(device.stream, crowdDetection);
@@ -2009,6 +2320,10 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
             />
             <CameraComplianceFields
               stream={device.stream}
+              masterZoneEnabled={masterZoneEnabled}
+              setMasterZoneEnabled={setMasterZoneEnabled}
+              masterZone={masterZone}
+              setMasterZone={setMasterZone}
               standingEnabled={standingEnabled}
               setStandingEnabled={setStandingEnabled}
               standingLimitMin={standingLimitMin}
@@ -2110,6 +2425,11 @@ function RegisteredCameras({ devices, activeSlots, onToggleViewSlot, onEditCamer
                   {Array.isArray(d.reserved_zones) && d.reserved_zones.filter(z => z.enabled !== false).length > 0 && (
                     <span className="badge" style={{ background: '#ecfdf5', color: '#047857', fontSize: 8 }} title={d.reserved_zones.map(z => `${z.name}: ${(z.allowed_types || []).join('/').toUpperCase()} only`).join(', ')}>
                       🚧 {d.reserved_zones.filter(z => z.enabled !== false).length} Zone{d.reserved_zones.filter(z => z.enabled !== false).length !== 1 ? 's' : ''}
+                    </span>
+                  )}
+                  {d.master_zone_enabled && parseMasterZoneSafe(d.master_zone) && (
+                    <span className="badge" style={{ background: '#ccfbf1', color: '#0f766e', fontSize: 8 }} title="Master Zone Only active (ignoring vehicles outside zone)">
+                      🔲 Master Zone
                     </span>
                   )}
                   {inView && (
