@@ -2652,9 +2652,13 @@ function GateAnalyticsCard({ analytics, devices, timeFilter, setTimeFilter, load
   // All internal devices: Porch, Basement, Parking, Checkpoint, Drop-off, etc.
   const internalDevices = (devices || []).filter(d => d.role !== 'entry' && d.role !== 'exit');
 
-  const totalEntries = entryDevices.reduce((sum, d) => sum + (perCamera[d.stream] || 0), 0) || (analytics?.vehicles_today || 0);
-  const cameraExits = exitDevices.reduce((sum, d) => sum + (perCamera[d.stream] || 0), 0);
+  const entryGateSum = entryDevices.reduce((sum, d) => sum + (perCamera[d.stream] || 0), 0);
   const onSiteCount = analytics?.on_site ?? 0;
+  const hasWindowVisits = Boolean(analytics && (analytics.total_visits !== undefined || (analytics.on_site !== undefined && analytics.exited !== undefined)));
+  const windowVisitTotal = hasWindowVisits ? (analytics.total_visits ?? (onSiteCount + (analytics.exited ?? 0))) : 0;
+  const totalEntries = hasWindowVisits ? windowVisitTotal : (entryGateSum || (analytics?.vehicles_today || 0));
+  const otherGateEntries = Math.max(0, totalEntries - entryGateSum);
+  const cameraExits = exitDevices.reduce((sum, d) => sum + (perCamera[d.stream] || 0), 0);
   const totalExited = analytics?.exited ?? (totalEntries > onSiteCount ? totalEntries - onSiteCount : cameraExits);
   const inferredExits = Math.max(0, totalExited - cameraExits);
   const totalInternal = internalDevices.reduce((sum, d) => sum + (perCamera[d.stream] || 0), 0);
@@ -2797,6 +2801,22 @@ function GateAnalyticsCard({ analytics, devices, timeFilter, setTimeFilter, load
               {entryDevices.length === 0 && (
                 <div style={{ color: '#94a3b8', fontSize: 12, textAlign: 'center', padding: 12 }}>No entry cameras registered</div>
               )}
+              {otherGateEntries > 0 && (() => {
+                const otherPct = totalEntries > 0 ? Math.round((otherGateEntries / totalEntries) * 100) : 0;
+                return (
+                  <div style={{ background: '#f8fafc', padding: '10px 14px', borderRadius: 8, border: '1px dashed #cbd5e1' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                      <span style={{ fontWeight: 700, fontSize: 12, color: '#475569' }}>First Seen on Other Cameras</span>
+                      <span style={{ fontSize: 12, fontWeight: 800, color: '#0f172a' }}>
+                        {otherGateEntries.toLocaleString()} <span style={{ fontSize: 11, color: '#64748b', fontWeight: 600 }}>({otherPct}%)</span>
+                      </span>
+                    </div>
+                    <div style={{ height: 7, background: '#e2e8f0', borderRadius: 4, overflow: 'hidden' }}>
+                      <div style={{ width: `${otherPct}%`, height: '100%', background: '#64748b', borderRadius: 4, transition: 'width 0.4s ease' }} />
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           </div>
 
@@ -6519,6 +6539,8 @@ function App() {
   const alReqRef = useRef(0);
   const pollInFlightRef = useRef(false);
   const pollTickRef = useRef(0);
+  const timeFilterRef = useRef(timeFilter);
+  timeFilterRef.current = timeFilter;
   const seenPopupKeysRef = useRef(new Set());
   const baselineReadyRef = useRef({ amb: false, alerts: false, longStay: false, crowd: false, mode: null });
 
@@ -6600,6 +6622,9 @@ function App() {
       const analyticsData = await api('/analytics?' + jtWindowQs, null, { priority: showLoader ? 'high' : 'normal' });
       if (reqId === anReqRef.current) {
         setAnalytics(analyticsData);
+        if (timeFilter === 'today' && analyticsData) {
+          setTodayAnalytics(analyticsData);
+        }
       }
     } catch {
       // /analytics errors do not overwrite main connection state unless /state also fails
@@ -6770,7 +6795,12 @@ function App() {
         api('/analytics?hours=today').catch(() => null),
         api('/vehicle-counts?hours=today').catch(() => null),
       ]);
-      if (todayAn) setTodayAnalytics(todayAn);
+      if (todayAn) {
+        setTodayAnalytics(todayAn);
+        if (timeFilterRef.current === 'today') {
+          setAnalytics(todayAn);
+        }
+      }
       if (todayVc) setTodayVehicleCounts(todayVc);
     } catch { }
   }, []);
@@ -6808,7 +6838,10 @@ function App() {
       const tasks = [statePromise, fetchTodayKpis(), fetchOvercrowding(showLoaders)];
       if (!isBgTick || (tick % 2 === 0)) tasks.push(fetchAlerts());
       if (!isBgTick || (!isJtVeryHeavy && !isJtMedHeavy && (tick % 2 === 0)) || (isJtMedHeavy && (tick % 4 === 0)) || (isJtVeryHeavy && (tick % 8 === 0))) {
-        tasks.push(fetchAnalytics(showLoaders), fetchJourneys(showLoaders));
+        if (!isBgTick || timeFilter !== 'today') {
+          tasks.push(fetchAnalytics(showLoaders));
+        }
+        tasks.push(fetchJourneys(showLoaders));
       }
       if (!isBgTick || (!isVcHeavy && (tick % 2 === 0)) || (isVcHeavy && (tick % 8 === 0))) {
         tasks.push(fetchVehicleCounts(showLoaders));

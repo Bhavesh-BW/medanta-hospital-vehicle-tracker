@@ -4490,12 +4490,17 @@ def _compute_analytics_from_visits(visits):
     hourly = collections.Counter()
     bucket_ms = 3600000
     for v in visits:
+        seen_cams = set()
         for cam in v['cameras']:
-            per_camera[cam['stream']] += cam['reads']
+            stream_id = cam.get('stream')
+            if stream_id and stream_id not in seen_cams:
+                seen_cams.add(stream_id)
+                per_camera[stream_id] += 1
         ist_bucket = (v['first_at'] + IST_OFFSET_MS) // bucket_ms * bucket_ms - IST_OFFSET_MS
         hourly[ist_bucket] += 1
     return {
         'vehicles_today': sum(1 for v in visits if v['first_at'] >= today),
+        'total_visits': len(visits),
         'on_site': sum(1 for v in visits if v['status'] == 'on_site'),
         'exited': sum(1 for v in visits if v['status'] == 'exited'),
         'unique_plates': len({v['plate'] for v in visits}),
@@ -4561,8 +4566,9 @@ def _compute_analytics_sql(store, win_spec):
             on_site += 1
         if cams_json:
             try:
-                for c in json.loads(cams_json):
-                    per_camera[c['stream']] += int(c.get('reads') or 1)
+                seen_cams = {c.get('stream') for c in json.loads(cams_json) if c.get('stream')}
+                for stream_id in seen_cams:
+                    per_camera[stream_id] += 1
             except Exception:
                 pass
         ist_bucket = (e_ts + IST_OFFSET_MS) // bucket_ms * bucket_ms - IST_OFFSET_MS
@@ -4570,6 +4576,7 @@ def _compute_analytics_sql(store, win_spec):
 
     return {
         'vehicles_today': vehicles_today,
+        'total_visits': on_site + exited,
         'on_site': on_site,
         'exited': exited,
         'unique_plates': len(unique_plates),
