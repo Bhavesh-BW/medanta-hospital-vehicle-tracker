@@ -1011,6 +1011,8 @@ function CameraComplianceFields({
   stream,
   masterZoneEnabled, setMasterZoneEnabled,
   masterZone, setMasterZone,
+  anpr, setAnpr,
+  crowdDetection, setCrowdDetection,
   standingEnabled, setStandingEnabled,
   standingLimitMin, setStandingLimitMin,
   standingZone, setStandingZone,
@@ -1025,6 +1027,8 @@ function CameraComplianceFields({
   const [mzModalOpen, setMzModalOpen] = useState(false);
   const defStand = rules?.standing_limit_min ?? 10;
   const defSpeed = rules?.speed_limit_kmh ?? 20;
+  const defCrowdMax = rules?.crowd_max_vehicles ?? 5;
+  const defCrowdSec = rules?.crowd_min_seconds ?? 5;
   const mzPts = useMemo(() => parseMasterZoneSafe(masterZone), [masterZone]);
   const rzList = useMemo(() => parseReservedZonesSafe(reservedZones), [reservedZones]);
   const rzActive = rzList.some(z => z.enabled !== false);
@@ -1040,7 +1044,7 @@ function CameraComplianceFields({
       </div>
 
       {/* 0. Switchable Master Detection Zone */}
-      <div style={{ padding: '8px 10px', background: '#fff', border: masterZoneEnabled ? '1px solid #14b8a6' : '1px solid #e2e8f0', borderRadius: 7 }}>
+      <div style={{ padding: '8px 10px', background: '#fff', border: masterZoneEnabled ? '1.5px solid #14b8a6' : '1px solid #e2e8f0', borderRadius: 7 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <span style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>🔲 Master Detection Scope</span>
@@ -1073,8 +1077,8 @@ function CameraComplianceFields({
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginTop: 6 }}>
           <small style={{ color: '#64748b', fontSize: 10, flex: 1 }}>
             {masterZoneEnabled
-              ? 'Only vehicles inside the drawn Master Polygon are processed for counting, ANPR, overcrowding, standing, speed & zones (ignores distant/road cars).'
-              : 'Scanning full camera frame. Toggle Master Zone Only to exclude outside road or far background vehicles.'}
+              ? 'All features below (ANPR, Crowd, Standing, Speed, Reserved Zones & Long-Stay entries) run strictly inside this Master Polygon.'
+              : 'All features below scan the full camera frame. Switch to Master Zone Only to restrict every feature to your drawn polygon.'}
           </small>
           <button type="button" className="btn sm" onClick={() => setMzModalOpen(true)}>
             {mzPts ? `📐 Edit Polygon (${mzPts.length} pts)` : '📐 Draw Master Polygon'}
@@ -1082,120 +1086,161 @@ function CameraComplianceFields({
         </div>
       </div>
 
-      {/* 1. Single-Frame Standing Monitor */}
-      <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
-        <label className="check" style={{ paddingBottom: standingEnabled ? 6 : 0 }}>
-          <input type="checkbox" checked={standingEnabled} onChange={e => setStandingEnabled(e.target.checked)} />
-          <span>⏸️ Standing in Frame Alert (Vehicle parked in view &gt; time)</span>
-        </label>
-        {standingEnabled && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingLeft: 24 }}>
-            <span style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>Stand Limit (min):</span>
-            <input
-              type="number"
-              min={1}
-              max={43200}
-              placeholder={`Default (${defStand}m)`}
-              value={standingLimitMin}
-              onChange={e => setStandingLimitMin(e.target.value)}
-              style={{ width: 112, padding: '4px 7px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11, fontWeight: 600 }}
-            />
-            <button type="button" className="btn sm" onClick={() => setCalibModalMode('standing')}>
-              {standingZone ? '📦 Edit Zone Box' : '📦 Set Zone (Full Frame)'}
-            </button>
-          </div>
-        )}
-      </div>
+      {/* Features governed by Master Zone / Detection Scope */}
+      <div style={{
+        display: 'grid',
+        gap: 8,
+        paddingLeft: 10,
+        borderLeft: masterZoneEnabled ? '3px solid #14b8a6' : '3px solid #cbd5e1',
+      }}>
+        <div style={{ fontSize: 9, fontWeight: 700, color: masterZoneEnabled ? '#0f766e' : '#64748b', textTransform: 'uppercase', letterSpacing: 0.4 }}>
+          {masterZoneEnabled ? '🔲 Active Features Inside Master Zone Only' : '🌐 Active Features Across Full Frame'}
+        </div>
 
-      {/* 2. Speed Limit Monitor */}
-      <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
-        <label className="check" style={{ paddingBottom: speedEnabled ? 6 : 0 }}>
-          <input
-            type="checkbox"
-            checked={speedEnabled}
-            onChange={e => {
-              const checked = e.target.checked;
-              setSpeedEnabled(checked);
-              if (checked && !parseSpeedCalibSafe(speedCalib)) {
-                setSpeedCalib(JSON.stringify(DEFAULT_SPEED_CALIB));
-              }
-            }}
-          />
-          <span>🚨 Speed Limit Monitor (Calibrated km/h tracking)</span>
-        </label>
-        {speedEnabled && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingLeft: 24 }}>
-            <span style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>Speed Limit (km/h):</span>
-            <input
-              type="number"
-              min={5}
-              max={200}
-              step={1}
-              placeholder={`Default (${defSpeed} km/h)`}
-              value={speedLimitKmh}
-              onChange={e => setSpeedLimitKmh(e.target.value)}
-              style={{ width: 110, padding: '4px 7px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11, fontWeight: 600 }}
-            />
-            <button type="button" className="btn sm" onClick={() => setCalibModalMode('speed')}>
-              🎯 Calibrate Road Zone ({(parseSpeedCalibSafe(speedCalib) || DEFAULT_SPEED_CALIB).length_m}m × {(parseSpeedCalibSafe(speedCalib) || DEFAULT_SPEED_CALIB).width_m}m)
-            </button>
+        {/* 1. ANPR Enabled */}
+        <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
+          <label className="check" style={{ paddingBottom: 2 }}>
+            <input type="checkbox" checked={Boolean(anpr)} onChange={e => setAnpr && setAnpr(e.target.checked)} />
+            <span>🪪 ANPR Enabled (License Plate Recognition, Gate Counts &amp; Journeys)</span>
+          </label>
+          <div style={{ paddingLeft: 24 }}>
+            <small style={{ color: '#64748b', fontSize: 10 }}>
+              Detects vehicles &amp; number plates, updates gate counts, and feeds Campus Long-Stay inside the active scope.
+            </small>
           </div>
-        )}
-      </div>
+        </div>
 
-      {/* 3. Reserved Vehicle-Type Parking Zones */}
-      <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
-        <label className="check" style={{ paddingBottom: rzExpanded ? 6 : 0 }}>
-          <input
-            type="checkbox"
-            checked={rzExpanded}
-            onChange={e => {
-              const checked = e.target.checked;
-              setRzExpanded(checked);
-              if (setReservedZones && rzList.length > 0) {
-                setReservedZones(rzList.map(z => ({ ...z, enabled: checked })));
-              }
-            }}
-          />
-          <span>
-            🚧 Reserved Vehicle-Type Zones ({rzList.length})
-          </span>
-        </label>
-        {rzExpanded && (
-          <div style={{ display: 'grid', gap: 6, paddingLeft: 24 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-              <small style={{ color: '#64748b', fontSize: 10 }}>
-                Draw reserved bays (e.g. Ambulance Only) to alert &amp; email if any other vehicle type parks inside.
-              </small>
-              <button type="button" className="btn sm" onClick={() => setRzModalOpen(true)}>
-                {rzList.length > 0 ? `🎯 Edit Reserved Zones (${rzList.length})` : '+ Add Reserved Zone'}
+        {/* 2. Crowd / Overcrowding Detection */}
+        <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
+          <label className="check" style={{ paddingBottom: 2 }}>
+            <input type="checkbox" checked={Boolean(crowdDetection)} onChange={e => setCrowdDetection && setCrowdDetection(e.target.checked)} />
+            <span>🚨 Crowd Detection (Frame Overcrowding Alert)</span>
+          </label>
+          <div style={{ paddingLeft: 24 }}>
+            <small style={{ color: '#64748b', fontSize: 10 }}>
+              Triggers overcrowding alert when &gt; {defCrowdMax} vehicles remain inside active scope for {defCrowdSec}s.
+            </small>
+          </div>
+        </div>
+
+        {/* 3. Single-Frame Standing Monitor */}
+        <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
+          <label className="check" style={{ paddingBottom: standingEnabled ? 6 : 0 }}>
+            <input type="checkbox" checked={standingEnabled} onChange={e => setStandingEnabled(e.target.checked)} />
+            <span>⏸️ Standing in Frame Alert (Vehicle parked in view &gt; time)</span>
+          </label>
+          {standingEnabled && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingLeft: 24 }}>
+              <span style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>Stand Limit (min):</span>
+              <input
+                type="number"
+                min={1}
+                max={43200}
+                placeholder={`Default (${defStand}m)`}
+                value={standingLimitMin}
+                onChange={e => setStandingLimitMin(e.target.value)}
+                style={{ width: 112, padding: '4px 7px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11, fontWeight: 600 }}
+              />
+              <button type="button" className="btn sm" onClick={() => setCalibModalMode('standing')}>
+                {standingZone ? '📦 Edit Zone Box' : '📦 Set Zone (Active Scope)'}
               </button>
             </div>
-            {rzList.length > 0 && (
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {rzList.map(z => (
-                  <span
-                    key={z.id}
-                    className="badge"
-                    style={{
-                      background: z.enabled ? '#ecfdf5' : '#f1f5f9',
-                      color: z.enabled ? '#047857' : '#64748b',
-                      border: `1px solid ${z.enabled ? '#a7f3d0' : '#cbd5e1'}`,
-                      fontSize: 9,
-                    }}
-                  >
-                    {z.name}: {z.allowed_types.map(t => t.toUpperCase()).join('/')} ONLY • {z.grace_sec}s{z.email_to ? ' • ✉️' : ''}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+          )}
+        </div>
 
-      <small style={{ color: '#64748b', fontSize: 10, lineHeight: 1.4 }}>
-        🕒 <b>Campus Long-Stay (&gt;2d / 30+ days)</b> is tracked automatically across every camera until Exit Gate departure.
-      </small>
+        {/* 4. Speed Limit Monitor */}
+        <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
+          <label className="check" style={{ paddingBottom: speedEnabled ? 6 : 0 }}>
+            <input
+              type="checkbox"
+              checked={speedEnabled}
+              onChange={e => {
+                const checked = e.target.checked;
+                setSpeedEnabled(checked);
+                if (checked && !parseSpeedCalibSafe(speedCalib)) {
+                  setSpeedCalib(JSON.stringify(DEFAULT_SPEED_CALIB));
+                }
+              }}
+            />
+            <span>⚡ Speed Limit Monitor (Calibrated km/h tracking)</span>
+          </label>
+          {speedEnabled && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingLeft: 24 }}>
+              <span style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>Speed Limit (km/h):</span>
+              <input
+                type="number"
+                min={5}
+                max={200}
+                step={1}
+                placeholder={`Default (${defSpeed} km/h)`}
+                value={speedLimitKmh}
+                onChange={e => setSpeedLimitKmh(e.target.value)}
+                style={{ width: 110, padding: '4px 7px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11, fontWeight: 600 }}
+              />
+              <button type="button" className="btn sm" onClick={() => setCalibModalMode('speed')}>
+                🎯 Calibrate Road Zone ({(parseSpeedCalibSafe(speedCalib) || DEFAULT_SPEED_CALIB).length_m}m × {(parseSpeedCalibSafe(speedCalib) || DEFAULT_SPEED_CALIB).width_m}m)
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* 5. Reserved Vehicle-Type Parking Zones */}
+        <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
+          <label className="check" style={{ paddingBottom: rzExpanded ? 6 : 0 }}>
+            <input
+              type="checkbox"
+              checked={rzExpanded}
+              onChange={e => {
+                const checked = e.target.checked;
+                setRzExpanded(checked);
+                if (setReservedZones && rzList.length > 0) {
+                  setReservedZones(rzList.map(z => ({ ...z, enabled: checked })));
+                }
+              }}
+            />
+            <span>
+              🚧 Reserved Vehicle-Type Zones ({rzList.length})
+            </span>
+          </label>
+          {rzExpanded && (
+            <div style={{ display: 'grid', gap: 6, paddingLeft: 24 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <small style={{ color: '#64748b', fontSize: 10 }}>
+                  Draw reserved bays (e.g. Ambulance Only) inside active scope to alert &amp; email if any other vehicle type parks inside.
+                </small>
+                <button type="button" className="btn sm" onClick={() => setRzModalOpen(true)}>
+                  {rzList.length > 0 ? `🎯 Edit Reserved Zones (${rzList.length})` : '+ Add Reserved Zone'}
+                </button>
+              </div>
+              {rzList.length > 0 && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {rzList.map(z => (
+                    <span
+                      key={z.id}
+                      className="badge"
+                      style={{
+                        background: z.enabled ? '#ecfdf5' : '#f1f5f9',
+                        color: z.enabled ? '#047857' : '#64748b',
+                        border: `1px solid ${z.enabled ? '#a7f3d0' : '#cbd5e1'}`,
+                        fontSize: 9,
+                      }}
+                    >
+                      {z.name}: {z.allowed_types.map(t => t.toUpperCase()).join('/')} ONLY • {z.grace_sec}s{z.email_to ? ' • ✉️' : ''}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* 6. Campus Long-Stay Note */}
+        <div style={{ padding: '7px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
+          <small style={{ color: '#475569', fontSize: 10, lineHeight: 1.4, display: 'block' }}>
+            🕒 <b>Campus Long-Stay (&gt;2d / 30+ days):</b> Tracked automatically from vehicles detected inside this camera&apos;s active scope until Exit Gate departure.
+          </small>
+        </div>
+      </div>
 
       <CameraCalibrationModal
         open={!!calibModalMode}
@@ -2111,25 +2156,13 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
               <span>Display Name</span>
               <input placeholder="e.g. Main Gate Entry" value={name} onChange={e => setName(e.target.value)} />
             </div>
-            <div className="form-row" style={{ marginBottom: 12 }}>
-              <div className="field" style={{ flex: 1, minWidth: 180 }}>
-                <span>Role / Zone</span>
-                <select value={role} onChange={e => setRole(e.target.value)}>
-                  {CAMERA_ROLE_OPTIONS.map(opt => (
-                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                  ))}
-                </select>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
-                <label className="check">
-                  <input type="checkbox" checked={anpr} onChange={e => setAnpr(e.target.checked)} />
-                  ANPR Enabled
-                </label>
-                <label className="check">
-                  <input type="checkbox" checked={crowdDetection} onChange={e => setCrowdDetection(e.target.checked)} />
-                  Crowd detection
-                </label>
-              </div>
+            <div className="field" style={{ marginBottom: 12 }}>
+              <span>Role / Zone</span>
+              <select value={role} onChange={e => setRole(e.target.value)}>
+                {CAMERA_ROLE_OPTIONS.map(opt => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
             </div>
             <GateCountingFields
               role={role}
@@ -2144,6 +2177,10 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
               setMasterZoneEnabled={setMasterZoneEnabled}
               masterZone={masterZone}
               setMasterZone={setMasterZone}
+              anpr={anpr}
+              setAnpr={setAnpr}
+              crowdDetection={crowdDetection}
+              setCrowdDetection={setCrowdDetection}
               standingEnabled={standingEnabled}
               setStandingEnabled={setStandingEnabled}
               standingLimitMin={standingLimitMin}
@@ -2291,25 +2328,13 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
               <span>Display Name</span>
               <input value={name} onChange={e => setName(e.target.value)} />
             </div>
-            <div className="form-row" style={{ marginBottom: 12 }}>
-              <div className="field" style={{ flex: 1, minWidth: 180 }}>
-                <span>Role / Zone</span>
-                <select value={role} onChange={e => setRole(e.target.value)}>
-                  {CAMERA_ROLE_OPTIONS.map(opt => (
-                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                  ))}
-                </select>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
-                <label className="check">
-                  <input type="checkbox" checked={anpr} onChange={e => setAnpr(e.target.checked)} />
-                  ANPR Enabled
-                </label>
-                <label className="check">
-                  <input type="checkbox" checked={crowdDetection} onChange={e => setCrowdDetection(e.target.checked)} />
-                  Crowd detection
-                </label>
-              </div>
+            <div className="field" style={{ marginBottom: 12 }}>
+              <span>Role / Zone</span>
+              <select value={role} onChange={e => setRole(e.target.value)}>
+                {CAMERA_ROLE_OPTIONS.map(opt => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
             </div>
             <GateCountingFields
               role={role}
@@ -2324,6 +2349,10 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
               setMasterZoneEnabled={setMasterZoneEnabled}
               masterZone={masterZone}
               setMasterZone={setMasterZone}
+              anpr={anpr}
+              setAnpr={setAnpr}
+              crowdDetection={crowdDetection}
+              setCrowdDetection={setCrowdDetection}
               standingEnabled={standingEnabled}
               setStandingEnabled={setStandingEnabled}
               standingLimitMin={standingLimitMin}

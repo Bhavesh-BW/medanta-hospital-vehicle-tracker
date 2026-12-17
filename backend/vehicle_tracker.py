@@ -6398,6 +6398,8 @@ class Engine:
 
         in_frame = Store._empty_vtype_bucket()
         for tid, tr in tracks.items():
+            if master_zone_pts and not _bbox_in_master_zone(tr['bbox'], fw, fh, master_zone_pts):
+                continue
             visible_now = (tr['misses'] == 0) or (tr['misses'] == 1 and tr['hits'] >= 3 and not tr.get('last_edge_clipped', False))
             if visible_now and (tr['hits'] >= 2 or tr['best_score'] >= 0.35):
                 vt = tr.get('resolved_type') or 'car'
@@ -6774,7 +6776,8 @@ class Engine:
         cdict = getattr(self, '_email_cooldowns', None)
         if lock is not None and cdict is not None:
             with lock:
-                if now_m - cdict.get(ckey, 0.0) < cooldown_s:
+                prev_m = cdict.get(ckey)
+                if prev_m is not None and (now_m - prev_m) < cooldown_s:
                     return
                 cdict[ckey] = now_m
                 if len(cdict) > 500:
@@ -7005,6 +7008,7 @@ class Engine:
         limit_min = float(dev_cfg.get('standing_limit_min') or rules_cfg.get('standing_limit_min', 10))
         limit_ms = limit_min * 60000.0
         zone_rect = parse_zone_rect(dev_cfg.get('standing_zone'))
+        mz_pts = parse_master_zone(dev_cfg.get('master_zone')) if dev_cfg.get('master_zone_enabled') else None
         slots = worker.setdefault('stationary_slots', {})
         ops = []
 
@@ -7019,6 +7023,16 @@ class Engine:
 
         used_slots = set()
         for tid, tr in tracks.items():
+            if mz_pts and not _bbox_in_master_zone(tr['bbox'], fw, fh, mz_pts):
+                if tr.get('stand_triggered') and tr.get('stand_key'):
+                    ops.append(('clear', tr['stand_key'], now_ms))
+                    slots.pop(tr['stand_key'], None)
+                    tr['stand_triggered'] = False
+                tr['stand_since_ms'] = None
+                tr['standing_sec'] = None
+                tr['standing_min'] = None
+                tr['standing_exceeded'] = False
+                continue
             if tr.get('misses', 0) > 0:
                 continue
             bx1, by1, bx2, by2 = tr['bbox']
@@ -7199,7 +7213,15 @@ class Engine:
                 ops.append(('clear', sl['alert_key'], now_ms))
 
         used_slots = set()
+        mz_pts = parse_master_zone((dev_cfg or {}).get('master_zone')) if (dev_cfg or {}).get('master_zone_enabled') else None
         for tid, tr in tracks.items():
+            if mz_pts and not _bbox_in_master_zone(tr['bbox'], fw, fh, mz_pts):
+                tr['rz_violations'] = []
+                for rz_st in (tr.get('rz_map') or {}).values():
+                    if rz_st.get('triggered') and rz_st.get('alert_key'):
+                        ops.append(('clear', rz_st['alert_key'], now_ms))
+                tr['rz_map'] = {}
+                continue
             if tr.get('misses', 0) > 0:
                 continue
             bx1, by1, bx2, by2 = tr['bbox']
@@ -7765,6 +7787,8 @@ class Engine:
                     fresh_plate_tids = {det['_tid'] for det in detections if '_tid' in det}
 
                     for tid, tr in tracks.items():
+                        if dev_master_zone_pts and not _bbox_in_master_zone(tr['bbox'], frame.shape[1], frame.shape[0], dev_master_zone_pts):
+                            continue
                         if dev_anpr and tr.get('best_crop_stale') and tr.get('best_plate_det') and not tr.get('sighting_id'):
                             stale_crops.append((tid, tr['bbox'], tr['best_plate_det']['bbox']))
                             tr['best_crop_stale'] = False
