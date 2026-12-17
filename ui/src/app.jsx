@@ -4797,7 +4797,38 @@ function RulesPanel({ rules, onUpdate }) {
             <input type="number" min={0} max={30} step={0.5} value={speedBufferKmh} onChange={e => setSpeedBufferKmh(e.target.value)} style={{ padding: '5px 8px' }} />
           </div>
         </div>
-        <div style={{ background: '#f8fafd', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }}>
+        <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px', display: 'grid', gap: 6 }}>
+          <div style={{ fontSize: 10, fontWeight: 800, color: '#334155', textTransform: 'uppercase', letterSpacing: 0.4 }}>
+            Overcrowding Trigger Config
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <div className="field">
+              <span>Max Vehicles (&gt; Limit)</span>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                step={1}
+                value={crowdMaxVehicles}
+                onChange={e => setCrowdMaxVehicles(e.target.value)}
+                style={{ padding: '5px 8px' }}
+              />
+            </div>
+            <div className="field">
+              <span>Min Duration (secs)</span>
+              <input
+                type="number"
+                min={0}
+                max={3600}
+                step={1}
+                value={crowdMinSeconds}
+                onChange={e => setCrowdMinSeconds(e.target.value)}
+                style={{ padding: '5px 8px' }}
+              />
+            </div>
+          </div>
+        </div>
+        <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }}>
           <label className="check" style={{ paddingBottom: alertEmailEnabled ? 6 : 0 }}>
             <input type="checkbox" checked={alertEmailEnabled} onChange={e => setAlertEmailEnabled(e.target.checked)} />
             Auto-Send Email on Violations (SES)
@@ -4816,49 +4847,6 @@ function RulesPanel({ rules, onUpdate }) {
               </div>
             </div>
           )}
-        </div>
-      </div>
-
-      {/* Overcrowding Trigger Rules */}
-      <div style={{ padding: '10px 12px', background: '#fff5f5', border: '1px solid #fecaca', borderRadius: 8, marginTop: 10, marginBottom: 4 }}>
-        <div style={{ fontSize: 11, fontWeight: 800, color: '#991b1b', marginBottom: 8 }}>
-          🚨 Overcrowding Trigger Config
-        </div>
-        <div className="field" style={{ marginBottom: 10 }}>
-          <span>Max Vehicles Threshold (triggers when &gt; limit)</span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <input type="range" min={1} max={30} step={1} value={Math.min(30, crowdMaxVehicles)} onChange={e => setCrowdMaxVehicles(Number(e.target.value))} style={{ flex: 1 }} />
-            <input
-              type="number"
-              min={1}
-              max={100}
-              value={crowdMaxVehicles}
-              onChange={e => setCrowdMaxVehicles(Number(e.target.value))}
-              style={{ width: 54, padding: '3px 6px', fontSize: 11, fontWeight: 700, borderRadius: 6, border: '1px solid #fca5a5', textAlign: 'center' }}
-            />
-          </div>
-          <small style={{ color: '#7f1d1d', fontSize: 10 }}>
-            Triggers when total detected vehicles exceed <b>{crowdMaxVehicles}</b> across any Crowd-enabled camera
-          </small>
-        </div>
-        <div className="field" style={{ marginBottom: 2 }}>
-          <span>Min Accumulation Time (seconds)</span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <input type="range" min={0} max={300} step={5} value={Math.min(300, crowdMinSeconds)} onChange={e => setCrowdMinSeconds(Number(e.target.value))} style={{ flex: 1 }} />
-            <input
-              type="number"
-              min={0}
-              max={3600}
-              value={crowdMinSeconds}
-              onChange={e => setCrowdMinSeconds(Number(e.target.value))}
-              style={{ width: 54, padding: '3px 6px', fontSize: 11, fontWeight: 700, borderRadius: 6, border: '1px solid #fca5a5', textAlign: 'center' }}
-            />
-          </div>
-          <small style={{ color: '#7f1d1d', fontSize: 10 }}>
-            {crowdMinSeconds === 0
-              ? '0s = Instant trigger governed by vehicle count alone'
-              : `Requires > ${crowdMaxVehicles} vehicles sustained for ${crowdMinSeconds}s`}
-          </small>
         </div>
       </div>
 
