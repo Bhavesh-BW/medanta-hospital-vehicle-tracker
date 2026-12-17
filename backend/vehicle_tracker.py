@@ -2401,7 +2401,7 @@ class Store:
         self._devices_cols = None
         with self.lock:
             self.db.executescript('''
-                CREATE TABLE IF NOT EXISTS devices(stream TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, anpr INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, url TEXT DEFAULT '', masks TEXT DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, gate_group TEXT DEFAULT '', count_enabled INTEGER NOT NULL DEFAULT 1, crowd_detection INTEGER NOT NULL DEFAULT 0, long_stay_enabled INTEGER NOT NULL DEFAULT 0, long_stay_limit_min INTEGER DEFAULT NULL, standing_enabled INTEGER NOT NULL DEFAULT 0, standing_limit_min INTEGER DEFAULT NULL, standing_zone TEXT DEFAULT '', speed_enabled INTEGER NOT NULL DEFAULT 0, speed_limit_kmh REAL DEFAULT NULL, speed_calib TEXT DEFAULT '', reserved_zones TEXT DEFAULT '[]', master_zone_enabled INTEGER NOT NULL DEFAULT 0, master_zone TEXT DEFAULT '');
+                CREATE TABLE IF NOT EXISTS devices(stream TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, anpr INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, url TEXT DEFAULT '', masks TEXT DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, gate_group TEXT DEFAULT '', count_enabled INTEGER NOT NULL DEFAULT 1, crowd_detection INTEGER NOT NULL DEFAULT 0, crowd_email_to TEXT DEFAULT '', long_stay_enabled INTEGER NOT NULL DEFAULT 0, long_stay_limit_min INTEGER DEFAULT NULL, standing_enabled INTEGER NOT NULL DEFAULT 0, standing_limit_min INTEGER DEFAULT NULL, standing_zone TEXT DEFAULT '', standing_email_to TEXT DEFAULT '', speed_enabled INTEGER NOT NULL DEFAULT 0, speed_limit_kmh REAL DEFAULT NULL, speed_calib TEXT DEFAULT '', speed_email_to TEXT DEFAULT '', reserved_zones TEXT DEFAULT '[]', master_zone_enabled INTEGER NOT NULL DEFAULT 0, master_zone TEXT DEFAULT '');
                 CREATE TABLE IF NOT EXISTS sightings(id TEXT PRIMARY KEY, stream TEXT NOT NULL, plate TEXT NOT NULL, confidence REAL, ts INTEGER NOT NULL, photo BLOB, plate_photo BLOB);
                 CREATE INDEX IF NOT EXISTS sight_plate ON sightings(plate, ts);
                 CREATE INDEX IF NOT EXISTS sight_ts ON sightings(ts);
@@ -2515,14 +2515,17 @@ class Store:
                 ("devices", "gate_group", "TEXT DEFAULT ''"),
                 ("devices", "count_enabled", "INTEGER NOT NULL DEFAULT 1"),
                 ("devices", "crowd_detection", "INTEGER NOT NULL DEFAULT 0"),
+                ("devices", "crowd_email_to", "TEXT DEFAULT ''"),
                 ("devices", "long_stay_enabled", "INTEGER NOT NULL DEFAULT 0"),
                 ("devices", "long_stay_limit_min", "INTEGER DEFAULT NULL"),
                 ("devices", "standing_enabled", "INTEGER NOT NULL DEFAULT 0"),
                 ("devices", "standing_limit_min", "INTEGER DEFAULT NULL"),
                 ("devices", "standing_zone", "TEXT DEFAULT ''"),
+                ("devices", "standing_email_to", "TEXT DEFAULT ''"),
                 ("devices", "speed_enabled", "INTEGER NOT NULL DEFAULT 0"),
                 ("devices", "speed_limit_kmh", "REAL DEFAULT NULL"),
                 ("devices", "speed_calib", "TEXT DEFAULT ''"),
+                ("devices", "speed_email_to", "TEXT DEFAULT ''"),
                 ("devices", "reserved_zones", "TEXT DEFAULT '[]'"),
                 ("devices", "master_zone_enabled", "INTEGER NOT NULL DEFAULT 0"),
                 ("devices", "master_zone", "TEXT DEFAULT ''"),
@@ -3258,14 +3261,17 @@ class Store:
             d['gate_group'] = normalize_gate_group(d.get('gate_group', ''), display=True)
             d['count_enabled'] = bool(d.get('count_enabled', 1))
             d['crowd_detection'] = bool(d.get('crowd_detection', 0))
+            d['crowd_email_to'] = str(d.get('crowd_email_to') or '')
             d['long_stay_enabled'] = bool(d.get('long_stay_enabled', 0))
             d['long_stay_limit_min'] = int(d['long_stay_limit_min']) if d.get('long_stay_limit_min') is not None else None
             d['standing_enabled'] = bool(d.get('standing_enabled', 0))
             d['standing_limit_min'] = int(d['standing_limit_min']) if d.get('standing_limit_min') is not None else None
             d['standing_zone'] = str(d.get('standing_zone') or '')
+            d['standing_email_to'] = str(d.get('standing_email_to') or '')
             d['speed_enabled'] = bool(d.get('speed_enabled', 0))
             d['speed_limit_kmh'] = float(d['speed_limit_kmh']) if d.get('speed_limit_kmh') is not None else None
             d['speed_calib'] = str(d.get('speed_calib') or '')
+            d['speed_email_to'] = str(d.get('speed_email_to') or '')
             d['reserved_zones'] = parse_reserved_zones(d.get('reserved_zones'))
             d['master_zone_enabled'] = bool(d.get('master_zone_enabled', 0))
             d['master_zone'] = str(d.get('master_zone') or '')
@@ -3274,9 +3280,9 @@ class Store:
             self._devices_cache = [dict(d) for d in result]
         return result
     def add_device(self, stream, name, role, anpr=True, url='', masks=None, enabled=True, gate_group='', count_enabled=True,
-                   crowd_detection=False, long_stay_enabled=False, long_stay_limit_min=None, standing_enabled=False,
-                   standing_limit_min=None, standing_zone='', speed_enabled=False, speed_limit_kmh=None, speed_calib='',
-                   reserved_zones=None, master_zone_enabled=False, master_zone=''):
+                   crowd_detection=False, crowd_email_to='', long_stay_enabled=False, long_stay_limit_min=None, standing_enabled=False,
+                   standing_limit_min=None, standing_zone='', standing_email_to='', speed_enabled=False, speed_limit_kmh=None, speed_calib='',
+                   speed_email_to='', reserved_zones=None, master_zone_enabled=False, master_zone=''):
         url = str(url or '').strip()
         if not stream and url:
             clean = url.split('?')[0].rstrip('/')
@@ -3296,6 +3302,9 @@ class Store:
         sp_lim = round(min(200.0, max(5.0, float(speed_limit_kmh))), 1) if speed_limit_kmh not in (None, '') else None
         st_zone = normalize_zone_rect(standing_zone)
         sp_cal = normalize_speed_calib(speed_calib)
+        crowd_mail = ', '.join(_parse_email_list(crowd_email_to))[:240]
+        stand_mail = ', '.join(_parse_email_list(standing_email_to))[:240]
+        speed_mail = ', '.join(_parse_email_list(speed_email_to))[:240]
         rz_json = normalize_reserved_zones(reserved_zones)
         mz_json = normalize_master_zone(master_zone)
         with self.lock:
@@ -3320,6 +3329,8 @@ class Store:
                 data_map['count_enabled'] = 1 if count_enabled else 0
             if 'crowd_detection' in cols:
                 data_map['crowd_detection'] = 1 if crowd_detection else 0
+            if 'crowd_email_to' in cols:
+                data_map['crowd_email_to'] = crowd_mail
             if 'long_stay_enabled' in cols:
                 data_map['long_stay_enabled'] = 1 if long_stay_enabled else 0
             if 'long_stay_limit_min' in cols:
@@ -3330,12 +3341,16 @@ class Store:
                 data_map['standing_limit_min'] = st_lim
             if 'standing_zone' in cols:
                 data_map['standing_zone'] = st_zone
+            if 'standing_email_to' in cols:
+                data_map['standing_email_to'] = stand_mail
             if 'speed_enabled' in cols:
                 data_map['speed_enabled'] = 1 if speed_enabled else 0
             if 'speed_limit_kmh' in cols:
                 data_map['speed_limit_kmh'] = sp_lim
             if 'speed_calib' in cols:
                 data_map['speed_calib'] = sp_cal
+            if 'speed_email_to' in cols:
+                data_map['speed_email_to'] = speed_mail
             if 'reserved_zones' in cols:
                 data_map['reserved_zones'] = rz_json
             if 'master_zone_enabled' in cols:
@@ -5817,6 +5832,7 @@ class Engine:
             speed_enabled = False
             speed_limit_kmh = 20.0
             speed_buffer_kmh = 2.0
+            speed_email_to = ''
             speed_calib_str = ''
             speed_calib_obj = None
             speed_H = None
@@ -5900,6 +5916,7 @@ class Engine:
                     speed_enabled = bool(d_cfg.get('speed_enabled'))
                     speed_limit_kmh = float(d_cfg.get('speed_limit_kmh') or r_cfg.get('speed_limit_kmh', 20.0))
                     speed_buffer_kmh = float(r_cfg.get('speed_buffer_kmh', 2.0))
+                    speed_email_to = str(d_cfg.get('speed_email_to') or '')
                     speed_calib_str = str(d_cfg.get('speed_calib') or '')
                     speed_calib_obj = (parse_speed_calib(speed_calib_str) or DEFAULT_SPEED_CALIB) if speed_enabled else None
                     standing_enabled = bool(d_cfg.get('standing_enabled'))
@@ -5948,7 +5965,8 @@ class Engine:
                         frame, now, active_v, cur_scan_seq, last_scan_seq_seen,
                         prev_gray, prev_gray_ts, nom_dt, is_file,
                         speed_H, speed_poly, speed_tracks, stream,
-                        d_cfg.get('name', stream), speed_limit_kmh, speed_buffer_kmh
+                        d_cfg.get('name', stream), speed_limit_kmh, speed_buffer_kmh,
+                        speed_email_to=speed_email_to
                     )
                 elif not speed_enabled:
                     prev_gray = None
@@ -6815,15 +6833,16 @@ class Engine:
         """Send SES auto-email advisory asynchronously with cooldown deduplication."""
         atype = str(alert_row.get('alert_type', 'standing')).lower()
         det = alert_row.get('details') if isinstance(alert_row.get('details'), dict) else {}
-        zone_raw_to = str(det.get('email_to') or '').strip() if atype == 'zone_violation' else ''
-        zone_to = [x.strip() for x in zone_raw_to.split(',') if '@' in x]
-        if zone_to:
-            to_list = zone_to
-        elif rules_cfg and rules_cfg.get('alert_email_enabled'):
-            raw_to = str(rules_cfg.get('alert_email_to') or '')
-            to_list = [x.strip() for x in raw_to.split(',') if '@' in x]
-        else:
-            return
+        dev_email_map = {
+            'standing': 'standing_email_to',
+            'overspeed': 'speed_email_to',
+            'crowd': 'crowd_email_to',
+            'overcrowding': 'crowd_email_to',
+        }
+        raw_custom = str(det.get('email_to') or (dev_cfg or {}).get(dev_email_map.get(atype, ''), '') or '').strip()
+        to_list = _parse_email_list(raw_custom)
+        if not to_list and rules_cfg and rules_cfg.get('alert_email_enabled'):
+            to_list = _parse_email_list(rules_cfg.get('alert_email_to'))
         if not to_list:
             return
         cooldown_s = int((rules_cfg or {}).get('alert_email_cooldown_min', 30) or 30) * 60.0
@@ -6874,9 +6893,79 @@ class Engine:
 
         threading.Thread(target=_send, daemon=True).start()
 
+    def _dispatch_crowd_email_async(self, eid, cam_name, stream, cnt, thr, dur_s, bd, ts_ms, snap_b, dev_cfg, rules_cfg):
+        """Send automatic SES overcrowding advisory email to per-camera or global recipients."""
+        to_list = _parse_email_list((dev_cfg or {}).get('crowd_email_to'))
+        if not to_list and rules_cfg and rules_cfg.get('alert_email_enabled'):
+            to_list = _parse_email_list(rules_cfg.get('alert_email_to'))
+        if not to_list:
+            return
+        cooldown_s = int((rules_cfg or {}).get('alert_email_cooldown_min', 30) or 30) * 60.0
+        ckey = ('overcrowding', str(stream or ''), '', str(stream or eid))
+        now_m = time.monotonic()
+        lock = getattr(self, '_email_lock', None)
+        cdict = getattr(self, '_email_cooldowns', None)
+        if lock is not None and cdict is not None:
+            with lock:
+                prev_m = cdict.get(ckey)
+                if prev_m is not None and (now_m - prev_m) < cooldown_s:
+                    return
+                cdict[ckey] = now_m
+
+        def _send_crowd():
+            try:
+                veh_b64 = base64.b64encode(snap_b).decode('ascii') if snap_b else None
+                bd_dict = bd if isinstance(bd, dict) else {}
+                bd_str = ', '.join(
+                    f"{k.title()}: {int(v)}" for k, v in bd_dict.items()
+                    if k != 'total' and int(v or 0) > 0
+                ) or f"Total: {cnt}"
+                subj = f"🚨 Overcrowding Alert ({cnt}/{thr} vehicles) — {cam_name}"
+                title = f"🚨 Vehicle Overcrowding Advisory — {cam_name}"
+                summary = (
+                    f"{cnt} vehicles detected simultaneously on {cam_name} "
+                    f"(configured threshold: >{thr} vehicles). Automatic dispatch triggered."
+                )
+                meta = {
+                    'Camera': cam_name,
+                    'Vehicles In Frame': f"{cnt} (Limit: {thr})",
+                    'Breakdown': bd_str,
+                    'Trigger Duration': f"{round(float(dur_s or 0), 1)}s",
+                    'Detected At (IST)': to_ist_strftime((ts_ms or int(time.time() * 1000)) / 1000.0),
+                }
+                custom_html = build_overcrowding_email_html(
+                    subject=subj, title=title, summary=summary, metadata=meta,
+                    status_tag='active', has_vehicle_photo=bool(veh_b64),
+                )
+                resp = relay_email_dispatch({
+                    'to': to_list,
+                    'subject': subj,
+                    'alert_type': 'general_alert',
+                    'title': title,
+                    'summary': summary,
+                    'metadata': meta,
+                    'face_crop_base64': None,
+                    'body_crop_base64': veh_b64,
+                    'custom_html': custom_html,
+                })
+                record_crowd_dispatch(
+                    self.store,
+                    ref_id=str(eid or ''),
+                    stream=str(stream or ''),
+                    recipients=to_list,
+                    subject=subj,
+                    note='Auto-Email Dispatch on Overcrowding Alert',
+                    message_id=str((resp or {}).get('message_id') or ''),
+                )
+            except Exception as exc:
+                print(f"[Crowd Email note] {stream}: {exc}", flush=True)
+
+        threading.Thread(target=_send_crowd, daemon=True).start()
+
     def _step_capture_speed(self, frame, now, active_v, cur_scan_seq, last_scan_seq_seen,
                             prev_gray, prev_gray_ts, nom_dt, is_file,
-                            H, poly, speed_tracks, stream, cam_name, limit_kmh, buffer_kmh):
+                            H, poly, speed_tracks, stream, cam_name, limit_kmh, buffer_kmh,
+                            speed_email_to=''):
         """Measure smoothed real-world vehicle speeds (km/h) in capture thread without disturbing ONNX."""
         fh, fw = frame.shape[:2]
         scale = 0.5 if fw > 800 else 1.0
@@ -7041,12 +7130,14 @@ class Engine:
                             started_at=started_ms,
                             triggered_at=now_ms,
                             updated_at=now_ms,
-                            details={'calibrated': True, 'samples': samples_cnt, 'buffer_kmh': buffer_kmh},
+                            details={'calibrated': True, 'samples': samples_cnt, 'buffer_kmh': buffer_kmh, 'email_to': speed_email_to},
                             photo=ph_b,
                             plate_photo=pl_b,
                         )
                         if ar.get('is_new'):
-                            self._dispatch_violation_email_async(ar, {'name': cam_name, 'stream': stream}, rules_snap)
+                            self._dispatch_violation_email_async(
+                                ar, {'name': cam_name, 'stream': stream, 'speed_email_to': speed_email_to}, rules_snap
+                            )
                     except Exception as exc:
                         print(f"[Speed Alert error] {stream}: {exc}", flush=True)
 
@@ -7632,6 +7723,7 @@ class Engine:
                     updated_at=u_ms,
                     details={
                         'zone': dev_cfg.get('standing_zone') or 'full_frame',
+                        'email_to': dev_cfg.get('standing_email_to', ''),
                         'track_id': tid_s,
                         'capture_mode': cap_mode,
                     },
@@ -7695,6 +7787,9 @@ class Engine:
                 )
                 self.store.save_overcrowding_event(
                     stream, dev_name, cnt, thr, dur_s, bd, ts_ms, snapshot=snap_b, eid=eid
+                )
+                self._dispatch_crowd_email_async(
+                    eid, dev_name, stream, cnt, thr, dur_s, bd, ts_ms, snap_b, dev_cfg, rules_cfg
                 )
             elif op_kind == 'update':
                 _, eid, cnt, peak_c, dur_s, bd, is_peak = crowd_op
@@ -8625,14 +8720,17 @@ class Handler(BaseHTTPRequestHandler):
                     gate_group=data.get('gate_group', ''),
                     count_enabled=data.get('count_enabled', True),
                     crowd_detection=bool(data.get('crowd_detection', False)),
+                    crowd_email_to=data.get('crowd_email_to', prev.get('crowd_email_to', '') if prev else ''),
                     long_stay_enabled=data.get('long_stay_enabled', prev.get('long_stay_enabled', False) if prev else False),
                     long_stay_limit_min=data.get('long_stay_limit_min', prev.get('long_stay_limit_min') if prev else None),
                     standing_enabled=data.get('standing_enabled', False),
                     standing_limit_min=data.get('standing_limit_min'),
                     standing_zone=data.get('standing_zone', ''),
+                    standing_email_to=data.get('standing_email_to', prev.get('standing_email_to', '') if prev else ''),
                     speed_enabled=data.get('speed_enabled', False),
                     speed_limit_kmh=data.get('speed_limit_kmh'),
                     speed_calib=data.get('speed_calib', ''),
+                    speed_email_to=data.get('speed_email_to', prev.get('speed_email_to', '') if prev else ''),
                     reserved_zones=data.get('reserved_zones', prev.get('reserved_zones', []) if prev else []),
                     master_zone_enabled=data.get('master_zone_enabled', prev.get('master_zone_enabled', False) if prev else False),
                     master_zone=data.get('master_zone', prev.get('master_zone', '') if prev else ''),

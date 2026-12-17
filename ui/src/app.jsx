@@ -679,14 +679,6 @@ function ReservedZonesModal({ open, stream, initialZones, rules, masterZoneEnabl
     setActivePtIdx(0);
   };
 
-  const addQuickEmail = (email) => {
-    if (!activeZone) return;
-    const existing = String(activeZone.email_to || '').split(',').map(x => x.trim()).filter(Boolean);
-    if (!existing.includes(email)) {
-      updateActive({ email_to: [...existing, email].join(', ') });
-    }
-  };
-
   const snapUrl = stream ? `${API}/devices/${stream}/frame.jpg?t=${snapVer}` : null;
   const mzPolyStr = mzRefPts ? mzRefPts.map(p => `${(p[0] * 100).toFixed(2)},${(p[1] * 100).toFixed(2)}`).join(' ') : '';
 
@@ -920,26 +912,10 @@ function ReservedZonesModal({ open, stream, initialZones, rules, masterZoneEnabl
                   </div>
                 </div>
 
-                <div className="field" style={{ margin: 0 }}>
-                  <span>Auto-Email Dispatch Recipients (comma-separated, optional)</span>
-                  <input
-                    value={activeZone.email_to || ''}
-                    placeholder="Leave blank to use Global Rules email, or add e.g. security.desk@medanta.org"
-                    onChange={e => updateActive({ email_to: e.target.value.slice(0, 240) })}
-                  />
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
-                    {[
-                      { label: '+ Emergency Desk', email: 'emergency.desk@medanta.org' },
-                      { label: '+ Security Control', email: 'security.desk@medanta.org' },
-                      { label: '+ Operations Lead', email: 'ops.lead@medanta.org' },
-                      { label: '+ My Email', email: 'bellwetherinbox01@gmail.com' },
-                    ].map(p => (
-                      <button key={p.email} type="button" className="btn sm" style={{ fontSize: 10, padding: '2px 8px' }} onClick={() => addQuickEmail(p.email)}>
-                        {p.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <AutoEmailRecipientsField
+                  value={activeZone.email_to || ''}
+                  onChange={val => updateActive({ email_to: val })}
+                />
               </div>
             ) : (
               <div className="notice" style={{ background: '#f8fafc', borderColor: '#e2e8f0', color: '#475569' }}>
@@ -959,18 +935,54 @@ function ReservedZonesModal({ open, stream, initialZones, rules, masterZoneEnabl
   );
 }
 
+const QUICK_EMAIL_PRESETS = [
+  { label: '+ Emergency Desk', email: 'emergency.desk@medanta.org' },
+  { label: '+ Security Control', email: 'security.desk@medanta.org' },
+  { label: '+ Operations Lead', email: 'ops.lead@medanta.org' },
+  { label: '+ My Email', email: 'bellwetherinbox01@gmail.com' },
+];
+
+function AutoEmailRecipientsField({ value = '', onChange, label = 'Auto-Email Dispatch Recipients (comma-separated, optional)' }) {
+  const addQuickEmail = (email) => {
+    const existing = String(value || '').split(',').map(x => x.trim()).filter(Boolean);
+    if (!existing.includes(email)) {
+      onChange([...existing, email].join(', ').slice(0, 240));
+    }
+  };
+  return (
+    <div className="field" style={{ margin: 0, width: '100%' }}>
+      <span>{label}</span>
+      <input
+        value={value || ''}
+        placeholder="Leave blank to use Global Rules email, or add e.g. security.desk@medanta.org"
+        onChange={e => onChange(e.target.value.slice(0, 240))}
+      />
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+        {QUICK_EMAIL_PRESETS.map(p => (
+          <button key={p.email} type="button" className="btn sm" style={{ fontSize: 10, padding: '2px 8px' }} onClick={() => addQuickEmail(p.email)}>
+            {p.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function CameraComplianceFields({
   stream,
   masterZoneEnabled, setMasterZoneEnabled,
   masterZone, setMasterZone,
   anpr, setAnpr,
   crowdDetection, setCrowdDetection,
+  crowdEmailTo = '', setCrowdEmailTo,
   standingEnabled, setStandingEnabled,
   standingLimitMin, setStandingLimitMin,
   standingZone, setStandingZone,
+  standingEmailTo = '', setStandingEmailTo,
   speedEnabled, setSpeedEnabled,
   speedLimitKmh, setSpeedLimitKmh,
   speedCalib, setSpeedCalib,
+  speedEmailTo = '', setSpeedEmailTo,
   reservedZones = [], setReservedZones,
   rules,
 }) {
@@ -1065,14 +1077,20 @@ function CameraComplianceFields({
 
         {/* 2. Crowd / Overcrowding Detection */}
         <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
-          <label className="check" style={{ paddingBottom: 2 }}>
+          <label className="check" style={{ paddingBottom: crowdDetection ? 6 : 2 }}>
             <input type="checkbox" checked={Boolean(crowdDetection)} onChange={e => setCrowdDetection && setCrowdDetection(e.target.checked)} />
             <span>🚨 Crowd Detection (Frame Overcrowding Alert)</span>
           </label>
-          <div style={{ paddingLeft: 24 }}>
+          <div style={{ paddingLeft: 24, display: 'grid', gap: 8 }}>
             <small style={{ color: '#64748b', fontSize: 10 }}>
               Triggers overcrowding alert when &gt; {defCrowdMax} vehicles remain inside active scope for {defCrowdSec}s.
             </small>
+            {crowdDetection && (
+              <AutoEmailRecipientsField
+                value={crowdEmailTo}
+                onChange={v => setCrowdEmailTo && setCrowdEmailTo(v)}
+              />
+            )}
           </div>
         </div>
 
@@ -1083,25 +1101,31 @@ function CameraComplianceFields({
             <span>⏸️ Standing in Frame Alert (Vehicle parked in view &gt; time)</span>
           </label>
           {standingEnabled && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingLeft: 24 }}>
-              <span style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>Stand Limit (min):</span>
-              <input
-                type="number"
-                min={1}
-                max={43200}
-                placeholder={`Default (${defStand}m)`}
-                value={standingLimitMin}
-                onChange={e => setStandingLimitMin(e.target.value)}
-                style={{ width: 112, padding: '4px 7px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11, fontWeight: 600 }}
-              />
-              <button type="button" className="btn sm" onClick={() => setStandingModalOpen(true)}>
-                {standingPts ? `📐 Edit Standing Polygon (${standingPts.length} pts)` : '📐 Draw Standing Polygon'}
-              </button>
-              {standingPts && (
-                <button type="button" className="btn sm" onClick={() => setStandingZone('')}>
-                  Clear Sub-Zone
+            <div style={{ display: 'grid', gap: 8, paddingLeft: 24 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>Stand Limit (min):</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={43200}
+                  placeholder={`Default (${defStand}m)`}
+                  value={standingLimitMin}
+                  onChange={e => setStandingLimitMin(e.target.value)}
+                  style={{ width: 112, padding: '4px 7px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11, fontWeight: 600 }}
+                />
+                <button type="button" className="btn sm" onClick={() => setStandingModalOpen(true)}>
+                  {standingPts ? `📐 Edit Standing Polygon (${standingPts.length} pts)` : '📐 Draw Standing Polygon'}
                 </button>
-              )}
+                {standingPts && (
+                  <button type="button" className="btn sm" onClick={() => setStandingZone('')}>
+                    Clear Sub-Zone
+                  </button>
+                )}
+              </div>
+              <AutoEmailRecipientsField
+                value={standingEmailTo}
+                onChange={v => setStandingEmailTo && setStandingEmailTo(v)}
+              />
             </div>
           )}
         </div>
@@ -1117,21 +1141,27 @@ function CameraComplianceFields({
             <span>⚡ Speed Limit Monitor (Auto {masterZoneEnabled ? 'Master Zone' : 'Full Frame'} tracking)</span>
           </label>
           {speedEnabled && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingLeft: 24 }}>
-              <span style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>Speed Limit (km/h):</span>
-              <input
-                type="number"
-                min={5}
-                max={200}
-                step={1}
-                placeholder={`Default (${defSpeed} km/h)`}
-                value={speedLimitKmh}
-                onChange={e => setSpeedLimitKmh(e.target.value)}
-                style={{ width: 110, padding: '4px 7px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11, fontWeight: 600 }}
+            <div style={{ display: 'grid', gap: 8, paddingLeft: 24 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>Speed Limit (km/h):</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={200}
+                  step={1}
+                  placeholder={`Default (${defSpeed} km/h)`}
+                  value={speedLimitKmh}
+                  onChange={e => setSpeedLimitKmh(e.target.value)}
+                  style={{ width: 110, padding: '4px 7px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11, fontWeight: 600 }}
+                />
+                <small style={{ color: '#64748b', fontSize: 10 }}>
+                  Automatically measures across {masterZoneEnabled ? 'Master Zone Only' : 'Full Frame'} — no speed zone marking required.
+                </small>
+              </div>
+              <AutoEmailRecipientsField
+                value={speedEmailTo}
+                onChange={v => setSpeedEmailTo && setSpeedEmailTo(v)}
               />
-              <small style={{ color: '#64748b', fontSize: 10 }}>
-                Automatically measures across {masterZoneEnabled ? 'Master Zone Only' : 'Full Frame'} — no speed zone marking required.
-              </small>
             </div>
           )}
         </div>
@@ -2014,14 +2044,17 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
   const [role, setRole] = useState('checkpoint');
   const [anpr, setAnpr] = useState(true);
   const [crowdDetection, setCrowdDetection] = useState(false);
+  const [crowdEmailTo, setCrowdEmailTo] = useState('');
   const [gateGroup, setGateGroup] = useState('');
   const [countEnabled, setCountEnabled] = useState(true);
   const [standingEnabled, setStandingEnabled] = useState(false);
   const [standingLimitMin, setStandingLimitMin] = useState('');
   const [standingZone, setStandingZone] = useState('');
+  const [standingEmailTo, setStandingEmailTo] = useState('');
   const [speedEnabled, setSpeedEnabled] = useState(false);
   const [speedLimitKmh, setSpeedLimitKmh] = useState('');
   const [speedCalib, setSpeedCalib] = useState('');
+  const [speedEmailTo, setSpeedEmailTo] = useState('');
   const [reservedZones, setReservedZones] = useState([]);
   const [masterZoneEnabled, setMasterZoneEnabled] = useState(false);
   const [masterZone, setMasterZone] = useState('');
@@ -2061,14 +2094,17 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
         role,
         anpr,
         crowd_detection: crowdDetection,
+        crowd_email_to: crowdEmailTo.trim(),
         gate_group: gateGroup.trim(),
         count_enabled: countEnabled,
         standing_enabled: Boolean(standingEnabled),
         standing_limit_min: standingLimitMin !== '' && Number.isFinite(Number(standingLimitMin)) ? Number(standingLimitMin) : null,
         standing_zone: standingZone || '',
+        standing_email_to: standingEmailTo.trim(),
         speed_enabled: Boolean(speedEnabled),
         speed_limit_kmh: speedLimitKmh !== '' && Number.isFinite(Number(speedLimitKmh)) ? Number(speedLimitKmh) : null,
         speed_calib: speedCalib || '',
+        speed_email_to: speedEmailTo.trim(),
         reserved_zones: parseReservedZonesSafe(reservedZones),
         master_zone_enabled: Boolean(masterZoneEnabled),
         master_zone: masterZone || '',
@@ -2076,9 +2112,9 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
       if (result?.error) throw new Error(result.error);
       saveCrowdDetectionFlag(stream, crowdDetection);
       onAdd(result);
-      setUrl(''); setName(''); setRole('checkpoint'); setAnpr(true); setCrowdDetection(false); setGateGroup(''); setCountEnabled(true);
-      setStandingEnabled(false); setStandingLimitMin(''); setStandingZone('');
-      setSpeedEnabled(false); setSpeedLimitKmh(''); setSpeedCalib('');
+      setUrl(''); setName(''); setRole('checkpoint'); setAnpr(true); setCrowdDetection(false); setCrowdEmailTo(''); setGateGroup(''); setCountEnabled(true);
+      setStandingEnabled(false); setStandingLimitMin(''); setStandingZone(''); setStandingEmailTo('');
+      setSpeedEnabled(false); setSpeedLimitKmh(''); setSpeedCalib(''); setSpeedEmailTo('');
       setReservedZones([]);
       setMasterZoneEnabled(false); setMasterZone('');
       onClose();
@@ -2135,18 +2171,24 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
               setAnpr={setAnpr}
               crowdDetection={crowdDetection}
               setCrowdDetection={setCrowdDetection}
+              crowdEmailTo={crowdEmailTo}
+              setCrowdEmailTo={setCrowdEmailTo}
               standingEnabled={standingEnabled}
               setStandingEnabled={setStandingEnabled}
               standingLimitMin={standingLimitMin}
               setStandingLimitMin={setStandingLimitMin}
               standingZone={standingZone}
               setStandingZone={setStandingZone}
+              standingEmailTo={standingEmailTo}
+              setStandingEmailTo={setStandingEmailTo}
               speedEnabled={speedEnabled}
               setSpeedEnabled={setSpeedEnabled}
               speedLimitKmh={speedLimitKmh}
               setSpeedLimitKmh={setSpeedLimitKmh}
               speedCalib={speedCalib}
               setSpeedCalib={setSpeedCalib}
+              speedEmailTo={speedEmailTo}
+              setSpeedEmailTo={setSpeedEmailTo}
               reservedZones={reservedZones}
               setReservedZones={setReservedZones}
               rules={rules}
@@ -2174,14 +2216,17 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
   const [crowdDetection, setCrowdDetection] = useState(() => (
     device?.crowd_detection !== undefined ? Boolean(device.crowd_detection) : loadCrowdDetectionFlag(device?.stream)
   ));
+  const [crowdEmailTo, setCrowdEmailTo] = useState(device?.crowd_email_to || '');
   const [gateGroup, setGateGroup] = useState(device?.gate_group || '');
   const [countEnabled, setCountEnabled] = useState(device?.count_enabled ?? true);
   const [standingEnabled, setStandingEnabled] = useState(Boolean(device?.standing_enabled));
   const [standingLimitMin, setStandingLimitMin] = useState(device?.standing_limit_min ?? '');
   const [standingZone, setStandingZone] = useState(device?.standing_zone || '');
+  const [standingEmailTo, setStandingEmailTo] = useState(device?.standing_email_to || '');
   const [speedEnabled, setSpeedEnabled] = useState(Boolean(device?.speed_enabled));
   const [speedLimitKmh, setSpeedLimitKmh] = useState(device?.speed_limit_kmh ?? '');
   const [speedCalib, setSpeedCalib] = useState(device?.speed_calib || '');
+  const [speedEmailTo, setSpeedEmailTo] = useState(device?.speed_email_to || '');
   const [reservedZones, setReservedZones] = useState(() => parseReservedZonesSafe(device?.reserved_zones));
   const [masterZoneEnabled, setMasterZoneEnabled] = useState(Boolean(device?.master_zone_enabled));
   const [masterZone, setMasterZone] = useState(device?.master_zone || '');
@@ -2197,14 +2242,17 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
       setCrowdDetection(
         device.crowd_detection !== undefined ? Boolean(device.crowd_detection) : loadCrowdDetectionFlag(device.stream)
       );
+      setCrowdEmailTo(device.crowd_email_to || '');
       setGateGroup(device.gate_group || '');
       setCountEnabled(Boolean(device.count_enabled ?? true));
       setStandingEnabled(Boolean(device.standing_enabled));
       setStandingLimitMin(device.standing_limit_min ?? '');
       setStandingZone(device.standing_zone || '');
+      setStandingEmailTo(device.standing_email_to || '');
       setSpeedEnabled(Boolean(device.speed_enabled));
       setSpeedLimitKmh(device.speed_limit_kmh ?? '');
       setSpeedCalib(device.speed_calib || '');
+      setSpeedEmailTo(device.speed_email_to || '');
       setReservedZones(parseReservedZonesSafe(device.reserved_zones));
       setMasterZoneEnabled(Boolean(device.master_zone_enabled));
       setMasterZone(device.master_zone || '');
@@ -2227,14 +2275,17 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
         role,
         anpr: Boolean(anpr),
         crowd_detection: crowdDetection,
+        crowd_email_to: crowdEmailTo.trim(),
         gate_group: gateGroup.trim(),
         count_enabled: Boolean(countEnabled),
         standing_enabled: Boolean(standingEnabled),
         standing_limit_min: standingLimitMin !== '' && Number.isFinite(Number(standingLimitMin)) ? Number(standingLimitMin) : null,
         standing_zone: standingZone || '',
+        standing_email_to: standingEmailTo.trim(),
         speed_enabled: Boolean(speedEnabled),
         speed_limit_kmh: speedLimitKmh !== '' && Number.isFinite(Number(speedLimitKmh)) ? Number(speedLimitKmh) : null,
         speed_calib: speedCalib || '',
+        speed_email_to: speedEmailTo.trim(),
         reserved_zones: parseReservedZonesSafe(reservedZones),
         master_zone_enabled: Boolean(masterZoneEnabled),
         master_zone: masterZone || '',
@@ -2307,18 +2358,24 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
               setAnpr={setAnpr}
               crowdDetection={crowdDetection}
               setCrowdDetection={setCrowdDetection}
+              crowdEmailTo={crowdEmailTo}
+              setCrowdEmailTo={setCrowdEmailTo}
               standingEnabled={standingEnabled}
               setStandingEnabled={setStandingEnabled}
               standingLimitMin={standingLimitMin}
               setStandingLimitMin={setStandingLimitMin}
               standingZone={standingZone}
               setStandingZone={setStandingZone}
+              standingEmailTo={standingEmailTo}
+              setStandingEmailTo={setStandingEmailTo}
               speedEnabled={speedEnabled}
               setSpeedEnabled={setSpeedEnabled}
               speedLimitKmh={speedLimitKmh}
               setSpeedLimitKmh={setSpeedLimitKmh}
               speedCalib={speedCalib}
               setSpeedCalib={setSpeedCalib}
+              speedEmailTo={speedEmailTo}
+              setSpeedEmailTo={setSpeedEmailTo}
               reservedZones={reservedZones}
               setReservedZones={setReservedZones}
               rules={rules}
