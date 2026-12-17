@@ -3514,24 +3514,63 @@ class Store:
                 (max(0, int(since_ms or 0)),)
             ).fetchall()
         return {r[0]: r[1] for r in rows if r[0]}
-    def list_vehicle_alerts(self, alert_type=None, status=None, stream=None, since_ms=0, limit=300):
+    @staticmethod
+    def _build_alert_filters(alert_type=None, status=None, stream=None, since_ms=0, to_ts=None, search_q=None):
         clauses = ['triggered_at>=?']
         params = [max(0, int(since_ms or 0))]
+        if to_ts is not None:
+            clauses.append('triggered_at<=?')
+            params.append(int(to_ts))
         if alert_type and alert_type != 'all':
             clauses.append('alert_type=?')
             params.append(str(alert_type).lower())
         if status and status != 'all':
-            clauses.append('status=?')
-            params.append(str(status).lower())
+            st_l = str(status).lower()
+            if st_l == 'cleared':
+                clauses.append("status IN ('cleared','resolved')")
+            else:
+                clauses.append('status=?')
+                params.append(st_l)
         if stream and stream != 'all':
             clauses.append('stream=?')
             params.append(str(stream))
-        params.append(max(1, min(2000, int(limit))))
+        q_clean = str(search_q or '').strip().lower()
+        if q_clean:
+            q_like = f'%{q_clean}%'
+            clauses.append('(LOWER(plate) LIKE ? OR LOWER(camera_name) LIKE ? OR LOWER(details) LIKE ?)')
+            params.extend([q_like, q_like, q_like])
+        return clauses, params
+
+    def count_vehicle_alerts(self, alert_type=None, status=None, stream=None, since_ms=0, to_ts=None, search_q=None):
+        clauses, params = self._build_alert_filters(
+            alert_type=alert_type, status=status, stream=stream, since_ms=since_ms, to_ts=to_ts, search_q=search_q
+        )
+        conn, rlock = self._read_conn()
+        with rlock:
+            total = int(conn.execute(f"SELECT COUNT(*) FROM vehicle_alerts WHERE {' AND '.join(clauses)}", params).fetchone()[0])
+            active_rows = conn.execute(
+                "SELECT alert_type, COUNT(*) FROM vehicle_alerts WHERE status='active' GROUP BY alert_type"
+            ).fetchall()
+        active_map = {str(r[0] or '').lower(): int(r[1] or 0) for r in active_rows}
+        return {
+            'total': total,
+            'standing_active': active_map.get('standing', 0),
+            'overspeed_active': active_map.get('overspeed', 0),
+            'zone_active': active_map.get('zone_violation', 0),
+        }
+
+    def list_vehicle_alerts(self, alert_type=None, status=None, stream=None, since_ms=0, limit=300, offset=0, to_ts=None, search_q=None):
+        clauses, params = self._build_alert_filters(
+            alert_type=alert_type, status=status, stream=stream, since_ms=since_ms, to_ts=to_ts, search_q=search_q
+        )
+        lim = max(1, min(2000, int(limit)))
+        off = max(0, int(offset or 0))
+        params.extend([lim, off])
         sql = (
             'SELECT id,alert_type,stream,camera_name,plate,vehicle_type,track_key,status,'
             'measured_val,limit_val,peak_val,started_at,triggered_at,updated_at,ended_at,details,'
             '(photo IS NOT NULL),(plate_photo IS NOT NULL) '
-            f"FROM vehicle_alerts WHERE {' AND '.join(clauses)} ORDER BY triggered_at DESC LIMIT ?"
+            f"FROM vehicle_alerts WHERE {' AND '.join(clauses)} ORDER BY triggered_at DESC LIMIT ? OFFSET ?"
         )
         conn, rlock = self._read_conn()
         with rlock:
@@ -8485,21 +8524,48 @@ class Handler(BaseHTTPRequestHandler):
                 atype = query.get('type', ['all'])[0]
                 status_q = query.get('status', ['all'])[0]
                 stream_q = query.get('stream', ['all'])[0]
-                hours_q = min(2160.0, max(0.25, float(query.get('hours', ['168'])[0] or 168)))
+                days_raw = query.get('days', [None])[0]
+                if days_raw not in (None, ''):
+                    days_q = min(90.0, max(0.04, float(days_raw)))
+                    hours_q = days_q * 24.0
+                else:
+                    hours_q = min(2160.0, max(0.25, float(query.get('hours', ['168'])[0] or 168)))
+                    days_q = round(hours_q / 24.0, 2)
                 limit_q = min(2000, max(1, int(query.get('limit', ['300'])[0] or 300)))
+                offset_raw = query.get('offset', [None])[0]
+                page_raw = query.get('page', [None])[0]
+                if offset_raw not in (None, ''):
+                    offset_q = max(0, int(offset_raw))
+                elif page_raw not in (None, ''):
+                    offset_q = max(0, (max(1, int(page_raw)) - 1) * limit_q)
+                else:
+                    offset_q = 0
+                search_q = (query.get('q', [None])[0] or '').strip() or None
                 since_ms = int(time.time() * 1000 - hours_q * 3600000)
-                items = self.store.list_vehicle_alerts(alert_type=atype, status=status_q, stream=stream_q, since_ms=since_ms, limit=limit_q)
-                standing_active = sum(1 for x in items if x['alert_type'] == 'standing' and x['status'] == 'active')
-                speed_total = sum(1 for x in items if x['alert_type'] == 'overspeed' and x['status'] == 'active')
-                zone_active = sum(1 for x in items if x['alert_type'] == 'zone_violation' and x['status'] == 'active')
+                counts = self.store.count_vehicle_alerts(
+                    alert_type=atype, status=status_q, stream=stream_q, since_ms=since_ms, search_q=search_q
+                )
+                items = self.store.list_vehicle_alerts(
+                    alert_type=atype, status=status_q, stream=stream_q, since_ms=since_ms,
+                    limit=limit_q, offset=offset_q, search_q=search_q
+                )
+                total_cnt = counts['total']
                 return self.send_json(200, {
                     'alerts': items,
                     'summary': {
-                        'total': len(items),
-                        'standing_active': standing_active,
-                        'overspeed_active': speed_total,
-                        'zone_active': zone_active,
-                    }
+                        'total': total_cnt,
+                        'standing_active': counts['standing_active'],
+                        'overspeed_active': counts['overspeed_active'],
+                        'zone_active': counts['zone_active'],
+                    },
+                    'pagination': {
+                        'page': (offset_q // limit_q) + 1,
+                        'limit': limit_q,
+                        'offset': offset_q,
+                        'total': total_cnt,
+                        'total_pages': max(1, math.ceil(total_cnt / max(1, limit_q))),
+                        'days': days_q,
+                    },
                 })
             if path_str == '/long-stay':
                 lookback_days = min(30.0, max(0.04, float(query.get('days', ['30'])[0] or 30)))

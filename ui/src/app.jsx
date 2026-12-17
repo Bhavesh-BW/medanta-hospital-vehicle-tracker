@@ -5356,9 +5356,66 @@ function AlertBellControl({ history, unreadCount, soundEnabled, onToggleSound, o
 
 /* ── Long-Stay, Standing & Speed Compliance Card ────────────── */
 
+function LookbackDaysControl({
+  value,
+  onChange,
+  customInput,
+  setCustomInput,
+  onApplyCustom,
+  presets = [1, 3, 7, 14, 30],
+  maxDays = 30,
+}) {
+  const numPresets = presets.map(String);
+  const maxStr = String(maxDays);
+  const labelForDays = (d) => {
+    const n = Number(d);
+    if (n === 1) return 'Lookback: 24h';
+    if (String(d) === maxStr) return `Lookback: ${n} Days (Max)`;
+    return `Lookback: ${n} ${n === 1 ? 'Day' : 'Days'}`;
+  };
+  return (
+    <>
+      <select
+        value={value}
+        onChange={e => onChange(e.target.value)}
+        style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}
+      >
+        {presets.map(d => (
+          <option key={d} value={String(d)}>{labelForDays(d)}</option>
+        ))}
+        {!numPresets.includes(String(value)) && value !== 'custom' && (
+          <option value={value}>Lookback: {value} {Number(value) === 1 ? 'Day' : 'Days'}</option>
+        )}
+        <option value="custom">Custom Days…</option>
+      </select>
+      {value === 'custom' && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <input
+            type="number"
+            min={1}
+            max={maxDays}
+            value={customInput}
+            onChange={e => setCustomInput(e.target.value)}
+            style={{ width: 58, padding: '4px 6px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11 }}
+          />
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() => onApplyCustom(Math.min(maxDays, Math.max(1, Math.round(Number(customInput) || 2))))}
+          >
+            Apply
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+
 function ComplianceAlertsCard({
   longStayData,
   alertsData,
+  zoneData,
+  speedData,
   overcrowdingData,
   devices,
   rules,
@@ -5376,6 +5433,24 @@ function ComplianceAlertsCard({
   setLongStayPageSize,
   longStaySearch = '',
   onLongStaySearchChange,
+  zoneDays = '1',
+  setZoneDays,
+  zoneStatus = 'all',
+  setZoneStatus,
+  zonePage = 1,
+  setZonePage,
+  zoneSearch = '',
+  onZoneSearchChange,
+  speedDays = '1',
+  setSpeedDays,
+  speedStatus = 'all',
+  setSpeedStatus,
+  speedPage = 1,
+  setSpeedPage,
+  speedSearch = '',
+  onSpeedSearchChange,
+  alertPageSize = 10,
+  setAlertPageSize,
   crowdStreamFilter,
   setCrowdStreamFilter,
   loading = false,
@@ -5389,40 +5464,59 @@ function ComplianceAlertsCard({
   const [localTab, setLocalTab] = useState('long_stay'); // 'long_stay' | 'zone_violation' | 'standing' | 'overspeed' | 'overcrowding'
   const tab = activeTab || localTab;
   const setTab = setActiveTab || setLocalTab;
-  const [plateSearch, setPlateSearch] = useState(longStaySearch || '');
+  const searchForTab = tab === 'long_stay'
+    ? longStaySearch
+    : tab === 'zone_violation'
+      ? zoneSearch
+      : tab === 'overspeed'
+        ? speedSearch
+        : '';
+  const [plateSearch, setPlateSearch] = useState(searchForTab || '');
   const [customDaysInput, setCustomDaysInput] = useState('5');
+  const [customAlertDaysInput, setCustomAlertDaysInput] = useState('7');
   const [customMinInput, setCustomMinInput] = useState('2880');
-  const [alertStatusFilter, setAlertStatusFilter] = useState('all');
   const [alertTabPages, setAlertTabPages] = useState({
-    zone_violation: 1,
     standing: 1,
-    overspeed: 1,
     overcrowding: 1,
   });
-  const [alertPageSize, setAlertPageSize] = useState(10);
+  const [localAlertPageSize, setLocalAlertPageSize] = useState(10);
+  const effAlertPageSize = setAlertPageSize ? alertPageSize : localAlertPageSize;
+  const changeAlertPageSize = (sz) => {
+    if (setAlertPageSize) setAlertPageSize(sz);
+    else setLocalAlertPageSize(sz);
+  };
   const [exportingTab, setExportingTab] = useState(false);
 
-  const lastSentSearchRef = useRef(String(longStaySearch || '').trim());
   useEffect(() => {
-    if (!onLongStaySearchChange) return;
+    if (tab === 'long_stay') setPlateSearch(longStaySearch || '');
+    else if (tab === 'zone_violation') setPlateSearch(zoneSearch || '');
+    else if (tab === 'overspeed') setPlateSearch(speedSearch || '');
+    else setPlateSearch('');
+  }, [tab]);
+
+  const lastSentSearchRef = useRef({ long_stay: String(longStaySearch || '').trim(), zone_violation: String(zoneSearch || '').trim(), overspeed: String(speedSearch || '').trim() });
+  useEffect(() => {
     const trimmed = plateSearch.trim();
-    if (trimmed === lastSentSearchRef.current) return;
+    const cb = tab === 'long_stay'
+      ? onLongStaySearchChange
+      : tab === 'zone_violation'
+        ? onZoneSearchChange
+        : tab === 'overspeed'
+          ? onSpeedSearchChange
+          : null;
+    if (!cb) return;
+    if (trimmed === (lastSentSearchRef.current[tab] || '')) return;
     const delay = trimmed ? 300 : 0;
     const tid = setTimeout(() => {
-      lastSentSearchRef.current = trimmed;
-      onLongStaySearchChange(trimmed);
+      lastSentSearchRef.current[tab] = trimmed;
+      cb(trimmed);
     }, delay);
     return () => clearTimeout(tid);
-  }, [plateSearch, onLongStaySearchChange]);
+  }, [plateSearch, tab, onLongStaySearchChange, onZoneSearchChange, onSpeedSearchChange]);
 
   useEffect(() => {
-    setAlertTabPages({
-      zone_violation: 1,
-      standing: 1,
-      overspeed: 1,
-      overcrowding: 1,
-    });
-  }, [alertStatusFilter, plateSearch, crowdStreamFilter, alertPageSize]);
+    setAlertTabPages({ standing: 1, overcrowding: 1 });
+  }, [plateSearch, crowdStreamFilter, effAlertPageSize]);
 
   const lsItems = useMemo(() => {
     const raw = longStayData?.items || [];
@@ -5444,42 +5538,18 @@ function ComplianceAlertsCard({
     });
   }, [alertsData, plateSearch]);
 
-  const zoneItems = useMemo(() => {
-    const raw = (alertsData?.alerts || []).filter(a => a.alert_type === 'zone_violation');
-    const q = plateSearch.trim().toUpperCase();
-    const qConf = normConfusablePlate(q);
-    return raw.filter(a => {
-      if (alertStatusFilter !== 'all') {
-        if (alertStatusFilter === 'cleared') {
-          if (a.status !== 'cleared' && a.status !== 'resolved') return false;
-        } else if (a.status !== alertStatusFilter) {
-          return false;
-        }
-      }
-      const zName = String(a.details?.zone_name || '').toLowerCase();
-      const pHit = (a.plate || '').includes(q) || (qConf && normConfusablePlate(a.plate).includes(qConf));
-      if (q && !pHit && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase()) && !zName.includes(q.toLowerCase()) && !(a.vehicle_type || '').toUpperCase().includes(q)) return false;
-      return true;
-    });
-  }, [alertsData, alertStatusFilter, plateSearch]);
+  const pagedZoneItems = useMemo(() => {
+    if (zoneData?.alerts) return zoneData.alerts;
+    return (alertsData?.alerts || []).filter(a => a.alert_type === 'zone_violation').slice(0, effAlertPageSize);
+  }, [zoneData, alertsData, effAlertPageSize]);
 
-  const speedItems = useMemo(() => {
-    const raw = (alertsData?.alerts || []).filter(a => a.alert_type === 'overspeed');
-    const q = plateSearch.trim().toUpperCase();
-    const qConf = normConfusablePlate(q);
-    return raw.filter(a => {
-      if (alertStatusFilter !== 'all') {
-        if (alertStatusFilter === 'cleared') {
-          if (a.status !== 'cleared' && a.status !== 'resolved') return false;
-        } else if (a.status !== alertStatusFilter) {
-          return false;
-        }
-      }
-      const pHit = (a.plate || '').includes(q) || (qConf && normConfusablePlate(a.plate).includes(qConf));
-      if (q && !pHit && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase())) return false;
-      return true;
-    });
-  }, [alertsData, alertStatusFilter, plateSearch]);
+  const pagedSpeedItems = useMemo(() => {
+    if (speedData?.alerts) return speedData.alerts;
+    return (alertsData?.alerts || []).filter(a => a.alert_type === 'overspeed').slice(0, effAlertPageSize);
+  }, [speedData, alertsData, effAlertPageSize]);
+
+  const zoneItems = pagedZoneItems;
+  const speedItems = pagedSpeedItems;
 
   const crowdItems = useMemo(() => {
     const raw = (overcrowdingData?.events || []).filter(ev => ev.status === 'active');
@@ -5497,32 +5567,24 @@ function ComplianceAlertsCard({
   const lsSummary = longStayData?.summary || {};
   const lsPagination = longStayData?.pagination || {};
   const lsTotalCount = lsPagination.total ?? lsSummary.total ?? lsItems.length;
-  const zoneActiveCnt = (alertsData?.alerts || []).filter(a => a.alert_type === 'zone_violation' && a.status === 'active').length;
-  const standActiveCnt = (alertsData?.alerts || []).filter(a => a.alert_type === 'standing' && a.status === 'active').length;
-  const speedActiveCnt = (alertsData?.alerts || []).filter(a => a.alert_type === 'overspeed' && a.status === 'active').length;
+  const zoneTotalCount = zoneData?.pagination?.total ?? zoneData?.summary?.total ?? alertsData?.summary?.zone_active ?? pagedZoneItems.length;
+  const speedTotalCount = speedData?.pagination?.total ?? speedData?.summary?.total ?? alertsData?.summary?.overspeed_active ?? pagedSpeedItems.length;
+  const zoneActiveCnt = alertsData?.summary?.zone_active ?? zoneData?.summary?.zone_active ?? 0;
+  const standActiveCnt = alertsData?.summary?.standing_active ?? standingItems.length;
+  const speedActiveCnt = alertsData?.summary?.overspeed_active ?? speedData?.summary?.overspeed_active ?? 0;
   const crowdActiveCnt = overcrowdingData?.active_count ?? (overcrowdingData?.events || []).filter(e => e.status === 'active').length;
   const crowdCameras = useMemo(() => (devices || []).filter(d => d.crowd_detection), [devices]);
 
-  const zoneSafePage = Math.min(alertTabPages.zone_violation || 1, Math.max(1, Math.ceil(zoneItems.length / alertPageSize)));
-  const standSafePage = Math.min(alertTabPages.standing || 1, Math.max(1, Math.ceil(standingItems.length / alertPageSize)));
-  const speedSafePage = Math.min(alertTabPages.overspeed || 1, Math.max(1, Math.ceil(speedItems.length / alertPageSize)));
-  const crowdSafePage = Math.min(alertTabPages.overcrowding || 1, Math.max(1, Math.ceil(crowdItems.length / alertPageSize)));
+  const standSafePage = Math.min(alertTabPages.standing || 1, Math.max(1, Math.ceil(standingItems.length / effAlertPageSize)));
+  const crowdSafePage = Math.min(alertTabPages.overcrowding || 1, Math.max(1, Math.ceil(crowdItems.length / effAlertPageSize)));
 
-  const pagedZoneItems = useMemo(
-    () => zoneItems.slice((zoneSafePage - 1) * alertPageSize, zoneSafePage * alertPageSize),
-    [zoneItems, zoneSafePage, alertPageSize]
-  );
   const pagedStandingItems = useMemo(
-    () => standingItems.slice((standSafePage - 1) * alertPageSize, standSafePage * alertPageSize),
-    [standingItems, standSafePage, alertPageSize]
-  );
-  const pagedSpeedItems = useMemo(
-    () => speedItems.slice((speedSafePage - 1) * alertPageSize, speedSafePage * alertPageSize),
-    [speedItems, speedSafePage, alertPageSize]
+    () => standingItems.slice((standSafePage - 1) * effAlertPageSize, standSafePage * effAlertPageSize),
+    [standingItems, standSafePage, effAlertPageSize]
   );
   const pagedCrowdItems = useMemo(
-    () => crowdItems.slice((crowdSafePage - 1) * alertPageSize, crowdSafePage * alertPageSize),
-    [crowdItems, crowdSafePage, alertPageSize]
+    () => crowdItems.slice((crowdSafePage - 1) * effAlertPageSize, crowdSafePage * effAlertPageSize),
+    [crowdItems, crowdSafePage, effAlertPageSize]
   );
 
   const buildEmailPayload = (a) => buildViolationDispatchPayload(a, rules);
@@ -5570,8 +5632,26 @@ function ComplianceAlertsCard({
         'Note': it.exit_reason || '',
       }));
     } else if (tab === 'zone_violation') {
+      let exportSource = pagedZoneItems;
+      if (zoneTotalCount > pagedZoneItems.length) {
+        setExportingTab(true);
+        try {
+          const eqs = new URLSearchParams({
+            type: 'zone_violation',
+            days: String(zoneDays === 'custom' ? (customAlertDaysInput || '7') : (zoneDays || '1')),
+            status: String(zoneStatus || 'all'),
+            limit: '2000',
+            offset: '0',
+          });
+          if (plateSearch.trim()) eqs.set('q', plateSearch.trim());
+          const fullRes = await api('/alerts?' + eqs.toString(), null, 30000).catch(() => null);
+          if (Array.isArray(fullRes?.alerts)) exportSource = fullRes.alerts;
+        } finally {
+          setExportingTab(false);
+        }
+      }
       sheetName = 'Reserved Zone Alerts';
-      rows = zoneItems.map((a, idx) => ({
+      rows = exportSource.map((a, idx) => ({
         'S.No': idx + 1,
         'Camera': a.camera_name,
         'Zone Name': a.details?.zone_name || 'Reserved Zone',
@@ -5619,8 +5699,26 @@ function ComplianceAlertsCard({
         };
       });
     } else {
+      let exportSource = pagedSpeedItems;
+      if (speedTotalCount > pagedSpeedItems.length) {
+        setExportingTab(true);
+        try {
+          const eqs = new URLSearchParams({
+            type: 'overspeed',
+            days: String(speedDays === 'custom' ? (customAlertDaysInput || '7') : (speedDays || '1')),
+            status: String(speedStatus || 'all'),
+            limit: '2000',
+            offset: '0',
+          });
+          if (plateSearch.trim()) eqs.set('q', plateSearch.trim());
+          const fullRes = await api('/alerts?' + eqs.toString(), null, 30000).catch(() => null);
+          if (Array.isArray(fullRes?.alerts)) exportSource = fullRes.alerts;
+        } finally {
+          setExportingTab(false);
+        }
+      }
       sheetName = 'Speed Violations';
-      rows = speedItems.map((a, idx) => ({
+      rows = exportSource.map((a, idx) => ({
         'S.No': idx + 1,
         'Plate': a.plate || 'UNPLATED',
         'Vehicle Type': String(a.vehicle_type || 'car').toUpperCase(),
@@ -5694,13 +5792,13 @@ function ComplianceAlertsCard({
             🕒 Campus Long-Stay ({lsTotalCount})
           </button>
           <button type="button" className={`vc-range-btn ${tab === 'zone_violation' ? 'active' : ''}`} onClick={() => setTab('zone_violation')}>
-            🚧 Reserved Zone Alerts ({zoneItems.length})
+            🚧 Reserved Zone Alerts ({zoneTotalCount})
           </button>
           <button type="button" className={`vc-range-btn ${tab === 'standing' ? 'active' : ''}`} onClick={() => setTab('standing')}>
             ⏸️ Standing in Frame ({standingItems.length})
           </button>
           <button type="button" className={`vc-range-btn ${tab === 'overspeed' ? 'active' : ''}`} onClick={() => setTab('overspeed')}>
-            🚨 Speed Violations ({speedItems.length})
+            🚨 Speed Violations ({speedTotalCount})
           </button>
           <button type="button" className={`vc-range-btn ${tab === 'overcrowding' ? 'active' : ''}`} onClick={() => setTab('overcrowding')}>
             🚦 Overcrowding ({crowdItems.length})
@@ -5710,39 +5808,18 @@ function ComplianceAlertsCard({
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           {tab === 'long_stay' ? (
             <>
-              <select value={longStayDays} onChange={e => setLongStayDays(e.target.value)} style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>
-                <option value="1">Lookback: 24h</option>
-                <option value="3">Lookback: 3 Days</option>
-                <option value="7">Lookback: 7 Days</option>
-                <option value="14">Lookback: 14 Days</option>
-                <option value="30">Lookback: 30 Days (Max)</option>
-                {!['1', '3', '7', '14', '30', 'custom'].includes(String(longStayDays)) && (
-                  <option value={longStayDays}>Lookback: {longStayDays} {Number(longStayDays) === 1 ? 'Day' : 'Days'}</option>
-                )}
-                <option value="custom">Custom Days…</option>
-              </select>
-              {longStayDays === 'custom' && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                  <input
-                    type="number"
-                    min={1}
-                    max={30}
-                    value={customDaysInput}
-                    onChange={e => setCustomDaysInput(e.target.value)}
-                    style={{ width: 58, padding: '4px 6px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11 }}
-                  />
-                  <button
-                    type="button"
-                    className="btn sm"
-                    onClick={() => {
-                      if (setLongStayPage) setLongStayPage(1);
-                      setLongStayDays(String(Math.min(30, Math.max(1, Math.round(Number(customDaysInput) || 2)))));
-                    }}
-                  >
-                    Apply
-                  </button>
-                </div>
-              )}
+              <LookbackDaysControl
+                value={longStayDays}
+                onChange={v => setLongStayDays(v)}
+                customInput={customDaysInput}
+                setCustomInput={setCustomDaysInput}
+                presets={[1, 3, 7, 14, 30]}
+                maxDays={30}
+                onApplyCustom={(d) => {
+                  if (setLongStayPage) setLongStayPage(1);
+                  setLongStayDays(String(d));
+                }}
+              />
               <select value={longStayMinFilter} onChange={e => setLongStayMinFilter(e.target.value)} style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>
                 <option value="cam">Min Stay: Configured Limit</option>
                 <option value="30">Min Stay: &gt; 30 Mins</option>
@@ -5780,11 +5857,34 @@ function ComplianceAlertsCard({
           ) : (
             <>
               {(tab === 'zone_violation' || tab === 'overspeed') ? (
-                <select value={alertStatusFilter} onChange={e => setAlertStatusFilter(e.target.value)} style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>
-                  <option value="all">All Statuses (90d)</option>
-                  <option value="active">Active Only</option>
-                  <option value="cleared">Cleared / Resolved</option>
-                </select>
+                <>
+                  <LookbackDaysControl
+                    value={tab === 'zone_violation' ? zoneDays : speedDays}
+                    onChange={v => (tab === 'zone_violation' ? (setZoneDays && setZoneDays(v)) : (setSpeedDays && setSpeedDays(v)))}
+                    customInput={customAlertDaysInput}
+                    setCustomInput={setCustomAlertDaysInput}
+                    presets={[1, 3, 7, 14, 30, 60, 90]}
+                    maxDays={90}
+                    onApplyCustom={(d) => {
+                      if (tab === 'zone_violation') {
+                        if (setZonePage) setZonePage(1);
+                        if (setZoneDays) setZoneDays(String(d));
+                      } else {
+                        if (setSpeedPage) setSpeedPage(1);
+                        if (setSpeedDays) setSpeedDays(String(d));
+                      }
+                    }}
+                  />
+                  <select
+                    value={tab === 'zone_violation' ? zoneStatus : speedStatus}
+                    onChange={e => (tab === 'zone_violation' ? (setZoneStatus && setZoneStatus(e.target.value)) : (setSpeedStatus && setSpeedStatus(e.target.value)))}
+                    style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}
+                  >
+                    <option value="all">All Statuses</option>
+                    <option value="active">Active Only</option>
+                    <option value="cleared">Cleared / Resolved</option>
+                  </select>
+                </>
               ) : (
                 <span className="badge" style={{ background: '#f1f5f9', color: '#475569', fontSize: 10, fontWeight: 700 }}>
                   Live Active Only (auto-removes when cleared)
@@ -6339,10 +6439,10 @@ function ComplianceAlertsCard({
         {(() => {
           const tabMeta = {
             long_stay: { page: longStayPage, pageSize: longStayPageSize, total: lsTotalCount, onPage: p => setLongStayPage && setLongStayPage(p), onSize: setLongStayPageSize || undefined, label: 'long-stay vehicles', showAlways: true, opts: [15, 25, 50, 100] },
-            zone_violation: { page: zoneSafePage, pageSize: alertPageSize, total: zoneItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, zone_violation: p })), onSize: sz => setAlertPageSize(sz), label: 'zone alerts (90d)', showAlways: true, opts: [10, 25, 50, 100] },
-            standing: { page: standSafePage, pageSize: alertPageSize, total: standingItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, standing: p })), onSize: sz => setAlertPageSize(sz), label: 'active standing alerts', showAlways: false, opts: [10, 25, 50, 100] },
-            overspeed: { page: speedSafePage, pageSize: alertPageSize, total: speedItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, overspeed: p })), onSize: sz => setAlertPageSize(sz), label: 'speed violations (90d)', showAlways: true, opts: [10, 25, 50, 100] },
-            overcrowding: { page: crowdSafePage, pageSize: alertPageSize, total: crowdItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, overcrowding: p })), onSize: sz => setAlertPageSize(sz), label: 'active overcrowding events', showAlways: false, opts: [10, 25, 50, 100] },
+            zone_violation: { page: zonePage, pageSize: effAlertPageSize, total: zoneTotalCount, onPage: p => setZonePage && setZonePage(p), onSize: changeAlertPageSize, label: `zone alerts (${zoneDays === 'custom' ? (customAlertDaysInput || '7') : zoneDays}d window)`, showAlways: true, opts: [10, 25, 50, 100] },
+            standing: { page: standSafePage, pageSize: effAlertPageSize, total: standingItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, standing: p })), onSize: changeAlertPageSize, label: 'active standing alerts', showAlways: false, opts: [10, 25, 50, 100] },
+            overspeed: { page: speedPage, pageSize: effAlertPageSize, total: speedTotalCount, onPage: p => setSpeedPage && setSpeedPage(p), onSize: changeAlertPageSize, label: `speed violations (${speedDays === 'custom' ? (customAlertDaysInput || '7') : speedDays}d window)`, showAlways: true, opts: [10, 25, 50, 100] },
+            overcrowding: { page: crowdSafePage, pageSize: effAlertPageSize, total: crowdItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, overcrowding: p })), onSize: changeAlertPageSize, label: 'active overcrowding events', showAlways: false, opts: [10, 25, 50, 100] },
           }[tab];
           return tabMeta ? (
             <TablePaginator
@@ -6538,6 +6638,8 @@ function App() {
   const [crowdLoading, setCrowdLoading] = useState(true);
   const [longStayData, setLongStayData] = useState(null);
   const [alertsData, setAlertsData] = useState(null);
+  const [zoneData, setZoneData] = useState(null);
+  const [speedData, setSpeedData] = useState(null);
   const [complianceTab, setComplianceTab] = useState('long_stay');
   const [popups, setPopups] = useState([]);
   const [popupHistory, setPopupHistory] = useState([]);
@@ -6557,6 +6659,28 @@ function App() {
   const handleSetLongStayStatus = useCallback((v) => { setLongStayPage(1); setLongStayStatus(v); }, []);
   const handleSetLongStayPageSize = useCallback((sz) => { setLongStayPage(1); setLongStayPageSize(sz); }, []);
   const handleSetLongStaySearch = useCallback((q) => { setLongStayPage(1); setLongStaySearch(q); }, []);
+
+  const [zoneDays, setZoneDays] = useState('1');
+  const prevZoneDaysRef = useRef('1');
+  const [zoneStatus, setZoneStatus] = useState('all');
+  const [zonePage, setZonePage] = useState(1);
+  const [zoneSearch, setZoneSearch] = useState('');
+  const [speedDays, setSpeedDays] = useState('1');
+  const prevSpeedDaysRef = useRef('1');
+  const [speedStatus, setSpeedStatus] = useState('all');
+  const [speedPage, setSpeedPage] = useState(1);
+  const [speedSearch, setSpeedSearch] = useState('');
+  const [alertPageSize, setAlertPageSize] = useState(10);
+  const [zoneLoading, setZoneLoading] = useState(false);
+  const [speedLoading, setSpeedLoading] = useState(false);
+
+  const handleSetZoneDays = useCallback((v) => { if (v !== 'custom') setZonePage(1); setZoneDays(v); }, []);
+  const handleSetZoneStatus = useCallback((v) => { setZonePage(1); setZoneStatus(v); }, []);
+  const handleSetZoneSearch = useCallback((q) => { setZonePage(1); setZoneSearch(q); }, []);
+  const handleSetSpeedDays = useCallback((v) => { if (v !== 'custom') setSpeedPage(1); setSpeedDays(v); }, []);
+  const handleSetSpeedStatus = useCallback((v) => { setSpeedPage(1); setSpeedStatus(v); }, []);
+  const handleSetSpeedSearch = useCallback((q) => { setSpeedPage(1); setSpeedSearch(q); }, []);
+  const handleSetAlertPageSize = useCallback((sz) => { setZonePage(1); setSpeedPage(1); setAlertPageSize(sz); }, []);
   const [compLoading, setCompLoading] = useState(true);
   const [vcLoading, setVcLoading] = useState(true);
   const [jtLoading, setJtLoading] = useState(true);
@@ -6580,6 +6704,8 @@ function App() {
   const crowdReqRef = useRef(0);
   const compReqRef = useRef(0);
   const alReqRef = useRef(0);
+  const zoneReqRef = useRef(0);
+  const speedReqRef = useRef(0);
   const pollInFlightRef = useRef(false);
   const pollTickRef = useRef(0);
   const seenPopupKeysRef = useRef(new Set());
@@ -6767,13 +6893,70 @@ function App() {
   const fetchAlerts = useCallback(async () => {
     const reqId = ++alReqRef.current;
     try {
-      const alRes = await api('/alerts?hours=2160&limit=2000', null, 12000).catch(() => null);
+      const alRes = await api('/alerts?status=active&hours=24&limit=100', null, 12000).catch(() => null);
       if (alRes && reqId === alReqRef.current) setAlertsData(alRes);
       return alRes;
     } catch {
       return null;
     }
   }, []);
+
+  const fetchAlertPage = useCallback(async (atype, showLoader = false) => {
+    const isZone = atype === 'zone_violation';
+    if (isZone) {
+      if (zoneDays !== 'custom') prevZoneDaysRef.current = zoneDays || '1';
+    } else {
+      if (speedDays !== 'custom') prevSpeedDaysRef.current = speedDays || '1';
+    }
+    const activeDays = isZone
+      ? (zoneDays === 'custom' ? (prevZoneDaysRef.current || '1') : (zoneDays || '1'))
+      : (speedDays === 'custom' ? (prevSpeedDaysRef.current || '1') : (speedDays || '1'));
+    const stVal = isZone ? zoneStatus : speedStatus;
+    const pgVal = isZone ? zonePage : speedPage;
+    const qVal = isZone ? zoneSearch : speedSearch;
+    const reqRef = isZone ? zoneReqRef : speedReqRef;
+    const setData = isZone ? setZoneData : setSpeedData;
+    const setLdg = isZone ? setZoneLoading : setSpeedLoading;
+    const reqId = ++reqRef.current;
+    if (showLoader) setLdg(true);
+    try {
+      const qs = new URLSearchParams({
+        type: atype,
+        days: String(activeDays),
+        status: String(stVal || 'all'),
+        page: String(pgVal || 1),
+        limit: String(alertPageSize || 10),
+      });
+      if (qVal && qVal.trim()) qs.set('q', qVal.trim());
+      const res = await api('/alerts?' + qs.toString(), null, 15000).catch(() => null);
+      if (reqId === reqRef.current && res) setData(res);
+      return res;
+    } finally {
+      if (reqId === reqRef.current) setLdg(false);
+    }
+  }, [zoneDays, zoneStatus, zonePage, zoneSearch, speedDays, speedStatus, speedPage, speedSearch, alertPageSize]);
+
+  useEffect(() => {
+    if (complianceTab === 'zone_violation') {
+      fetchAlertPage('zone_violation', true);
+    }
+  }, [complianceTab, zoneDays, zoneStatus, zonePage, zoneSearch, alertPageSize, fetchAlertPage]);
+
+  useEffect(() => {
+    if (complianceTab === 'overspeed') {
+      fetchAlertPage('overspeed', true);
+    }
+  }, [complianceTab, speedDays, speedStatus, speedPage, speedSearch, alertPageSize, fetchAlertPage]);
+
+  useEffect(() => {
+    const maxPz = zoneData?.pagination?.total_pages;
+    if (maxPz && zonePage > maxPz) setZonePage(Math.max(1, maxPz));
+  }, [zoneData, zonePage]);
+
+  useEffect(() => {
+    const maxPs = speedData?.pagination?.total_pages;
+    if (maxPs && speedPage > maxPs) setSpeedPage(Math.max(1, maxPs));
+  }, [speedData, speedPage]);
 
   const fetchCompliance = useCallback(async (showLoader = false, includeAlerts = true) => {
     const reqId = ++compReqRef.current;
@@ -6832,18 +7015,27 @@ function App() {
             alerts: (prev.alerts || []).filter(a => a.id !== payload.id),
           } : prev);
         } else if ((payload?.alert_type === 'zone_violation' || payload?.alert_type === 'overspeed') && payload?.id) {
+          const nextSt = payload.status === 'resolved' ? 'resolved' : 'cleared';
           setAlertsData(prev => prev ? {
             ...prev,
-            alerts: (prev.alerts || []).map(a => a.id === payload.id ? { ...a, status: payload.status === 'resolved' ? 'resolved' : 'cleared' } : a),
+            alerts: (prev.alerts || []).filter(a => a.id !== payload.id),
+          } : prev);
+          const updater = payload.alert_type === 'zone_violation' ? setZoneData : setSpeedData;
+          updater(prev => prev ? {
+            ...prev,
+            alerts: (prev.alerts || []).map(a => a.id === payload.id ? { ...a, status: nextSt } : a),
           } : prev);
         }
         await api('/alerts/resolve', payload);
+        if (complianceTab === 'zone_violation' || complianceTab === 'overspeed') {
+          fetchAlertPage(complianceTab, false);
+        }
         fetchCompliance(false, true);
       }
     } catch (err) {
       console.error('Resolve alert error:', err);
     }
-  }, [fetchCompliance, fetchOvercrowding]);
+  }, [fetchCompliance, fetchOvercrowding, complianceTab, fetchAlertPage]);
 
   const fetchTodayKpis = useCallback(async () => {
     try {
@@ -6897,7 +7089,12 @@ function App() {
       if (!isBgTick || (!isAmbHeavy && (tick % 2 === 1)) || (isAmbHeavy && (tick % 8 === 0))) {
         tasks.push(fetchAmbulances(showLoaders));
       }
-      if (!isBgTick || (tick % 2 === 1)) tasks.push(fetchCompliance(showLoaders, false));
+      if (!isBgTick || (tick % 2 === 1)) {
+        tasks.push(fetchCompliance(showLoaders, false));
+        if (complianceTab === 'zone_violation' || complianceTab === 'overspeed') {
+          tasks.push(fetchAlertPage(complianceTab, showLoaders));
+        }
+      }
 
       await Promise.allSettled(tasks);
     } catch (err) {
@@ -6905,7 +7102,7 @@ function App() {
     } finally {
       if (isBgTick) pollInFlightRef.current = false;
     }
-  }, [fetchAlerts, fetchTodayKpis, fetchOvercrowding, fetchAnalytics, fetchJourneys, fetchVehicleCounts, fetchAmbulances, fetchCompliance, timeFilter, vcRange, ambHours]);
+  }, [fetchAlerts, fetchTodayKpis, fetchOvercrowding, fetchAnalytics, fetchJourneys, fetchVehicleCounts, fetchAmbulances, fetchCompliance, fetchAlertPage, complianceTab, timeFilter, vcRange, ambHours]);
 
   const loadState = useCallback(() => pollAll(false, true), [pollAll]);
 
@@ -7861,6 +8058,8 @@ function App() {
       <ComplianceAlertsCard
         longStayData={longStayData}
         alertsData={alertsData}
+        zoneData={zoneData}
+        speedData={speedData}
         overcrowdingData={overcrowdingData}
         devices={devices}
         rules={rules}
@@ -7878,10 +8077,34 @@ function App() {
         setLongStayPageSize={handleSetLongStayPageSize}
         longStaySearch={longStaySearch}
         onLongStaySearchChange={handleSetLongStaySearch}
+        zoneDays={zoneDays}
+        setZoneDays={handleSetZoneDays}
+        zoneStatus={zoneStatus}
+        setZoneStatus={handleSetZoneStatus}
+        zonePage={zonePage}
+        setZonePage={setZonePage}
+        zoneSearch={zoneSearch}
+        onZoneSearchChange={handleSetZoneSearch}
+        speedDays={speedDays}
+        setSpeedDays={handleSetSpeedDays}
+        speedStatus={speedStatus}
+        setSpeedStatus={handleSetSpeedStatus}
+        speedPage={speedPage}
+        setSpeedPage={setSpeedPage}
+        speedSearch={speedSearch}
+        onSpeedSearchChange={handleSetSpeedSearch}
+        alertPageSize={alertPageSize}
+        setAlertPageSize={handleSetAlertPageSize}
         crowdStreamFilter={crowdStreamFilter}
         setCrowdStreamFilter={setCrowdStreamFilter}
-        loading={compLoading || crowdLoading}
-        onRefresh={() => { fetchCompliance(true); fetchOvercrowding(true); }}
+        loading={compLoading || crowdLoading || zoneLoading || speedLoading}
+        onRefresh={() => {
+          fetchCompliance(true);
+          fetchOvercrowding(true);
+          if (complianceTab === 'zone_violation' || complianceTab === 'overspeed') {
+            fetchAlertPage(complianceTab, true);
+          }
+        }}
         onClearOvercrowding={handleClearOvercrowding}
         onOpenPhoto={(info) => setSelectedSightingModal(info)}
         onOpenCrowdSnapshot={(ev) => setSelectedCrowdModal(ev)}
