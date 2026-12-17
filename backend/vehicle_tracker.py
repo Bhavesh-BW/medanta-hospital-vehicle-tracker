@@ -2480,6 +2480,7 @@ class Store:
                 CREATE INDEX IF NOT EXISTS crowd_ev_stream_ts ON overcrowding_events(stream, ts);
                 CREATE TABLE IF NOT EXISTS vehicle_alerts(id TEXT PRIMARY KEY, alert_type TEXT NOT NULL, stream TEXT NOT NULL, camera_name TEXT DEFAULT '', plate TEXT DEFAULT '', vehicle_type TEXT DEFAULT 'car', track_key TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'active', measured_val REAL DEFAULT 0, limit_val REAL DEFAULT 0, peak_val REAL DEFAULT 0, started_at INTEGER NOT NULL, triggered_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, ended_at INTEGER DEFAULT NULL, details TEXT DEFAULT '', photo BLOB, plate_photo BLOB);
                 CREATE INDEX IF NOT EXISTS valerts_type_ts ON vehicle_alerts(alert_type, triggered_at DESC);
+                CREATE INDEX IF NOT EXISTS valerts_type_status_ts ON vehicle_alerts(alert_type, status, triggered_at DESC);
                 CREATE INDEX IF NOT EXISTS valerts_status ON vehicle_alerts(status, alert_type, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS valerts_key ON vehicle_alerts(track_key, status);
                 CREATE INDEX IF NOT EXISTS valerts_trig_ts ON vehicle_alerts(triggered_at DESC);
@@ -8372,18 +8373,28 @@ class Handler(BaseHTTPRequestHandler):
                     limit_q = 25
                 else:
                     limit_q = 50000
-                res = query_journeys(
-                    self.store,
-                    since_ms,
-                    to_ts=to_ms if has_to else None,
-                    plate_filter=plate,
-                    vtype_filter=vtype_filter or None,
-                    status_filter=status_filter if status_filter and status_filter != 'all' else None,
-                    camera_filter=camera_filter if camera_filter and camera_filter != 'all' else None,
-                    page=page_q,
-                    limit=limit_q,
+                fresh_j = query.get('fresh', ['0'])[0] == '1'
+                def _build_journeys():
+                    f_b, t_b, h_b = _resolve_win_spec(win_spec)
+                    res_j = query_journeys(
+                        self.store,
+                        f_b,
+                        to_ts=t_b if h_b else None,
+                        plate_filter=plate,
+                        vtype_filter=vtype_filter or None,
+                        status_filter=status_filter if status_filter and status_filter != 'all' else None,
+                        camera_filter=camera_filter if camera_filter and camera_filter != 'all' else None,
+                        page=page_q,
+                        limit=limit_q,
+                    )
+                    return _serialize_json_bundle(res_j, heavy=is_heavy_win)
+                return self.send_cached_json(
+                    ('http_journeys', win_spec, str(plate or ''), vtype_filter, status_filter, camera_filter, page_q, limit_q),
+                    ('meta', 'sightings'),
+                    _build_journeys,
+                    is_heavy=is_heavy_win,
+                    fresh=fresh_j,
                 )
-                return self.send_json(200, res)
             if path_str in ('/journeys.csv', '/journeys/export'):
                 since_ms, to_ms, has_to, win_spec, is_heavy_win = _parse_window_with_key(query, default_hours='24', allow_all=False)
                 plate = query.get('plate', [None])[0]
@@ -8541,32 +8552,42 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     offset_q = 0
                 search_q = (query.get('q', [None])[0] or '').strip() or None
-                since_ms = int(time.time() * 1000 - hours_q * 3600000)
-                counts = self.store.count_vehicle_alerts(
-                    alert_type=atype, status=status_q, stream=stream_q, since_ms=since_ms, search_q=search_q
+                fresh_a = query.get('fresh', ['0'])[0] == '1'
+                is_heavy_al = bool(days_q >= 7.0)
+                def _build_alerts():
+                    since_ms_cur = int(time.time() * 1000 - hours_q * 3600000)
+                    counts = self.store.count_vehicle_alerts(
+                        alert_type=atype, status=status_q, stream=stream_q, since_ms=since_ms_cur, search_q=search_q
+                    )
+                    items = self.store.list_vehicle_alerts(
+                        alert_type=atype, status=status_q, stream=stream_q, since_ms=since_ms_cur,
+                        limit=limit_q, offset=offset_q, search_q=search_q
+                    )
+                    total_cnt = counts['total']
+                    return _serialize_json_bundle({
+                        'alerts': items,
+                        'summary': {
+                            'total': total_cnt,
+                            'standing_active': counts['standing_active'],
+                            'overspeed_active': counts['overspeed_active'],
+                            'zone_active': counts['zone_active'],
+                        },
+                        'pagination': {
+                            'page': (offset_q // limit_q) + 1,
+                            'limit': limit_q,
+                            'offset': offset_q,
+                            'total': total_cnt,
+                            'total_pages': max(1, math.ceil(total_cnt / max(1, limit_q))),
+                            'days': days_q,
+                        },
+                    }, heavy=is_heavy_al)
+                return self.send_cached_json(
+                    ('http_alerts', atype, status_q, stream_q, round(hours_q, 2), limit_q, offset_q, search_q or ''),
+                    ('meta', 'alerts'),
+                    _build_alerts,
+                    is_heavy=is_heavy_al,
+                    fresh=fresh_a,
                 )
-                items = self.store.list_vehicle_alerts(
-                    alert_type=atype, status=status_q, stream=stream_q, since_ms=since_ms,
-                    limit=limit_q, offset=offset_q, search_q=search_q
-                )
-                total_cnt = counts['total']
-                return self.send_json(200, {
-                    'alerts': items,
-                    'summary': {
-                        'total': total_cnt,
-                        'standing_active': counts['standing_active'],
-                        'overspeed_active': counts['overspeed_active'],
-                        'zone_active': counts['zone_active'],
-                    },
-                    'pagination': {
-                        'page': (offset_q // limit_q) + 1,
-                        'limit': limit_q,
-                        'offset': offset_q,
-                        'total': total_cnt,
-                        'total_pages': max(1, math.ceil(total_cnt / max(1, limit_q))),
-                        'days': days_q,
-                    },
-                })
             if path_str == '/long-stay':
                 lookback_days = min(30.0, max(0.04, float(query.get('days', ['30'])[0] or 30)))
                 from_ts_raw = query.get('from_ts', [None])[0]
@@ -8652,24 +8673,34 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return self.wfile.write(blob)
             if path_str == '/overcrowding':
-                from_ts, to_ts, has_to = _parse_window_bounds(query, default_hours='24', allow_all=True)
+                from_ts_c, to_ts_c, has_to_c, win_spec_c, _ = _parse_window_with_key(query, default_hours='24', allow_all=True)
                 stream_q = query.get('stream', [None])[0]
                 status_q = query.get('status', [None])[0]
                 limit_q = min(1000, max(1, int(query.get('limit', ['200'])[0])))
-                events = self.store.overcrowding_events(
-                    since=from_ts,
-                    to_ts=to_ts if has_to else None,
-                    stream=stream_q,
-                    status=status_q,
-                    limit=limit_q,
+                fresh_c = query.get('fresh', ['0'])[0] == '1'
+                def _build_overcrowding():
+                    f_c, t_c, h_c = _resolve_win_spec(win_spec_c)
+                    events = self.store.overcrowding_events(
+                        since=f_c,
+                        to_ts=t_c if h_c else None,
+                        stream=stream_q,
+                        status=status_q,
+                        limit=limit_q,
+                    )
+                    active_count = sum(1 for ev in events if ev.get('status') == 'active')
+                    return _serialize_json_bundle({
+                        'events': events,
+                        'count': len(events),
+                        'active_count': active_count,
+                        'rules': self.store.rules(),
+                    }, heavy=False)
+                return self.send_cached_json(
+                    ('http_overcrowding', win_spec_c, stream_q or '', status_q or '', limit_q),
+                    ('meta', 'crowd'),
+                    _build_overcrowding,
+                    is_heavy=False,
+                    fresh=fresh_c,
                 )
-                active_count = sum(1 for ev in events if ev.get('status') == 'active')
-                return self.send_json(200, {
-                    'events': events,
-                    'count': len(events),
-                    'active_count': active_count,
-                    'rules': self.store.rules(),
-                })
             match = re.match(r'^/overcrowding/([a-f0-9]+)/photo$', path_str)
             if match:
                 blob = self.store.overcrowding_photo(match.group(1))

@@ -6777,6 +6777,7 @@ function App() {
       const analyticsData = await api('/analytics?' + jtWindowQs, null, { priority: showLoader ? 'high' : 'normal' });
       if (reqId === anReqRef.current) {
         setAnalytics(analyticsData);
+        if (timeFilter === 'today' && analyticsData) setTodayAnalytics(analyticsData);
       }
     } catch {
       // /analytics errors do not overwrite main connection state unless /state also fails
@@ -6848,7 +6849,10 @@ function App() {
         vcQuery = `from_ts=${fMs}&to_ts=${tMs}`;
       }
       const vcRes = await api('/vehicle-counts?' + vcQuery).catch(() => null);
-      if (reqId === vcReqRef.current && vcRes) setVehicleCounts(vcRes);
+      if (reqId === vcReqRef.current && vcRes) {
+        setVehicleCounts(vcRes);
+        if (vcRange === 'today') setTodayVehicleCounts(vcRes);
+      }
     } finally {
       if (reqId === vcReqRef.current) setVcLoading(false);
     }
@@ -7027,14 +7031,17 @@ function App() {
 
   const fetchTodayKpis = useCallback(async () => {
     try {
+      const needAn = timeFilter !== 'today';
+      const needVc = vcRange !== 'today';
+      if (!needAn && !needVc) return;
       const [todayAn, todayVc] = await Promise.all([
-        api('/analytics?hours=today').catch(() => null),
-        api('/vehicle-counts?hours=today').catch(() => null),
+        needAn ? api('/analytics?hours=today').catch(() => null) : Promise.resolve(null),
+        needVc ? api('/vehicle-counts?hours=today').catch(() => null) : Promise.resolve(null),
       ]);
       if (todayAn) setTodayAnalytics(todayAn);
       if (todayVc) setTodayVehicleCounts(todayVc);
     } catch { }
-  }, []);
+  }, [timeFilter, vcRange]);
 
   const pollAll = useCallback(async (showLoaders = false, forceAll = false) => {
     const isBgTick = !showLoaders && !forceAll;
@@ -7078,7 +7085,9 @@ function App() {
         tasks.push(fetchAmbulances(showLoaders));
       }
       if (!isBgTick || (tick % 2 === 1)) {
-        tasks.push(fetchCompliance(showLoaders, false));
+        if (!isBgTick || complianceTab === 'long_stay') {
+          tasks.push(fetchCompliance(showLoaders, false));
+        }
         if (complianceTab === 'zone_violation' || complianceTab === 'overspeed') {
           tasks.push(fetchAlertPage(complianceTab, showLoaders));
         }
@@ -7389,8 +7398,8 @@ function App() {
   const compMountRef = useRef(false);
   useEffect(() => {
     if (!compMountRef.current) { compMountRef.current = true; return; }
-    if (longStayMinFilter !== 'custom') fetchCompliance(true, false);
-  }, [fetchCompliance, longStayMinFilter]);
+    if (complianceTab === 'long_stay' && longStayMinFilter !== 'custom') fetchCompliance(true, false);
+  }, [complianceTab, fetchCompliance, longStayMinFilter]);
 
   const crowdMountRef = useRef(false);
   useEffect(() => {
