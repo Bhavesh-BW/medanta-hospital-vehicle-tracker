@@ -484,30 +484,74 @@ def normalize_gate_group(group, display=False):
     clean = re.sub(r'\s+', ' ', str(group or '').strip())[:60]
     return clean if display else clean.lower()
 
+def _rect_to_poly(rect):
+    """Convert [x1, y1, x2, y2] rect into a 4-point closed polygon vertex list."""
+    x1, y1, x2, y2 = [float(v) for v in rect[:4]]
+    return [[round(x1, 4), round(y1, 4)], [round(x2, 4), round(y1, 4)], [round(x2, 4), round(y2, 4)], [round(x1, 4), round(y2, 4)]]
+
 def normalize_zone_rect(raw):
-    """Normalize [x1, y1, x2, y2] in 0..1 image coordinates to compact JSON string or ''."""
+    """Normalize a zone ([x1,y1,x2,y2] rect OR [[x,y],...] 3-20pt polygon) in 0..1 coordinates to JSON or ''."""
     if not raw:
         return ''
     try:
         vals = json.loads(raw) if isinstance(raw, str) else list(raw)
-        if not isinstance(vals, (list, tuple)) or len(vals) != 4:
+        if not isinstance(vals, (list, tuple)):
             return ''
-        x1, y1, x2, y2 = [max(0.0, min(1.0, float(v))) for v in vals]
-        x1, x2 = min(x1, x2), max(x1, x2)
-        y1, y2 = min(y1, y2), max(y1, y2)
-        if (x2 - x1) < 0.02 or (y2 - y1) < 0.02:
+        if len(vals) == 4 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+            x1, y1, x2, y2 = [max(0.0, min(1.0, float(v))) for v in vals]
+            x1, x2 = min(x1, x2), max(x1, x2)
+            y1, y2 = min(y1, y2), max(y1, y2)
+            if (x2 - x1) < 0.02 or (y2 - y1) < 0.02:
+                return ''
+            return json.dumps([round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)], separators=(',', ':'))
+        if len(vals) < 3:
             return ''
-        return json.dumps([round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)], separators=(',', ':'))
+        pts = []
+        for p in vals[:20]:
+            if isinstance(p, dict):
+                px, py = p.get('x'), p.get('y')
+            elif isinstance(p, (list, tuple)) and len(p) >= 2:
+                px, py = p[0], p[1]
+            else:
+                return ''
+            pts.append([round(max(0.0, min(1.0, float(px))), 4), round(max(0.0, min(1.0, float(py))), 4)])
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        if (max(xs) - min(xs)) < 0.02 or (max(ys) - min(ys)) < 0.02:
+            return ''
+        return json.dumps(pts, separators=(',', ':'))
     except Exception:
         return ''
 
-def parse_zone_rect(raw):
-    """Parse stored normalized [x1, y1, x2, y2] ROI rectangle or return None."""
+def parse_zone_polygon(raw):
+    """Parse stored zone (rect or polygon) as a normalized [[x, y], ...] polygon or return None."""
     norm = normalize_zone_rect(raw)
     if not norm:
         return None
     try:
-        return json.loads(norm)
+        vals = json.loads(norm)
+        if isinstance(vals, list) and len(vals) == 4 and all(isinstance(v, (int, float)) for v in vals):
+            return _rect_to_poly(vals)
+        if isinstance(vals, list) and len(vals) >= 3:
+            return vals
+        return None
+    except Exception:
+        return None
+
+def parse_zone_rect(raw):
+    """Parse stored zone as [x1, y1, x2, y2] bounding rectangle (or rect) or return None."""
+    norm = normalize_zone_rect(raw)
+    if not norm:
+        return None
+    try:
+        vals = json.loads(norm)
+        if isinstance(vals, list) and len(vals) == 4 and all(isinstance(v, (int, float)) for v in vals):
+            return vals
+        if isinstance(vals, list) and len(vals) >= 3:
+            xs = [float(p[0]) for p in vals]
+            ys = [float(p[1]) for p in vals]
+            return [round(min(xs), 4), round(min(ys), 4), round(max(xs), 4), round(max(ys), 4)]
+        return None
     except Exception:
         return None
 
@@ -587,7 +631,7 @@ def _bbox_in_master_zone(bbox, fw, fh, zone_pts):
     return _point_in_polygon(gx, gy_low, zone_pts)
 
 def parse_reserved_zones(raw):
-    """Parse normalized list of reserved vehicle-type parking zones [{id,name,rect,allowed_types,grace_sec,enabled,email_to}]."""
+    """Parse normalized list of reserved vehicle-type parking zones [{id,name,points,rect,allowed_types,grace_sec,enabled,email_to}]."""
     if not raw:
         return []
     try:
@@ -601,9 +645,13 @@ def parse_reserved_zones(raw):
     for idx, item in enumerate(items[:12]):
         if not isinstance(item, dict):
             continue
-        rect = parse_zone_rect(item.get('rect'))
-        if rect is None:
+        geom_raw = item.get('points') if item.get('points') else item.get('rect')
+        points = parse_zone_polygon(geom_raw)
+        if points is None:
             continue
+        xs = [float(p[0]) for p in points]
+        ys = [float(p[1]) for p in points]
+        rect = [round(min(xs), 4), round(min(ys), 4), round(max(xs), 4), round(max(ys), 4)]
         raw_allowed = item.get('allowed_types')
         if raw_allowed is None and item.get('allowed_type'):
             raw_allowed = [item.get('allowed_type')]
@@ -630,6 +678,7 @@ def parse_reserved_zones(raw):
         out.append({
             'id': zid,
             'name': zname,
+            'points': points,
             'rect': rect,
             'allowed_types': allowed,
             'grace_sec': grace_sec,
@@ -641,6 +690,12 @@ def parse_reserved_zones(raw):
 def normalize_reserved_zones(raw):
     """Serialize validated reserved vehicle-type parking zones as compact JSON."""
     return json.dumps(parse_reserved_zones(raw), separators=(',', ':'))
+
+DEFAULT_SPEED_CALIB = {
+    'points': [[0.22, 0.52], [0.78, 0.52], [0.90, 0.92], [0.10, 0.92]],
+    'length_m': 10.0,
+    'width_m': 4.0,
+}
 
 def normalize_speed_calib(raw):
     """Normalize 4-point road calibration JSON {points:[[x,y]x4], length_m, width_m} or ''."""
@@ -5771,7 +5826,7 @@ class Engine:
             prev_gray_ts = 0.0
             last_scan_seq_seen = -1
             speed_tracks = {}
-            standing_zone_rect = None
+            standing_zone_poly = None
             standing_enabled = False
             reserved_zones_list = []
             master_zone_enabled = False
@@ -5846,9 +5901,9 @@ class Engine:
                     speed_limit_kmh = float(d_cfg.get('speed_limit_kmh') or r_cfg.get('speed_limit_kmh', 20.0))
                     speed_buffer_kmh = float(r_cfg.get('speed_buffer_kmh', 2.0))
                     speed_calib_str = str(d_cfg.get('speed_calib') or '')
-                    speed_calib_obj = parse_speed_calib(speed_calib_str) if speed_enabled else None
+                    speed_calib_obj = (parse_speed_calib(speed_calib_str) or DEFAULT_SPEED_CALIB) if speed_enabled else None
                     standing_enabled = bool(d_cfg.get('standing_enabled'))
-                    standing_zone_rect = parse_zone_rect(d_cfg.get('standing_zone')) if standing_enabled else None
+                    standing_zone_poly = parse_zone_polygon(d_cfg.get('standing_zone')) if standing_enabled else None
                     reserved_zones_list = [z for z in parse_reserved_zones(d_cfg.get('reserved_zones')) if z.get('enabled', True)]
                     master_zone_enabled = bool(d_cfg.get('master_zone_enabled', False))
                     master_zone_pts = parse_master_zone(d_cfg.get('master_zone')) if master_zone_enabled else None
@@ -5884,7 +5939,8 @@ class Engine:
 
                 fh_f, fw_f = frame.shape[:2]
                 if speed_enabled and speed_calib_obj and (speed_shape != (fh_f, fw_f) or speed_H is None):
-                    speed_H, speed_poly = self._build_speed_homography(speed_calib_obj, fw_f, fh_f)
+                    speed_H, _ = self._build_speed_homography(speed_calib_obj, fw_f, fh_f)
+                    speed_poly = None
                     speed_shape = (fh_f, fw_f)
 
                 if speed_enabled and speed_H is not None and active_v:
@@ -5903,9 +5959,8 @@ class Engine:
                     last_enc_mono = now
                     has_overlay = bool(
                         (master_zone_enabled and master_zone_pts is not None)
-                        or (standing_enabled and standing_zone_rect is not None)
+                        or (standing_enabled and standing_zone_poly is not None)
                         or reserved_zones_list
-                        or (speed_enabled and speed_poly is not None)
                         or active_v
                         or active_d
                         or crowd_alert
@@ -5920,23 +5975,27 @@ class Engine:
                                 cv2.circle(hud_frame, (int(mpt[0]), int(mpt[1])), 4, (235, 195, 20), -1, cv2.LINE_AA)
                             cv2.putText(hud_frame, "MASTER ZONE", (int(master_poly[0][0]) + 6, max(18, int(master_poly[0][1]) - 6)),
                                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 195, 20), 2, cv2.LINE_AA)
-                        if standing_enabled and standing_zone_rect is not None:
-                            zx1, zy1, zx2, zy2 = standing_zone_rect
-                            cv2.rectangle(hud_frame, (int(zx1 * fw_f), int(zy1 * fh_f)), (int(zx2 * fw_f), int(zy2 * fh_f)), (245, 158, 11), 2)
+                        if standing_enabled and standing_zone_poly is not None:
+                            st_poly = np.array([[int(px * fw_f), int(py * fh_f)] for px, py in standing_zone_poly], dtype=np.int32)
+                            cv2.polylines(hud_frame, [st_poly], True, (245, 158, 11), 2, cv2.LINE_AA)
+                            for spt in st_poly:
+                                cv2.circle(hud_frame, (int(spt[0]), int(spt[1])), 3, (245, 158, 11), -1, cv2.LINE_AA)
                         for rz in reserved_zones_list:
-                            zx1, zy1, zx2, zy2 = rz['rect']
-                            rx1, ry1, rx2, ry2 = int(zx1 * fw_f), int(zy1 * fh_f), int(zx2 * fw_f), int(zy2 * fh_f)
+                            rz_geom = rz.get('points') or _rect_to_poly(rz['rect'])
+                            rz_poly = np.array([[int(px * fw_f), int(py * fh_f)] for px, py in rz_geom], dtype=np.int32)
+                            zx1, zy1, _, _ = rz['rect']
+                            rx1, ry1 = int(zx1 * fw_f), int(zy1 * fh_f)
                             has_viol = any(
                                 any(rv.get('zone_id') == rz['id'] and rv.get('violating') for rv in (av.get('rz_violations') or ()))
                                 for av in active_v
                             )
                             rz_col = (48, 48, 235) if has_viol else (129, 185, 16)
-                            cv2.rectangle(hud_frame, (rx1, ry1), (rx2, ry2), rz_col, 2)
+                            cv2.polylines(hud_frame, [rz_poly], True, rz_col, 2, cv2.LINE_AA)
+                            for rpt in rz_poly:
+                                cv2.circle(hud_frame, (int(rpt[0]), int(rpt[1])), 3, rz_col, -1, cv2.LINE_AA)
                             rz_lbl = f"{rz['name']} ({'/'.join(t.upper() for t in rz['allowed_types'])})"
-                            cv2.putText(hud_frame, rz_lbl, (rx1 + 4, max(16, ry1 + 16)),
+                            cv2.putText(hud_frame, rz_lbl, (int(rz_poly[0][0]) + 4, max(16, ry1 + 16)),
                                         cv2.FONT_HERSHEY_SIMPLEX, 0.48, rz_col, 2, cv2.LINE_AA)
-                        if speed_enabled and speed_poly is not None:
-                            cv2.polylines(hud_frame, [speed_poly], True, (56, 189, 248), 2)
 
                         for v in active_v:
                             vx1, vy1, vx2, vy2 = v['bbox']
@@ -7007,7 +7066,7 @@ class Engine:
         frame_area = max(1.0, float(fw * fh))
         limit_min = float(dev_cfg.get('standing_limit_min') or rules_cfg.get('standing_limit_min', 10))
         limit_ms = limit_min * 60000.0
-        zone_rect = parse_zone_rect(dev_cfg.get('standing_zone'))
+        zone_poly = parse_zone_polygon(dev_cfg.get('standing_zone'))
         mz_pts = parse_master_zone(dev_cfg.get('master_zone')) if dev_cfg.get('master_zone_enabled') else None
         slots = worker.setdefault('stationary_slots', {})
         ops = []
@@ -7040,10 +7099,9 @@ class Engine:
             if (b_area / frame_area) < 0.0012:
                 continue
             cx, cy = tr['center']
-            if zone_rect is not None:
-                zx1, zy1, zx2, zy2 = zone_rect
+            if zone_poly is not None:
                 nx, ny = cx / max(1.0, fw), cy / max(1.0, fh)
-                if not (zx1 <= nx <= zx2 and zy1 <= ny <= zy2):
+                if not _point_in_polygon(nx, ny, zone_poly):
                     if tr.get('stand_triggered') and tr.get('stand_key'):
                         ops.append(('clear', tr['stand_key'], now_ms))
                         tr['stand_triggered'] = False
@@ -7247,8 +7305,8 @@ class Engine:
 
             for z in zones:
                 zid = z['id']
-                zx1, zy1, zx2, zy2 = z['rect']
-                inside = (zx1 <= nx <= zx2 and zy1 <= ny <= zy2)
+                rz_poly = z.get('points') or _rect_to_poly(z['rect'])
+                inside = _point_in_polygon(nx, ny, rz_poly)
                 allowed_set = set(z['allowed_types'])
 
                 if not inside or cur_vtype in allowed_set:
@@ -7616,6 +7674,7 @@ class Engine:
                         'grace_sec': grace_s,
                         'elapsed_sec': el_sec_z,
                         'rect': list(zcfg['rect']),
+                        'points': list(zcfg.get('points') or _rect_to_poly(zcfg['rect'])),
                         'email_to': zcfg.get('email_to', ''),
                         'track_id': tid_z,
                         'capture_mode': cap_mode,

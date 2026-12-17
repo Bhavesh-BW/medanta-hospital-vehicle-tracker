@@ -55,45 +55,57 @@ function formatMinsLabel(mins) {
   return remH ? `${d}d ${remH}h` : `${d}d`;
 }
 
-const DEFAULT_SPEED_CALIB = {
-  points: [[0.22, 0.52], [0.78, 0.52], [0.90, 0.92], [0.10, 0.92]],
-  length_m: 10,
-  width_m: 4,
-};
-
-function parseSpeedCalibSafe(raw) {
-  if (!raw) return null;
-  try {
-    const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    if (obj && Array.isArray(obj.points) && obj.points.length === 4) {
-      return {
-        points: obj.points.map(p => [Number(p[0]) || 0, Number(p[1]) || 0]),
-        length_m: Number(obj.length_m) || 10,
-        width_m: Number(obj.width_m) || 4,
-      };
-    }
-  } catch { }
-  return null;
+function rectToPolyPts(rect) {
+  if (!Array.isArray(rect) || rect.length !== 4) return null;
+  const x1 = Number(Math.max(0, Math.min(1, Number(rect[0]) || 0)).toFixed(4));
+  const y1 = Number(Math.max(0, Math.min(1, Number(rect[1]) || 0)).toFixed(4));
+  const x2 = Number(Math.max(0, Math.min(1, Number(rect[2]) || 0)).toFixed(4));
+  const y2 = Number(Math.max(0, Math.min(1, Number(rect[3]) || 0)).toFixed(4));
+  const lx1 = Math.min(x1, x2), lx2 = Math.max(x1, x2);
+  const ly1 = Math.min(y1, y2), ly2 = Math.max(y1, y2);
+  if (lx2 - lx1 < 0.02 || ly2 - ly1 < 0.02) return null;
+  return [[lx1, ly1], [lx2, ly1], [lx2, ly2], [lx1, ly2]];
 }
 
-function parseZoneRectSafe(raw) {
-  if (!raw) return null;
-  try {
-    const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    if (Array.isArray(arr) && arr.length === 4) {
-      return arr.map(v => Math.max(0, Math.min(1, Number(v) || 0)));
+function polyBoundsRect(pts) {
+  if (!Array.isArray(pts) || pts.length < 3) return [0.16, 0.34, 0.72, 0.88];
+  const xs = pts.map(p => p[0]);
+  const ys = pts.map(p => p[1]);
+  return [
+    Number(Math.min(...xs).toFixed(4)),
+    Number(Math.min(...ys).toFixed(4)),
+    Number(Math.max(...xs).toFixed(4)),
+    Number(Math.max(...ys).toFixed(4)),
+  ];
+}
+
+function pointInPoly(px, py, pts) {
+  if (!Array.isArray(pts) || pts.length < 3) return false;
+  let inside = false;
+  let [x1, y1] = pts[pts.length - 1];
+  for (const [x2, y2] of pts) {
+    if ((y2 > py) !== (y1 > py)) {
+      const xi = ((x1 - x2) * (py - y2)) / (Math.abs(y1 - y2) > 1e-12 ? (y1 - y2) : 1e-12) + x2;
+      if (px <= xi) inside = !inside;
     }
-  } catch { }
-  return null;
+    x1 = x2;
+    y1 = y2;
+  }
+  return inside;
 }
 
 const DEFAULT_MASTER_ZONE_PTS = [[0.14, 0.26], [0.86, 0.26], [0.90, 0.92], [0.10, 0.92]];
+const DEFAULT_STANDING_ZONE_PTS = [[0.15, 0.32], [0.85, 0.32], [0.88, 0.90], [0.12, 0.90]];
 
-function parseMasterZoneSafe(raw) {
+function parseZonePolygonSafe(raw) {
   if (!raw) return null;
   try {
     const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    if (!Array.isArray(arr) || arr.length < 3) return null;
+    if (!Array.isArray(arr)) return null;
+    if (arr.length === 4 && arr.every(v => typeof v === 'number')) {
+      return rectToPolyPts(arr);
+    }
+    if (arr.length < 3) return null;
     const pts = [];
     for (const p of arr.slice(0, 20)) {
       const px = Array.isArray(p) ? p[0] : p?.x;
@@ -111,6 +123,10 @@ function parseMasterZoneSafe(raw) {
   return null;
 }
 
+function parseMasterZoneSafe(raw) {
+  return parseZonePolygonSafe(raw);
+}
+
 const ZONE_VEHICLE_CHOICES = [
   { key: 'ambulance', icon: '🚑', label: 'Ambulance' },
   { key: 'car', icon: '🚗', label: 'Car' },
@@ -126,26 +142,30 @@ function parseReservedZonesSafe(raw) {
     const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
     if (!Array.isArray(arr)) return [];
     const validKeys = new Set(ZONE_VEHICLE_CHOICES.map(v => v.key));
-    return arr
-      .filter(it => it && typeof it === 'object' && Array.isArray(it.rect) && it.rect.length === 4)
-      .slice(0, 12)
-      .map((it, idx) => {
-        const rawAllowed = Array.isArray(it.allowed_types)
-          ? it.allowed_types
-          : (it.allowed_type ? [it.allowed_type] : ['ambulance']);
-        const allowed = [...new Set(rawAllowed.map(v => String(v || '').toLowerCase()).filter(v => validKeys.has(v)))];
-        if (allowed.length === 0) allowed.push('ambulance');
-        const gSec = Number(it.grace_sec);
-        return {
-          id: String(it.id || `rz_${idx + 1}`).replace(/[^A-Za-z0-9_-]/g, '') || `rz_${idx + 1}`,
-          name: String(it.name || `Zone ${idx + 1}`).trim().slice(0, 48) || `Zone ${idx + 1}`,
-          rect: it.rect.map(n => Math.max(0, Math.min(1, Number(n) || 0))),
-          allowed_types: allowed,
-          grace_sec: Number.isFinite(gSec) ? Math.max(3, Math.min(600, Math.round(gSec))) : 15,
-          enabled: it.enabled !== false,
-          email_to: String(it.email_to || '').trim().slice(0, 240),
-        };
+    const out = [];
+    for (let idx = 0; idx < arr.slice(0, 12).length; idx++) {
+      const it = arr[idx];
+      if (!it || typeof it !== 'object') continue;
+      const pts = parseZonePolygonSafe(Array.isArray(it.points) && it.points.length >= 3 ? it.points : it.rect);
+      if (!pts) continue;
+      const rawAllowed = Array.isArray(it.allowed_types)
+        ? it.allowed_types
+        : (it.allowed_type ? [it.allowed_type] : ['ambulance']);
+      const allowed = [...new Set(rawAllowed.map(v => String(v || '').toLowerCase()).filter(v => validKeys.has(v)))];
+      if (allowed.length === 0) allowed.push('ambulance');
+      const gSec = Number(it.grace_sec);
+      out.push({
+        id: String(it.id || `rz_${idx + 1}`).replace(/[^A-Za-z0-9_-]/g, '') || `rz_${idx + 1}`,
+        name: String(it.name || `Zone ${idx + 1}`).trim().slice(0, 48) || `Zone ${idx + 1}`,
+        points: pts,
+        rect: polyBoundsRect(pts),
+        allowed_types: allowed,
+        grace_sec: Number.isFinite(gSec) ? Math.max(3, Math.min(600, Math.round(gSec))) : 15,
+        enabled: it.enabled !== false,
+        email_to: String(it.email_to || '').trim().slice(0, 240),
       });
+    }
+    return out;
   } catch {
     return [];
   }
@@ -225,205 +245,38 @@ function GateCountingFields({ role, gateGroup, setGateGroup, countEnabled, setCo
   );
 }
 
-function CameraCalibrationModal({ open, mode, stream, initialSpeedCalib, initialZoneRect, onSave, onClose }) {
-  const [pts, setPts] = useState(() => (parseSpeedCalibSafe(initialSpeedCalib) || DEFAULT_SPEED_CALIB).points);
-  const [lengthM, setLengthM] = useState(() => (parseSpeedCalibSafe(initialSpeedCalib) || DEFAULT_SPEED_CALIB).length_m);
-  const [widthM, setWidthM] = useState(() => (parseSpeedCalibSafe(initialSpeedCalib) || DEFAULT_SPEED_CALIB).width_m);
-  const [zoneRect, setZoneRect] = useState(() => parseZoneRectSafe(initialZoneRect) || [0.15, 0.35, 0.85, 0.92]);
-  const [activePtIdx, setActivePtIdx] = useState(0);
-  const [zoneDragStart, setZoneDragStart] = useState(null);
-  const [snapVer, setSnapVer] = useState(() => Date.now());
-  const imgBoxRef = useRef(null);
-  const wasOpenRef = useRef(false);
+function PolygonZoneModal({
+  open,
+  mode = 'master',
+  stream,
+  initialZone,
+  masterZoneEnabled = false,
+  masterZone = '',
+  onSave,
+  onClose,
+}) {
+  const isMaster = mode === 'master';
+  const defaultPts = isMaster ? DEFAULT_MASTER_ZONE_PTS : DEFAULT_STANDING_ZONE_PTS;
+  const accent = isMaster ? '#14b8a6' : '#f59e0b';
+  const accentDark = isMaster ? '#0d9488' : '#d97706';
+  const fillRgba = isMaster ? 'rgba(20, 184, 166, 0.14)' : 'rgba(245, 158, 11, 0.18)';
+  const mzRefPts = useMemo(() => (!isMaster && masterZoneEnabled ? parseMasterZoneSafe(masterZone) : null), [isMaster, masterZoneEnabled, masterZone]);
 
-  useEffect(() => {
-    if (!open) {
-      wasOpenRef.current = false;
-      return;
-    }
-    if (wasOpenRef.current) return;
-    wasOpenRef.current = true;
-    const sc = parseSpeedCalibSafe(initialSpeedCalib) || DEFAULT_SPEED_CALIB;
-    setPts(sc.points);
-    setLengthM(sc.length_m);
-    setWidthM(sc.width_m);
-    setZoneRect(parseZoneRectSafe(initialZoneRect) || [0.15, 0.35, 0.85, 0.92]);
-    setActivePtIdx(0);
-    setSnapVer(Date.now());
-  }, [open, initialSpeedCalib, initialZoneRect]);
-
-  if (!open) return null;
-  const isSpeed = mode === 'speed';
-
-  const getRel = (e) => {
-    const rect = imgBoxRef.current?.getBoundingClientRect();
-    if (!rect || !rect.width || !rect.height) return [0.5, 0.5];
-    const x = Math.max(0.01, Math.min(0.99, (e.clientX - rect.left) / rect.width));
-    const y = Math.max(0.01, Math.min(0.99, (e.clientY - rect.top) / rect.height));
-    return [Number(x.toFixed(4)), Number(y.toFixed(4))];
-  };
-
-  const handleBoxClick = (e) => {
-    if (!isSpeed) return;
-    const [nx, ny] = getRel(e);
-    setPts(prev => prev.map((p, i) => (i === activePtIdx ? [nx, ny] : p)));
-    setActivePtIdx(i => (i + 1) % 4);
-  };
-
-  const handleZoneMouseDown = (e) => {
-    if (isSpeed) return;
-    const [nx, ny] = getRel(e);
-    setZoneDragStart([nx, ny]);
-    setZoneRect([nx, ny, Math.min(0.99, nx + 0.03), Math.min(0.99, ny + 0.03)]);
-  };
-
-  const handleZoneMouseMove = (e) => {
-    if (isSpeed || !zoneDragStart) return;
-    const [nx, ny] = getRel(e);
-    setZoneRect([
-      Math.min(zoneDragStart[0], nx),
-      Math.min(zoneDragStart[1], ny),
-      Math.max(zoneDragStart[0], nx),
-      Math.max(zoneDragStart[1], ny),
-    ]);
-  };
-
-  const handleZoneMouseUp = () => {
-    if (!isSpeed) setZoneDragStart(null);
-  };
-
-  const polyStr = pts.map(p => `${(p[0] * 100).toFixed(2)},${(p[1] * 100).toFixed(2)}`).join(' ');
-  const snapUrl = stream ? `${API}/devices/${stream}/frame.jpg?t=${snapVer}` : null;
-
-  return (
-    <div className="modal-overlay" style={{ zIndex: 10020 }} onClick={onClose}>
-      <div className="card modal-box" style={{ width: 680, maxWidth: '94vw' }} onClick={e => e.stopPropagation()}>
-        <div className="head">
-          <div>
-            <h3>{isSpeed ? '🎯 Calibrate Speed Road Zone (4 Points)' : '📦 Configure Standing Detection Zone'}</h3>
-            <small>
-              {isSpeed
-                ? 'Click corners in order: Top-Left → Top-Right → Bottom-Right → Bottom-Left, and enter real road meters.'
-                : 'Drag a box over the lane/bay to monitor, or clear to monitor the full frame.'}
-            </small>
-          </div>
-          <button type="button" className="btn sm" onClick={onClose}>✕</button>
-        </div>
-        <div className="body" style={{ display: 'grid', gap: 12 }}>
-          <div
-            ref={imgBoxRef}
-            onClick={handleBoxClick}
-            onMouseDown={handleZoneMouseDown}
-            onMouseMove={handleZoneMouseMove}
-            onMouseUp={handleZoneMouseUp}
-            style={{
-              position: 'relative', width: '100%', aspectRatio: '16 / 9',
-              background: '#0b1220', borderRadius: 10, overflow: 'hidden',
-              cursor: 'crosshair', userSelect: 'none', border: '1px solid #cbd5e1'
-            }}
-          >
-            {snapUrl ? (
-              <img
-                src={snapUrl}
-                alt="Camera snapshot"
-                style={{ width: '100%', height: '100%', objectFit: 'fill', display: 'block', pointerEvents: 'none' }}
-                onError={(e) => { e.target.style.opacity = '0.2'; }}
-              />
-            ) : (
-              <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: '#94a3b8', fontSize: 12 }}>
-                Live snapshot available after camera starts streaming — adjust default normalized box below.
-              </div>
-            )}
-            <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}>
-              {isSpeed ? (
-                <>
-                  <polygon points={polyStr} fill="rgba(56, 189, 248, 0.22)" stroke="#38bdf8" strokeWidth="0.7" />
-                  {pts.map((p, idx) => (
-                    <g key={idx}>
-                      <circle cx={p[0] * 100} cy={p[1] * 100} r={activePtIdx === idx ? '2.2' : '1.7'} fill={activePtIdx === idx ? '#f59e0b' : '#38bdf8'} stroke="#fff" strokeWidth="0.5" />
-                      <text x={p[0] * 100 + 2} y={p[1] * 100 - 1.5} fill="#fff" fontSize="3.8" fontWeight="bold">P{idx + 1}</text>
-                    </g>
-                  ))}
-                </>
-              ) : (
-                <rect
-                  x={zoneRect[0] * 100}
-                  y={zoneRect[1] * 100}
-                  width={Math.max(1, (zoneRect[2] - zoneRect[0]) * 100)}
-                  height={Math.max(1, (zoneRect[3] - zoneRect[1]) * 100)}
-                  fill="rgba(245, 158, 11, 0.24)"
-                  stroke="#f59e0b"
-                  strokeWidth="0.7"
-                />
-              )}
-            </svg>
-          </div>
-
-          {isSpeed ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', background: '#f8fafd', padding: '10px 12px', borderRadius: 8, border: '1px solid #e2e8f0' }}>
-              <div style={{ display: 'flex', gap: 4 }}>
-                {['P1 Top-L', 'P2 Top-R', 'P3 Bot-R', 'P4 Bot-L'].map((lbl, idx) => (
-                  <button
-                    key={lbl}
-                    type="button"
-                    className={`vc-range-btn ${activePtIdx === idx ? 'active' : ''}`}
-                    onClick={() => setActivePtIdx(idx)}
-                  >
-                    {lbl}
-                  </button>
-                ))}
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 700 }}>
-                <span>Length (m):</span>
-                <input type="number" min={1} max={200} step={0.5} value={lengthM} onChange={e => setLengthM(Number(e.target.value) || 10)} style={{ width: 64, padding: '4px 6px', border: '1px solid #cbd5e1', borderRadius: 6 }} />
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 700 }}>
-                <span>Width (m):</span>
-                <input type="number" min={1} max={100} step={0.5} value={widthM} onChange={e => setWidthM(Number(e.target.value) || 4)} style={{ width: 64, padding: '4px 6px', border: '1px solid #cbd5e1', borderRadius: 6 }} />
-              </div>
-              <button type="button" className="btn sm" onClick={() => setPts(DEFAULT_SPEED_CALIB.points)}>Reset Default</button>
-              {stream && <button type="button" className="btn sm" onClick={() => setSnapVer(Date.now())}>↻ Refresh Snapshot</button>}
-            </div>
-          ) : (
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, background: '#f8fafd', padding: '10px 12px', borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 11 }}>
-              <span>Active Box: <b>[{zoneRect.map(n => n.toFixed(2)).join(', ')}]</b> (drag inside image to change)</span>
-              <div style={{ display: 'flex', gap: 8 }}>
-                {stream && <button type="button" className="btn sm" onClick={() => setSnapVer(Date.now())}>↻ Refresh Snapshot</button>}
-                <button type="button" className="btn sm" onClick={() => onSave('')}>Use Full Frame Instead</button>
-              </div>
-            </div>
-          )}
-
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-            <button type="button" className="btn" onClick={onClose}>Cancel</button>
-            <button
-              type="button"
-              className="btn primary"
-              onClick={() => {
-                if (isSpeed) {
-                  onSave(JSON.stringify({ points: pts, length_m: lengthM, width_m: widthM }));
-                } else {
-                  onSave(JSON.stringify(zoneRect.map(n => Number(n.toFixed(4)))));
-                }
-              }}
-            >
-              ✓ Apply {isSpeed ? 'Road Calibration' : 'Zone Box'}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function MasterZoneModal({ open, stream, initialMasterZone, initialEnabled, onSave, onClose }) {
-  const [pts, setPts] = useState(() => parseMasterZoneSafe(initialMasterZone) || DEFAULT_MASTER_ZONE_PTS);
+  const [pts, setPts] = useState(() => parseZonePolygonSafe(initialZone) || defaultPts);
   const [activeIdx, setActiveIdx] = useState(0);
   const [dragIdx, setDragIdx] = useState(null);
   const [snapVer, setSnapVer] = useState(() => Date.now());
   const [snapFailed, setSnapFailed] = useState(false);
   const imgBoxRef = useRef(null);
   const wasOpenRef = useRef(false);
+
+  const getRel = useCallback((clientX, clientY) => {
+    const rect = imgBoxRef.current?.getBoundingClientRect();
+    if (!rect || !rect.width || !rect.height) return [0.5, 0.5];
+    const x = Math.max(0.01, Math.min(0.99, (clientX - rect.left) / rect.width));
+    const y = Math.max(0.01, Math.min(0.99, (clientY - rect.top) / rect.height));
+    return [Number(x.toFixed(4)), Number(y.toFixed(4))];
+  }, []);
 
   useEffect(() => {
     if (!open) {
@@ -433,37 +286,34 @@ function MasterZoneModal({ open, stream, initialMasterZone, initialEnabled, onSa
     }
     if (wasOpenRef.current) return;
     wasOpenRef.current = true;
-    const parsed = parseMasterZoneSafe(initialMasterZone) || DEFAULT_MASTER_ZONE_PTS;
+    const parsed = parseZonePolygonSafe(initialZone) || defaultPts;
     setPts(parsed);
     setActiveIdx(0);
     setDragIdx(null);
     setSnapVer(Date.now());
     setSnapFailed(false);
-  }, [open, initialMasterZone]);
+  }, [open, initialZone, defaultPts]);
+
+  useEffect(() => {
+    if (dragIdx === null) return undefined;
+    const onMove = (e) => {
+      const [nx, ny] = getRel(e.clientX, e.clientY);
+      setPts(prev => prev.map((p, i) => (i === dragIdx ? [nx, ny] : p)));
+    };
+    const onUp = () => setDragIdx(null);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [dragIdx, getRel]);
 
   if (!open) return null;
 
-  const getRel = (e) => {
-    const rect = imgBoxRef.current?.getBoundingClientRect();
-    if (!rect || !rect.width || !rect.height) return [0.5, 0.5];
-    const x = Math.max(0.01, Math.min(0.99, (e.clientX - rect.left) / rect.width));
-    const y = Math.max(0.01, Math.min(0.99, (e.clientY - rect.top) / rect.height));
-    return [Number(x.toFixed(4)), Number(y.toFixed(4))];
-  };
-
-  const handleMouseMove = (e) => {
-    if (dragIdx === null) return;
-    const [nx, ny] = getRel(e);
-    setPts(prev => prev.map((p, i) => (i === dragIdx ? [nx, ny] : p)));
-  };
-
-  const handleMouseUp = () => {
-    if (dragIdx !== null) setDragIdx(null);
-  };
-
   const handleCanvasClick = (e) => {
     if (dragIdx !== null) return;
-    const [nx, ny] = getRel(e);
+    const [nx, ny] = getRel(e.clientX, e.clientY);
     setPts(prev => prev.map((p, i) => (i === activeIdx ? [nx, ny] : p)));
     setActiveIdx(i => (i + 1) % pts.length);
   };
@@ -490,6 +340,7 @@ function MasterZoneModal({ open, stream, initialMasterZone, initialEnabled, onSa
   };
 
   const polyStr = pts.map(p => `${(p[0] * 100).toFixed(2)},${(p[1] * 100).toFixed(2)}`).join(' ');
+  const mzPolyStr = mzRefPts ? mzRefPts.map(p => `${(p[0] * 100).toFixed(2)},${(p[1] * 100).toFixed(2)}`).join(' ') : '';
   const snapUrl = stream ? `${API}/devices/${stream}/frame.jpg?t=${snapVer}` : null;
   const serializedZone = JSON.stringify(pts.map(p => [Number(p[0].toFixed(4)), Number(p[1].toFixed(4))]));
 
@@ -498,9 +349,11 @@ function MasterZoneModal({ open, stream, initialMasterZone, initialEnabled, onSa
       <div className="card modal-box" style={{ width: 700, maxWidth: '95vw' }} onClick={e => e.stopPropagation()}>
         <div className="head">
           <div>
-            <h3>🔲 Draw Master Detection Zone ({pts.length}-Point Polygon)</h3>
+            <h3>{isMaster ? `🔲 Draw Master Detection Zone (${pts.length}-Point Polygon)` : `⏸️ Draw Standing Detection Zone (${pts.length}-Point Polygon)`}</h3>
             <small>
-              Drag corners P1–P{pts.length} or click image to set the selected point. Vehicles outside the bright area are completely ignored across counting, ANPR, overcrowding, standing, speed &amp; zones.
+              {isMaster
+                ? `Drag corners P1–P${pts.length} or click image to set the selected point. Vehicles outside the bright area are ignored across counting, ANPR, overcrowding, standing, speed & zones.`
+                : `Drag corners P1–P${pts.length} or add corners to shape the exact parking/standing polygon. If Master Zone is active, Standing operates inside Master Zone ∩ this polygon.`}
             </small>
           </div>
           <button type="button" className="btn sm" onClick={onClose}>✕</button>
@@ -509,9 +362,6 @@ function MasterZoneModal({ open, stream, initialMasterZone, initialEnabled, onSa
         <div style={{ padding: 14, display: 'grid', gap: 12 }}>
           <div
             ref={imgBoxRef}
-            onMouseMove={handleMouseMove}
-            onMouseUp={handleMouseUp}
-            onMouseLeave={handleMouseUp}
             onClick={handleCanvasClick}
             style={{
               position: 'relative', width: '100%', aspectRatio: '16 / 9',
@@ -533,13 +383,16 @@ function MasterZoneModal({ open, stream, initialMasterZone, initialEnabled, onSa
             )}
             <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}>
               <defs>
-                <mask id="mz-cutout-mask">
+                <mask id={`pz-cutout-${mode}`}>
                   <rect x="0" y="0" width="100" height="100" fill="white" />
                   <polygon points={polyStr} fill="black" />
                 </mask>
               </defs>
-              <rect x="0" y="0" width="100" height="100" fill="rgba(2, 6, 23, 0.52)" mask="url(#mz-cutout-mask)" />
-              <polygon points={polyStr} fill="rgba(20, 184, 166, 0.14)" stroke="#14b8a6" strokeWidth="0.7" />
+              <rect x="0" y="0" width="100" height="100" fill="rgba(2, 6, 23, 0.50)" mask={`url(#pz-cutout-${mode})`} />
+              {mzPolyStr && (
+                <polygon points={mzPolyStr} fill="none" stroke="#14b8a6" strokeWidth="0.6" strokeDasharray="2 1.2" />
+              )}
+              <polygon points={polyStr} fill={fillRgba} stroke={accent} strokeWidth="0.75" />
             </svg>
             {pts.map((p, idx) => (
               <button
@@ -564,7 +417,7 @@ function MasterZoneModal({ open, stream, initialMasterZone, initialEnabled, onSa
                   height: activeIdx === idx ? 20 : 16,
                   borderRadius: '999px',
                   border: '2px solid #ffffff',
-                  background: activeIdx === idx ? '#f59e0b' : '#0d9488',
+                  background: activeIdx === idx ? '#ef4444' : accentDark,
                   color: '#fff',
                   fontSize: 9,
                   fontWeight: 800,
@@ -597,20 +450,31 @@ function MasterZoneModal({ open, stream, initialMasterZone, initialEnabled, onSa
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               <button type="button" className="btn sm" onClick={handleAddCorner} disabled={pts.length >= 20}>+ Add Corner</button>
               <button type="button" className="btn sm" onClick={handleRemoveCorner} disabled={pts.length <= 3}>− Remove Corner</button>
-              <button type="button" className="btn sm" onClick={() => { setPts(DEFAULT_MASTER_ZONE_PTS); setActiveIdx(0); }}>Reset 4 Corners</button>
+              <button type="button" className="btn sm" onClick={() => { setPts(defaultPts); setActiveIdx(0); }}>Reset 4 Corners</button>
               {stream && <button type="button" className="btn sm" onClick={() => { setSnapFailed(false); setSnapVer(Date.now()); }}>↻ Refresh Snapshot</button>}
             </div>
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="btn sm"
-              onClick={() => onSave({ enabled: false, zone: serializedZone })}
-              title="Keep polygon saved and switch camera back to Full Frame"
-            >
-              🌐 Switch to Full Frame (Keep Polygon)
-            </button>
+            {isMaster ? (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => onSave({ enabled: false, zone: serializedZone })}
+                title="Keep polygon saved and switch camera back to Full Frame"
+              >
+                🌐 Switch to Full Frame (Keep Polygon)
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => onSave({ enabled: false, zone: '' })}
+                title="Clear Standing polygon and monitor entire active scope"
+              >
+                🌐 Use Active Scope (No Sub-Zone)
+              </button>
+            )}
             <div style={{ display: 'flex', gap: 8 }}>
               <button type="button" className="btn" onClick={onClose}>Cancel</button>
               <button
@@ -618,7 +482,7 @@ function MasterZoneModal({ open, stream, initialMasterZone, initialEnabled, onSa
                 className="btn primary"
                 onClick={() => onSave({ enabled: true, zone: serializedZone })}
               >
-                ✓ Enable &amp; Apply Master Zone
+                {isMaster ? '✓ Enable & Apply Master Zone' : `✓ Apply Standing Polygon (${pts.length} pts)`}
               </button>
             </div>
           </div>
@@ -628,24 +492,35 @@ function MasterZoneModal({ open, stream, initialMasterZone, initialEnabled, onSa
   );
 }
 
-function ReservedZonesModal({ open, stream, initialZones, rules, onSave, onClose }) {
+function ReservedZonesModal({ open, stream, initialZones, rules, masterZoneEnabled = false, masterZone = '', onSave, onClose }) {
   const [zones, setZones] = useState([]);
   const [selIdx, setSelIdx] = useState(0);
-  const [dragOp, setDragOp] = useState(null); // { mode: 'move'|'resize'|'draw', idx, startPt, startRect, corner }
+  const [activePtIdx, setActivePtIdx] = useState(0);
+  const [dragOp, setDragOp] = useState(null); // { mode: 'move'|'vertex'|'draw', idx, ptIdx, startPt, startPts }
   const [snapVer, setSnapVer] = useState(() => Date.now());
   const [snapFailed, setSnapFailed] = useState(false);
   const imgBoxRef = useRef(null);
   const wasOpenRef = useRef(false);
+  const mzRefPts = useMemo(() => (masterZoneEnabled ? parseMasterZoneSafe(masterZone) : null), [masterZoneEnabled, masterZone]);
 
-  const makeDefaultZone = (idx) => ({
-    id: `rz_${Date.now().toString(36).slice(-4)}_${idx + 1}`,
-    name: `Reserved Zone ${idx + 1}`,
-    rect: [0.16, 0.34, 0.72, 0.88],
-    allowed_types: ['ambulance'],
-    grace_sec: 15,
-    enabled: true,
-    email_to: '',
-  });
+  const makeDefaultZone = (idx) => {
+    const off = (idx % 4) * 0.05;
+    const x1 = Number(Math.min(0.58, 0.16 + off).toFixed(4));
+    const y1 = Number(Math.min(0.54, 0.30 + off).toFixed(4));
+    const x2 = Number(Math.min(0.94, 0.62 + off).toFixed(4));
+    const y2 = Number(Math.min(0.92, 0.84 + off).toFixed(4));
+    const pts = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]];
+    return {
+      id: `rz_${Date.now().toString(36).slice(-4)}_${idx + 1}`,
+      name: `Reserved Zone ${idx + 1}`,
+      points: pts,
+      rect: polyBoundsRect(pts),
+      allowed_types: ['ambulance'],
+      grace_sec: 15,
+      enabled: true,
+      email_to: '',
+    };
+  };
 
   useEffect(() => {
     if (!open) {
@@ -658,6 +533,7 @@ function ReservedZonesModal({ open, stream, initialZones, rules, onSave, onClose
     const parsed = parseReservedZonesSafe(initialZones);
     setZones(parsed.length > 0 ? parsed : [makeDefaultZone(0)]);
     setSelIdx(0);
+    setActivePtIdx(0);
     setDragOp(null);
     setSnapFailed(false);
     setSnapVer(Date.now());
@@ -676,34 +552,28 @@ function ReservedZonesModal({ open, stream, initialZones, rules, onSave, onClose
     if (!dragOp) return undefined;
     const onMove = (e) => {
       const [nx, ny] = getRel(e.clientX, e.clientY);
-      const { mode, idx, startPt, startRect, corner } = dragOp;
-      const [sx, sy] = startPt;
-      const [rx1, ry1, rx2, ry2] = startRect;
-      let nextRect = startRect;
-      if (mode === 'move') {
-        const w = rx2 - rx1;
-        const h = ry2 - ry1;
-        const nx1 = Math.max(0.01, Math.min(0.99 - w, rx1 + (nx - sx)));
-        const ny1 = Math.max(0.01, Math.min(0.99 - h, ry1 + (ny - sy)));
-        nextRect = [nx1, ny1, nx1 + w, ny1 + h];
-      } else if (mode === 'resize') {
-        let ax1 = corner.includes('w') ? nx : rx1;
-        let ax2 = corner.includes('e') ? nx : rx2;
-        let ay1 = corner.includes('n') ? ny : ry1;
-        let ay2 = corner.includes('s') ? ny : ry2;
-        if (Math.abs(ax2 - ax1) >= 0.03 && Math.abs(ay2 - ay1) >= 0.03) {
-          nextRect = [Math.min(ax1, ax2), Math.min(ay1, ay2), Math.max(ax1, ax2), Math.max(ay1, ay2)];
+      const { mode, idx, ptIdx, startPt, startPts } = dragOp;
+      const [sx, sy] = startPt || [nx, ny];
+      setZones(prev => prev.map((z, i) => {
+        if (i !== idx) return z;
+        let nextPts = z.points || rectToPolyPts(z.rect) || DEFAULT_MASTER_ZONE_PTS;
+        if (mode === 'vertex') {
+          nextPts = nextPts.map((p, pi) => (pi === ptIdx ? [nx, ny] : p));
+        } else if (mode === 'move' && Array.isArray(startPts)) {
+          const xs = startPts.map(p => p[0]);
+          const ys = startPts.map(p => p[1]);
+          const dx = Math.max(0.01 - Math.min(...xs), Math.min(0.99 - Math.max(...xs), nx - sx));
+          const dy = Math.max(0.01 - Math.min(...ys), Math.min(0.99 - Math.max(...ys), ny - sy));
+          nextPts = startPts.map(p => [Number((p[0] + dx).toFixed(4)), Number((p[1] + dy).toFixed(4))]);
+        } else if (mode === 'draw') {
+          const x1 = Number(Math.min(sx, nx).toFixed(4));
+          const y1 = Number(Math.min(sy, ny).toFixed(4));
+          const x2 = Number(Math.max(sx, nx).toFixed(4));
+          const y2 = Number(Math.max(sy, ny).toFixed(4));
+          nextPts = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]];
         }
-      } else {
-        nextRect = [
-          Math.min(sx, nx),
-          Math.min(sy, ny),
-          Math.max(sx, nx),
-          Math.max(sy, ny),
-        ];
-      }
-      const rounded = nextRect.map(n => Number(n.toFixed(4)));
-      setZones(prev => prev.map((z, i) => (i === idx ? { ...z, rect: rounded } : z)));
+        return { ...z, points: nextPts, rect: polyBoundsRect(nextPts) };
+      }));
     };
     const onUp = () => setDragOp(null);
     window.addEventListener('mousemove', onMove);
@@ -716,57 +586,79 @@ function ReservedZonesModal({ open, stream, initialZones, rules, onSave, onClose
 
   if (!open) return null;
   const activeZone = zones[selIdx] || zones[0] || null;
+  const activePts = activeZone ? (activeZone.points || rectToPolyPts(activeZone.rect) || DEFAULT_MASTER_ZONE_PTS) : [];
 
   const updateActive = (patch) => {
     setZones(prev => prev.map((z, i) => (i === selIdx ? { ...z, ...patch } : z)));
+  };
+
+  const updateActivePoints = (nextPts) => {
+    const clean = nextPts.map(p => [Number(Math.max(0.01, Math.min(0.99, p[0])).toFixed(4)), Number(Math.max(0.01, Math.min(0.99, p[1])).toFixed(4))]);
+    updateActive({ points: clean, rect: polyBoundsRect(clean) });
   };
 
   const handleMouseDown = (e) => {
     if (e.button !== 0 || zones.length === 0) return;
     e.preventDefault();
     const [nx, ny] = getRel(e.clientX, e.clientY);
-    const hitTol = 0.032;
 
-    // 1. Check corner resize handles on currently selected zone first
-    if (activeZone) {
-      const [x1, y1, x2, y2] = activeZone.rect;
-      const corners = [
-        ['nw', x1, y1],
-        ['ne', x2, y1],
-        ['sw', x1, y2],
-        ['se', x2, y2],
-      ];
-      const hitCorner = corners.find(([, cx, cy]) => Math.hypot(nx - cx, ny - cy) <= hitTol);
-      if (hitCorner) {
-        setDragOp({ mode: 'resize', idx: selIdx, corner: hitCorner[0], startPt: [nx, ny], startRect: [...activeZone.rect] });
-        return;
-      }
-    }
-
-    // 2. Check if pointer is inside any existing zone (selected first, then others) -> move whole box
+    // 1. Check if pointer is inside any existing polygon (selected first) -> move whole polygon
     const order = [selIdx, ...zones.map((_, i) => i).filter(i => i !== selIdx)];
     for (const zi of order) {
       const z = zones[zi];
       if (!z) continue;
-      const [x1, y1, x2, y2] = z.rect;
-      if (nx >= x1 && nx <= x2 && ny >= y1 && ny <= y2) {
+      const zPts = z.points || rectToPolyPts(z.rect) || [];
+      if (pointInPoly(nx, ny, zPts)) {
         setSelIdx(zi);
-        setDragOp({ mode: 'move', idx: zi, startPt: [nx, ny], startRect: [...z.rect] });
+        setActivePtIdx(0);
+        setDragOp({ mode: 'move', idx: zi, startPt: [nx, ny], startPts: zPts.map(p => [...p]) });
         return;
       }
     }
 
-    // 3. Empty canvas -> draw fresh rectangle for currently selected zone
-    const startRect = [nx, ny, Math.min(0.99, nx + 0.04), Math.min(0.99, ny + 0.04)];
-    updateActive({ rect: startRect });
-    setDragOp({ mode: 'draw', idx: selIdx, startPt: [nx, ny], startRect });
+    // 2. Empty canvas -> draw fresh 4-corner polygon for currently selected zone
+    const x2 = Math.min(0.99, Number((nx + 0.04).toFixed(4)));
+    const y2 = Math.min(0.99, Number((ny + 0.04).toFixed(4)));
+    updateActivePoints([[nx, ny], [x2, ny], [x2, y2], [nx, y2]]);
+    setActivePtIdx(0);
+    setDragOp({ mode: 'draw', idx: selIdx, startPt: [nx, ny] });
+  };
+
+  const handleAddCorner = () => {
+    if (!activeZone || activePts.length >= 20) return;
+    const idx = Math.min(activePtIdx, activePts.length - 1);
+    const nextIdx = (idx + 1) % activePts.length;
+    const mid = [
+      Number(((activePts[idx][0] + activePts[nextIdx][0]) * 0.5).toFixed(4)),
+      Number(((activePts[idx][1] + activePts[nextIdx][1]) * 0.5).toFixed(4)),
+    ];
+    const nextPts = [...activePts.slice(0, idx + 1), mid, ...activePts.slice(idx + 1)];
+    updateActivePoints(nextPts);
+    setActivePtIdx(idx + 1);
+  };
+
+  const handleRemoveCorner = () => {
+    if (!activeZone || activePts.length <= 3) return;
+    const rmIdx = Math.min(activePtIdx, activePts.length - 1);
+    const nextPts = activePts.filter((_, i) => i !== rmIdx);
+    updateActivePoints(nextPts);
+    setActivePtIdx(Math.max(0, rmIdx % nextPts.length));
+  };
+
+  const handleResetZoneCorners = () => {
+    if (!activeZone) return;
+    const b = polyBoundsRect(activePts);
+    const wOk = (b[2] - b[0]) >= 0.08 && (b[3] - b[1]) >= 0.08;
+    const rectPts = wOk ? rectToPolyPts(b) : [[0.16, 0.34], [0.72, 0.34], [0.72, 0.88], [0.16, 0.88]];
+    updateActivePoints(rectPts);
+    setActivePtIdx(0);
   };
 
   const toggleAllowedType = (tKey) => {
     if (!activeZone) return;
     const cur = activeZone.allowed_types || [];
     if (cur.includes(tKey)) {
-      if (cur.length <= 1) return; // Require at least 1 allowed vehicle type
+      if (cur.length <= 1) return;
       updateActive({ allowed_types: cur.filter(x => x !== tKey) });
     } else {
       updateActive({ allowed_types: [...cur, tKey] });
@@ -775,24 +667,16 @@ function ReservedZonesModal({ open, stream, initialZones, rules, onSave, onClose
 
   const addZone = () => {
     const nextIdx = zones.length;
-    const offset = (nextIdx % 4) * 0.06;
-    const nz = {
-      ...makeDefaultZone(nextIdx),
-      rect: [
-        Number(Math.min(0.62, 0.14 + offset).toFixed(4)),
-        Number(Math.min(0.58, 0.28 + offset).toFixed(4)),
-        Number(Math.min(0.94, 0.52 + offset).toFixed(4)),
-        Number(Math.min(0.94, 0.80 + offset).toFixed(4)),
-      ],
-    };
-    setZones(prev => [...prev, nz]);
+    setZones(prev => [...prev, makeDefaultZone(nextIdx)]);
     setSelIdx(nextIdx);
+    setActivePtIdx(0);
   };
 
   const removeActiveZone = () => {
     const nextLen = Math.max(0, zones.length - 1);
     setZones(prev => prev.filter((_, i) => i !== selIdx));
     setSelIdx(Math.max(0, Math.min(selIdx, nextLen - 1)));
+    setActivePtIdx(0);
   };
 
   const addQuickEmail = (email) => {
@@ -804,14 +688,15 @@ function ReservedZonesModal({ open, stream, initialZones, rules, onSave, onClose
   };
 
   const snapUrl = stream ? `${API}/devices/${stream}/frame.jpg?t=${snapVer}` : null;
+  const mzPolyStr = mzRefPts ? mzRefPts.map(p => `${(p[0] * 100).toFixed(2)},${(p[1] * 100).toFixed(2)}`).join(' ') : '';
 
   return (
     <div className="modal-overlay" style={{ zIndex: 10030 }} onClick={onClose}>
-      <div className="card modal-box modal-flex" style={{ width: 960, maxWidth: '96vw' }} onClick={e => e.stopPropagation()}>
+      <div className="card modal-box modal-flex" style={{ width: 980, maxWidth: '96vw' }} onClick={e => e.stopPropagation()}>
         <div className="head">
           <div>
-            <h3>🚧 Configure Reserved Vehicle-Type Parking Zones</h3>
-            <small>Drag inside a box to move it, drag a corner dot to resize, or drag empty space to draw. Select allowed vehicle types on the right.</small>
+            <h3>🚧 Configure Reserved Vehicle-Type Parking Zones (Flexible Polygon)</h3>
+            <small>Drag numbered corners P1–PN to fit any bay angle, drag inside a polygon to move it, or add/remove corners below. Active Master Zone perimeter shows as a dashed teal guide when enabled.</small>
           </div>
           <button type="button" className="btn sm" onClick={onClose}>✕</button>
         </div>
@@ -825,7 +710,7 @@ function ReservedZonesModal({ open, stream, initialZones, rules, onSave, onClose
                 <button
                   key={z.id}
                   type="button"
-                  onClick={() => setSelIdx(idx)}
+                  onClick={() => { setSelIdx(idx); setActivePtIdx(0); }}
                   className="btn sm"
                   style={{
                     borderColor: col,
@@ -835,7 +720,7 @@ function ReservedZonesModal({ open, stream, initialZones, rules, onSave, onClose
                     fontSize: 11,
                   }}
                 >
-                  {z.name} ({z.allowed_types.map(t => t.toUpperCase()).join('/')})
+                  {z.name} ({z.allowed_types.map(t => t.toUpperCase()).join('/')}) • {(z.points || []).length} pts
                 </button>
               );
             })}
@@ -850,60 +735,127 @@ function ReservedZonesModal({ open, stream, initialZones, rules, onSave, onClose
           </div>
 
           <div className="rz-editor-grid">
-            {/* Left: Interactive canvas */}
-            <div
-              ref={imgBoxRef}
-              onMouseDown={handleMouseDown}
-              style={{
-                position: 'relative', width: '100%', aspectRatio: '16 / 9',
-                background: '#0b1220', borderRadius: 10, overflow: 'hidden',
-                cursor: dragOp?.mode === 'move' ? 'grabbing' : (activeZone ? 'crosshair' : 'default'),
-                userSelect: 'none', touchAction: 'none', border: '1px solid #cbd5e1',
-              }}
-            >
-              {snapUrl && !snapFailed ? (
-                <img
-                  src={snapUrl}
-                  alt="Camera snapshot"
-                  draggable={false}
-                  style={{ width: '100%', height: '100%', objectFit: 'fill', display: 'block', pointerEvents: 'none' }}
-                  onLoad={() => setSnapFailed(false)}
-                  onError={() => setSnapFailed(true)}
-                />
-              ) : (
-                <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: '#94a3b8', fontSize: 12, padding: 16, textAlign: 'center' }}>
-                  {snapUrl
-                    ? 'Live snapshot unavailable — drag box here or edit zone settings on the right.'
-                    : 'Live snapshot available once camera connects — drag box or adjust zone properties.'}
-                </div>
-              )}
-              <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}>
-                {zones.map((z, idx) => {
-                  const col = ZONE_COLORS[idx % ZONE_COLORS.length];
-                  const isSel = idx === selIdx;
-                  const [x1, y1, x2, y2] = z.rect;
+            {/* Left: Interactive polygon canvas */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div
+                ref={imgBoxRef}
+                onMouseDown={handleMouseDown}
+                style={{
+                  position: 'relative', width: '100%', aspectRatio: '16 / 9',
+                  background: '#0b1220', borderRadius: 10, overflow: 'hidden',
+                  cursor: dragOp?.mode === 'move' ? 'grabbing' : (activeZone ? 'crosshair' : 'default'),
+                  userSelect: 'none', touchAction: 'none', border: '1px solid #cbd5e1',
+                }}
+              >
+                {snapUrl && !snapFailed ? (
+                  <img
+                    src={snapUrl}
+                    alt="Camera snapshot"
+                    draggable={false}
+                    style={{ width: '100%', height: '100%', objectFit: 'fill', display: 'block', pointerEvents: 'none' }}
+                    onLoad={() => setSnapFailed(false)}
+                    onError={() => setSnapFailed(true)}
+                  />
+                ) : (
+                  <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: '#94a3b8', fontSize: 12, padding: 16, textAlign: 'center' }}>
+                    {snapUrl
+                      ? 'Live snapshot unavailable — draw polygon corners here or edit zone settings on the right.'
+                      : 'Live snapshot available once camera connects — draw polygon corners or adjust zone properties.'}
+                  </div>
+                )}
+                <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}>
+                  {mzPolyStr && (
+                    <polygon points={mzPolyStr} fill="none" stroke="#14b8a6" strokeWidth="0.6" strokeDasharray="2 1.2" />
+                  )}
+                  {zones.map((z, idx) => {
+                    const col = ZONE_COLORS[idx % ZONE_COLORS.length];
+                    const isSel = idx === selIdx;
+                    const zPts = z.points || rectToPolyPts(z.rect) || DEFAULT_MASTER_ZONE_PTS;
+                    const zPolyStr = zPts.map(p => `${(p[0] * 100).toFixed(2)},${(p[1] * 100).toFixed(2)}`).join(' ');
+                    const minX = Math.min(...zPts.map(p => p[0]));
+                    const minY = Math.min(...zPts.map(p => p[1]));
+                    return (
+                      <g key={z.id}>
+                        <polygon
+                          points={zPolyStr}
+                          fill={isSel ? `${col}44` : `${col}22`}
+                          stroke={col}
+                          strokeWidth={isSel ? '0.9' : '0.5'}
+                          strokeDasharray={z.enabled ? undefined : '2 1'}
+                        />
+                        <text x={minX * 100 + 1} y={Math.max(4, minY * 100 + 4)} fill="#fff" fontSize="3.2" fontWeight="bold">
+                          {z.name}: {z.allowed_types.map(t => t.toUpperCase()).join('/')} ONLY
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+                {activeZone && activePts.map((pt, pIdx) => {
+                  const col = ZONE_COLORS[selIdx % ZONE_COLORS.length];
+                  const isAct = pIdx === activePtIdx;
                   return (
-                    <g key={z.id}>
-                      <rect
-                        x={x1 * 100}
-                        y={y1 * 100}
-                        width={Math.max(1, (x2 - x1) * 100)}
-                        height={Math.max(1, (y2 - y1) * 100)}
-                        fill={isSel ? `${col}44` : `${col}22`}
-                        stroke={col}
-                        strokeWidth={isSel ? '0.9' : '0.5'}
-                        strokeDasharray={z.enabled ? undefined : '2 1'}
-                      />
-                      <text x={x1 * 100 + 1} y={Math.max(4, y1 * 100 + 4)} fill="#fff" fontSize="3.3" fontWeight="bold">
-                        {z.name}: {z.allowed_types.map(t => t.toUpperCase()).join('/')} ONLY
-                      </text>
-                      {isSel && [[x1, y1], [x2, y1], [x1, y2], [x2, y2]].map(([hx, hy], hi) => (
-                        <circle key={hi} cx={hx * 100} cy={hy * 100} r="1.4" fill="#fff" stroke={col} strokeWidth="0.6" />
-                      ))}
-                    </g>
+                    <button
+                      key={pIdx}
+                      type="button"
+                      title={`Drag P${pIdx + 1}`}
+                      onMouseDown={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        setActivePtIdx(pIdx);
+                        setDragOp({ mode: 'vertex', idx: selIdx, ptIdx: pIdx, startPt: [pt[0], pt[1]] });
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setActivePtIdx(pIdx);
+                      }}
+                      style={{
+                        position: 'absolute',
+                        left: `${pt[0] * 100}%`,
+                        top: `${pt[1] * 100}%`,
+                        transform: 'translate(-50%, -50%)',
+                        width: isAct ? 20 : 16,
+                        height: isAct ? 20 : 16,
+                        borderRadius: '999px',
+                        border: '2px solid #ffffff',
+                        background: isAct ? '#ef4444' : col,
+                        color: '#fff',
+                        fontSize: 9,
+                        fontWeight: 800,
+                        cursor: 'grab',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        boxShadow: '0 1px 4px rgba(0,0,0,0.45)',
+                        padding: 0,
+                      }}
+                    >
+                      {pIdx + 1}
+                    </button>
                   );
                 })}
-              </svg>
+              </div>
+
+              {activeZone && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap', background: '#f8fafd', padding: '7px 10px', borderRadius: 8, border: '1px solid #e2e8f0' }}>
+                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+                    {activePts.map((_, pIdx) => (
+                      <button
+                        key={pIdx}
+                        type="button"
+                        className={`vc-range-btn ${activePtIdx === pIdx ? 'active' : ''}`}
+                        onClick={() => setActivePtIdx(pIdx)}
+                      >
+                        P{pIdx + 1}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button type="button" className="btn sm" onClick={handleAddCorner} disabled={activePts.length >= 20}>+ Add Corner</button>
+                    <button type="button" className="btn sm" onClick={handleRemoveCorner} disabled={activePts.length <= 3}>− Remove Corner</button>
+                    <button type="button" className="btn sm" onClick={handleResetZoneCorners}>Reset 4 Corners</button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Right: Zone Name, Grace, Allowed Vehicle Types, Email Recipients */}
@@ -1022,7 +974,7 @@ function CameraComplianceFields({
   reservedZones = [], setReservedZones,
   rules,
 }) {
-  const [calibModalMode, setCalibModalMode] = useState(null);
+  const [standingModalOpen, setStandingModalOpen] = useState(false);
   const [rzModalOpen, setRzModalOpen] = useState(false);
   const [mzModalOpen, setMzModalOpen] = useState(false);
   const defStand = rules?.standing_limit_min ?? 10;
@@ -1030,6 +982,7 @@ function CameraComplianceFields({
   const defCrowdMax = rules?.crowd_max_vehicles ?? 5;
   const defCrowdSec = rules?.crowd_min_seconds ?? 5;
   const mzPts = useMemo(() => parseMasterZoneSafe(masterZone), [masterZone]);
+  const standingPts = useMemo(() => parseZonePolygonSafe(standingZone), [standingZone]);
   const rzList = useMemo(() => parseReservedZonesSafe(reservedZones), [reservedZones]);
   const rzActive = rzList.some(z => z.enabled !== false);
   const [rzExpanded, setRzExpanded] = useState(rzActive);
@@ -1141,28 +1094,27 @@ function CameraComplianceFields({
                 onChange={e => setStandingLimitMin(e.target.value)}
                 style={{ width: 112, padding: '4px 7px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11, fontWeight: 600 }}
               />
-              <button type="button" className="btn sm" onClick={() => setCalibModalMode('standing')}>
-                {standingZone ? '📦 Edit Zone Box' : '📦 Set Zone (Active Scope)'}
+              <button type="button" className="btn sm" onClick={() => setStandingModalOpen(true)}>
+                {standingPts ? `📐 Edit Standing Polygon (${standingPts.length} pts)` : '📐 Draw Standing Polygon'}
               </button>
+              {standingPts && (
+                <button type="button" className="btn sm" onClick={() => setStandingZone('')}>
+                  Clear Sub-Zone
+                </button>
+              )}
             </div>
           )}
         </div>
 
-        {/* 4. Speed Limit Monitor */}
+        {/* 4. Speed Limit Monitor (Auto Scope: Master Zone or Full Frame, no zone marking) */}
         <div style={{ padding: '8px 10px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 7 }}>
           <label className="check" style={{ paddingBottom: speedEnabled ? 6 : 0 }}>
             <input
               type="checkbox"
               checked={speedEnabled}
-              onChange={e => {
-                const checked = e.target.checked;
-                setSpeedEnabled(checked);
-                if (checked && !parseSpeedCalibSafe(speedCalib)) {
-                  setSpeedCalib(JSON.stringify(DEFAULT_SPEED_CALIB));
-                }
-              }}
+              onChange={e => setSpeedEnabled(e.target.checked)}
             />
-            <span>⚡ Speed Limit Monitor (Calibrated km/h tracking)</span>
+            <span>⚡ Speed Limit Monitor (Auto {masterZoneEnabled ? 'Master Zone' : 'Full Frame'} tracking)</span>
           </label>
           {speedEnabled && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingLeft: 24 }}>
@@ -1177,9 +1129,9 @@ function CameraComplianceFields({
                 onChange={e => setSpeedLimitKmh(e.target.value)}
                 style={{ width: 110, padding: '4px 7px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 11, fontWeight: 600 }}
               />
-              <button type="button" className="btn sm" onClick={() => setCalibModalMode('speed')}>
-                🎯 Calibrate Road Zone ({(parseSpeedCalibSafe(speedCalib) || DEFAULT_SPEED_CALIB).length_m}m × {(parseSpeedCalibSafe(speedCalib) || DEFAULT_SPEED_CALIB).width_m}m)
-              </button>
+              <small style={{ color: '#64748b', fontSize: 10 }}>
+                Automatically measures across {masterZoneEnabled ? 'Master Zone Only' : 'Full Frame'} — no speed zone marking required.
+              </small>
             </div>
           )}
         </div>
@@ -1225,7 +1177,7 @@ function CameraComplianceFields({
                         fontSize: 9,
                       }}
                     >
-                      {z.name}: {z.allowed_types.map(t => t.toUpperCase()).join('/')} ONLY • {z.grace_sec}s{z.email_to ? ' • ✉️' : ''}
+                      {z.name}: {z.allowed_types.map(t => t.toUpperCase()).join('/')} ONLY ({(z.points || []).length} pts) • {z.grace_sec}s{z.email_to ? ' • ✉️' : ''}
                     </span>
                   ))}
                 </div>
@@ -1242,18 +1194,18 @@ function CameraComplianceFields({
         </div>
       </div>
 
-      <CameraCalibrationModal
-        open={!!calibModalMode}
-        mode={calibModalMode}
+      <PolygonZoneModal
+        open={standingModalOpen}
+        mode="standing"
         stream={stream}
-        initialSpeedCalib={speedCalib}
-        initialZoneRect={standingZone}
-        onSave={(val) => {
-          if (calibModalMode === 'speed') setSpeedCalib(val);
-          else setStandingZone(val);
-          setCalibModalMode(null);
+        initialZone={standingZone}
+        masterZoneEnabled={masterZoneEnabled}
+        masterZone={masterZone}
+        onSave={({ zone }) => {
+          setStandingZone(zone || '');
+          setStandingModalOpen(false);
         }}
-        onClose={() => setCalibModalMode(null)}
+        onClose={() => setStandingModalOpen(false)}
       />
 
       <ReservedZonesModal
@@ -1261,6 +1213,8 @@ function CameraComplianceFields({
         stream={stream}
         initialZones={rzList}
         rules={rules}
+        masterZoneEnabled={masterZoneEnabled}
+        masterZone={masterZone}
         onSave={(nextZones) => {
           if (setReservedZones) setReservedZones(nextZones);
           setRzModalOpen(false);
@@ -1268,11 +1222,11 @@ function CameraComplianceFields({
         onClose={() => setRzModalOpen(false)}
       />
 
-      <MasterZoneModal
+      <PolygonZoneModal
         open={mzModalOpen}
+        mode="master"
         stream={stream}
-        initialMasterZone={masterZone}
-        initialEnabled={masterZoneEnabled}
+        initialZone={masterZone}
         onSave={({ enabled, zone }) => {
           if (setMasterZone) setMasterZone(zone);
           if (setMasterZoneEnabled) setMasterZoneEnabled(Boolean(enabled));
