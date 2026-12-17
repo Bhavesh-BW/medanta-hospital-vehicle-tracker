@@ -5392,14 +5392,14 @@ function ComplianceAlertsCard({
   const [plateSearch, setPlateSearch] = useState(longStaySearch || '');
   const [customDaysInput, setCustomDaysInput] = useState('5');
   const [customMinInput, setCustomMinInput] = useState('2880');
-  const [alertStatusFilter, setAlertStatusFilter] = useState('active');
+  const [alertStatusFilter, setAlertStatusFilter] = useState('all');
   const [alertTabPages, setAlertTabPages] = useState({
     zone_violation: 1,
     standing: 1,
     overspeed: 1,
     overcrowding: 1,
   });
-  const [alertPageSize, setAlertPageSize] = useState(25);
+  const [alertPageSize, setAlertPageSize] = useState(10);
   const [exportingTab, setExportingTab] = useState(false);
 
   const lastSentSearchRef = useRef(String(longStaySearch || '').trim());
@@ -5434,23 +5434,28 @@ function ComplianceAlertsCard({
   }, [longStayData, plateSearch, onLongStaySearchChange]);
 
   const standingItems = useMemo(() => {
-    const raw = (alertsData?.alerts || []).filter(a => a.alert_type === 'standing');
+    const raw = (alertsData?.alerts || []).filter(a => a.alert_type === 'standing' && a.status === 'active');
     const q = plateSearch.trim().toUpperCase();
     const qConf = normConfusablePlate(q);
     return raw.filter(a => {
-      if (alertStatusFilter !== 'all' && a.status !== alertStatusFilter) return false;
       const pHit = (a.plate || '').includes(q) || (qConf && normConfusablePlate(a.plate).includes(qConf));
       if (q && !pHit && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase())) return false;
       return true;
     });
-  }, [alertsData, alertStatusFilter, plateSearch]);
+  }, [alertsData, plateSearch]);
 
   const zoneItems = useMemo(() => {
     const raw = (alertsData?.alerts || []).filter(a => a.alert_type === 'zone_violation');
     const q = plateSearch.trim().toUpperCase();
     const qConf = normConfusablePlate(q);
     return raw.filter(a => {
-      if (alertStatusFilter !== 'all' && a.status !== alertStatusFilter) return false;
+      if (alertStatusFilter !== 'all') {
+        if (alertStatusFilter === 'cleared') {
+          if (a.status !== 'cleared' && a.status !== 'resolved') return false;
+        } else if (a.status !== alertStatusFilter) {
+          return false;
+        }
+      }
       const zName = String(a.details?.zone_name || '').toLowerCase();
       const pHit = (a.plate || '').includes(q) || (qConf && normConfusablePlate(a.plate).includes(qConf));
       if (q && !pHit && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase()) && !zName.includes(q.toLowerCase()) && !(a.vehicle_type || '').toUpperCase().includes(q)) return false;
@@ -5463,7 +5468,13 @@ function ComplianceAlertsCard({
     const q = plateSearch.trim().toUpperCase();
     const qConf = normConfusablePlate(q);
     return raw.filter(a => {
-      if (alertStatusFilter !== 'all' && a.status !== alertStatusFilter) return false;
+      if (alertStatusFilter !== 'all') {
+        if (alertStatusFilter === 'cleared') {
+          if (a.status !== 'cleared' && a.status !== 'resolved') return false;
+        } else if (a.status !== alertStatusFilter) {
+          return false;
+        }
+      }
       const pHit = (a.plate || '').includes(q) || (qConf && normConfusablePlate(a.plate).includes(qConf));
       if (q && !pHit && !(a.camera_name || '').toLowerCase().includes(q.toLowerCase())) return false;
       return true;
@@ -5471,24 +5482,17 @@ function ComplianceAlertsCard({
   }, [alertsData, alertStatusFilter, plateSearch]);
 
   const crowdItems = useMemo(() => {
-    const raw = overcrowdingData?.events || [];
+    const raw = (overcrowdingData?.events || []).filter(ev => ev.status === 'active');
     const q = plateSearch.trim().toLowerCase();
     return raw.filter(ev => {
       if (crowdStreamFilter && crowdStreamFilter !== 'all' && ev.stream !== crowdStreamFilter) return false;
-      if (alertStatusFilter !== 'all') {
-        if (alertStatusFilter === 'cleared') {
-          if (ev.status !== 'cleared' && ev.status !== 'resolved') return false;
-        } else if (ev.status !== alertStatusFilter) {
-          return false;
-        }
-      }
       if (q) {
         const cam = String(ev.camera_name || ev.stream || '').toLowerCase();
         if (!cam.includes(q) && !String(ev.stream || '').toLowerCase().includes(q)) return false;
       }
       return true;
     });
-  }, [overcrowdingData, crowdStreamFilter, alertStatusFilter, plateSearch]);
+  }, [overcrowdingData, crowdStreamFilter, plateSearch]);
 
   const lsSummary = longStayData?.summary || {};
   const lsPagination = longStayData?.pagination || {};
@@ -5775,12 +5779,17 @@ function ComplianceAlertsCard({
             </>
           ) : (
             <>
-              <select value={alertStatusFilter} onChange={e => setAlertStatusFilter(e.target.value)} style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>
-                <option value="active">Active Only</option>
-                <option value="all">All Statuses</option>
-                <option value="cleared">Cleared / Moved</option>
-                <option value="resolved">Resolved</option>
-              </select>
+              {(tab === 'zone_violation' || tab === 'overspeed') ? (
+                <select value={alertStatusFilter} onChange={e => setAlertStatusFilter(e.target.value)} style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>
+                  <option value="all">All Statuses (90d)</option>
+                  <option value="active">Active Only</option>
+                  <option value="cleared">Cleared / Resolved</option>
+                </select>
+              ) : (
+                <span className="badge" style={{ background: '#f1f5f9', color: '#475569', fontSize: 10, fontWeight: 700 }}>
+                  Live Active Only (auto-removes when cleared)
+                </span>
+              )}
               {tab === 'overcrowding' && (
                 <>
                   <select
@@ -6018,8 +6027,12 @@ function ComplianceAlertsCard({
                             </button>
                           )}
                           {a.status === 'active' ? (
-                            <button type="button" className="btn sm" onClick={() => onResolve({ id: a.id, status: 'resolved' })}>✓ Clear</button>
-                          ) : <span style={{ color: '#94a3b8', fontSize: 10, alignSelf: 'center' }}>Closed</span>}
+                            <button type="button" className="btn sm" onClick={() => onResolve({ id: a.id, alert_type: 'zone_violation', status: 'cleared' })}>✓ Clear</button>
+                          ) : (
+                            <span className="badge" style={{ background: '#e0f2fe', color: '#0369a1', fontSize: 9, fontWeight: 700 }}>
+                              ✓ Cleared
+                            </span>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -6116,8 +6129,8 @@ function ComplianceAlertsCard({
                           </button>
                         )}
                         {a.status === 'active' ? (
-                          <button className="btn sm" onClick={() => onResolve({ id: a.id, status: 'resolved' })}>✓ Clear</button>
-                        ) : <span style={{ color: '#94a3b8', fontSize: 10, alignSelf: 'center' }}>Closed</span>}
+                          <button className="btn sm" onClick={() => onResolve({ id: a.id, alert_type: 'standing', status: 'cleared' })}>✓ Clear</button>
+                        ) : <span style={{ color: '#94a3b8', fontSize: 10, alignSelf: 'center' }}>Cleared</span>}
                       </div>
                     </td>
                   </tr>
@@ -6139,6 +6152,7 @@ function ComplianceAlertsCard({
                 <tr>
                   <th>Camera</th>
                   <th>Plate / Vehicle</th>
+                  <th>Status</th>
                   <th>Peak Speed</th>
                   <th>Speed Limit</th>
                   <th>Time (IST)</th>
@@ -6153,6 +6167,11 @@ function ComplianceAlertsCard({
                     <td>
                       <span className="plate">{a.plate || 'UNPLATED'}</span>
                       <div style={{ fontSize: 10, color: '#64748b', textTransform: 'capitalize' }}>{a.vehicle_type}</div>
+                    </td>
+                    <td>
+                      <span className={`badge ${a.status === 'active' ? 'err' : 'exited'}`}>
+                        {a.status === 'active' ? 'OVERSPEED' : String(a.status || 'CLEARED').toUpperCase()}
+                      </span>
                     </td>
                     <td>
                       <span className="badge" style={{ background: '#fee2e2', color: '#b91c1c', fontSize: 11, fontWeight: 800 }}>
@@ -6184,14 +6203,18 @@ function ComplianceAlertsCard({
                     </td>
                     <td>
                       {a.status === 'active' ? (
-                        <button className="btn sm" onClick={() => onResolve({ id: a.id, status: 'resolved' })}>✓ Dismiss</button>
-                      ) : <span style={{ color: '#94a3b8', fontSize: 10 }}>Resolved</span>}
+                        <button type="button" className="btn sm" onClick={() => onResolve({ id: a.id, alert_type: 'overspeed', status: 'cleared' })}>✓ Clear</button>
+                      ) : (
+                        <span className="badge" style={{ background: '#e0f2fe', color: '#0369a1', fontSize: 9, fontWeight: 700 }}>
+                          ✓ Cleared
+                        </span>
+                      )}
                     </td>
                   </tr>
                 ))}
                 {speedItems.length === 0 && (
                   <tr>
-                    <td colSpan={7} className="empty">
+                    <td colSpan={8} className="empty">
                       No speed limit violations recorded. Enable "🚨 Speed Limit Monitor" checkbox in Add/Edit Camera on road/driveway cameras.
                     </td>
                   </tr>
@@ -6305,9 +6328,7 @@ function ComplianceAlertsCard({
                     <td colSpan={6} className="empty">
                       {crowdCameras.length === 0
                         ? 'No cameras have Crowd detection enabled. Edit a camera and check "Crowd detection" to start monitoring.'
-                        : (alertStatusFilter === 'active'
-                          ? 'No active overcrowding triggers right now. Cleared events are automatically removed from Active Only view.'
-                          : 'No vehicle overcrowding triggers recorded for this filter.')}
+                        : 'No active overcrowding triggers right now. Records disappear immediately once overcrowding clears.'}
                     </td>
                   </tr>
                 )}
@@ -6317,11 +6338,11 @@ function ComplianceAlertsCard({
         </div>
         {(() => {
           const tabMeta = {
-            long_stay: { page: longStayPage, pageSize: longStayPageSize, total: lsTotalCount, onPage: p => setLongStayPage && setLongStayPage(p), onSize: setLongStayPageSize || undefined, label: 'long-stay vehicles' },
-            zone_violation: { page: zoneSafePage, pageSize: alertPageSize, total: zoneItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, zone_violation: p })), onSize: sz => setAlertPageSize(sz), label: 'zone alerts' },
-            standing: { page: standSafePage, pageSize: alertPageSize, total: standingItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, standing: p })), onSize: sz => setAlertPageSize(sz), label: 'standing alerts' },
-            overspeed: { page: speedSafePage, pageSize: alertPageSize, total: speedItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, overspeed: p })), onSize: sz => setAlertPageSize(sz), label: 'speed violations' },
-            overcrowding: { page: crowdSafePage, pageSize: alertPageSize, total: crowdItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, overcrowding: p })), onSize: sz => setAlertPageSize(sz), label: 'overcrowding events' },
+            long_stay: { page: longStayPage, pageSize: longStayPageSize, total: lsTotalCount, onPage: p => setLongStayPage && setLongStayPage(p), onSize: setLongStayPageSize || undefined, label: 'long-stay vehicles', showAlways: true, opts: [15, 25, 50, 100] },
+            zone_violation: { page: zoneSafePage, pageSize: alertPageSize, total: zoneItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, zone_violation: p })), onSize: sz => setAlertPageSize(sz), label: 'zone alerts (90d)', showAlways: true, opts: [10, 25, 50, 100] },
+            standing: { page: standSafePage, pageSize: alertPageSize, total: standingItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, standing: p })), onSize: sz => setAlertPageSize(sz), label: 'active standing alerts', showAlways: false, opts: [10, 25, 50, 100] },
+            overspeed: { page: speedSafePage, pageSize: alertPageSize, total: speedItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, overspeed: p })), onSize: sz => setAlertPageSize(sz), label: 'speed violations (90d)', showAlways: true, opts: [10, 25, 50, 100] },
+            overcrowding: { page: crowdSafePage, pageSize: alertPageSize, total: crowdItems.length, onPage: p => setAlertTabPages(prev => ({ ...prev, overcrowding: p })), onSize: sz => setAlertPageSize(sz), label: 'active overcrowding events', showAlways: false, opts: [10, 25, 50, 100] },
           }[tab];
           return tabMeta ? (
             <TablePaginator
@@ -6330,6 +6351,8 @@ function ComplianceAlertsCard({
               totalItems={tabMeta.total}
               onPageChange={tabMeta.onPage}
               onPageSizeChange={tabMeta.onSize}
+              pageSizeOptions={tabMeta.opts}
+              showWhenEmpty={tabMeta.showAlways}
               itemLabel={tabMeta.label}
             />
           ) : null;
@@ -6744,7 +6767,7 @@ function App() {
   const fetchAlerts = useCallback(async () => {
     const reqId = ++alReqRef.current;
     try {
-      const alRes = await api('/alerts?hours=168&limit=1000', null, 12000).catch(() => null);
+      const alRes = await api('/alerts?hours=2160&limit=2000', null, 12000).catch(() => null);
       if (alRes && reqId === alReqRef.current) setAlertsData(alRes);
       return alRes;
     } catch {
@@ -6793,9 +6816,27 @@ function App() {
   const handleResolveAlert = useCallback(async (payload) => {
     try {
       if (payload?.alert_type === 'overcrowding') {
+        if (payload?.id) {
+          setOvercrowdingData(prev => prev ? {
+            ...prev,
+            active_count: Math.max(0, (prev.events || []).filter(e => e.id !== payload.id && e.status === 'active').length),
+            events: (prev.events || []).filter(e => e.id !== payload.id),
+          } : prev);
+        }
         await api('/overcrowding/resolve', payload);
         fetchOvercrowding(false);
       } else {
+        if (payload?.alert_type === 'standing' && payload?.id) {
+          setAlertsData(prev => prev ? {
+            ...prev,
+            alerts: (prev.alerts || []).filter(a => a.id !== payload.id),
+          } : prev);
+        } else if ((payload?.alert_type === 'zone_violation' || payload?.alert_type === 'overspeed') && payload?.id) {
+          setAlertsData(prev => prev ? {
+            ...prev,
+            alerts: (prev.alerts || []).map(a => a.id === payload.id ? { ...a, status: payload.status === 'resolved' ? 'resolved' : 'cleared' } : a),
+          } : prev);
+        }
         await api('/alerts/resolve', payload);
         fetchCompliance(false, true);
       }

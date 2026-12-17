@@ -2551,13 +2551,10 @@ class Store:
                 pass
             self._devices_cols = [r[1] for r in self.db.execute('PRAGMA table_info(devices)').fetchall()]
             self._sightings_cols = [r[1] for r in self.db.execute('PRAGMA table_info(sightings)').fetchall()]
-            # Mark any orphaned 'active' overcrowding rows from an earlier process run as resolved
+            # Clear any transient standing or overcrowding rows left over from an earlier process run
             try:
-                now_boot = int(time.time() * 1000)
-                self.db.execute(
-                    "UPDATE overcrowding_events SET status='resolved', resolved_ts=? WHERE status='active'",
-                    (now_boot,)
-                )
+                self.db.execute("DELETE FROM vehicle_alerts WHERE alert_type='standing'")
+                self.db.execute("DELETE FROM overcrowding_events")
             except Exception:
                 pass
             self.db.commit()
@@ -3460,39 +3457,51 @@ class Store:
         }
     def resolve_vehicle_alert(self, alert_id=None, track_key=None, alert_type=None, status='resolved', ended_at=None,
                               stream='', camera_name='', plate='', vehicle_type='car', started_at=None):
-        """Mark an existing alert resolved/cleared, or record a manual resolution marker by track_key."""
+        """Clear/resolve an alert; standing alerts are removed immediately from DB, while zone/speed/long-stay stay 90d."""
         now_ms = int(ended_at if ended_at is not None else time.time() * 1000)
         st_lbl = 'cleared' if status == 'cleared' else 'resolved'
         changed = 0
         with self.lock:
             if alert_id:
-                cur = self.db.execute(
-                    'UPDATE vehicle_alerts SET status=?, ended_at=?, updated_at=? WHERE id=?',
-                    (st_lbl, now_ms, now_ms, str(alert_id))
-                )
+                row_t = self.db.execute('SELECT alert_type FROM vehicle_alerts WHERE id=?', (str(alert_id),)).fetchone()
+                row_atype = str(row_t[0]).lower() if row_t and row_t[0] else str(alert_type or '').lower()
+                if row_atype == 'standing':
+                    cur = self.db.execute('DELETE FROM vehicle_alerts WHERE id=?', (str(alert_id),))
+                else:
+                    cur = self.db.execute(
+                        'UPDATE vehicle_alerts SET status=?, ended_at=?, updated_at=? WHERE id=?',
+                        (st_lbl, now_ms, now_ms, str(alert_id))
+                    )
                 changed = cur.rowcount
             elif track_key:
-                q = "UPDATE vehicle_alerts SET status=?, ended_at=?, updated_at=? WHERE track_key=? AND status='active'"
-                params = [st_lbl, now_ms, now_ms, str(track_key)]
-                if alert_type:
-                    q += ' AND alert_type=?'
-                    params.append(str(alert_type))
-                cur = self.db.execute(q, params)
-                changed = cur.rowcount
-                if changed == 0 and alert_type == 'long_stay':
-                    rid = uuid.uuid4().hex
-                    self.db.execute(
-                        '''INSERT INTO vehicle_alerts(
-                            id, alert_type, stream, camera_name, plate, vehicle_type, track_key, status,
-                            measured_val, limit_val, peak_val, started_at, triggered_at, updated_at, ended_at, details
-                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                        (
-                            rid, 'long_stay', stream or 'manual', camera_name or '', str(plate or '').upper(),
-                            normalize_vehicle_type(vehicle_type), str(track_key), st_lbl,
-                            0.0, 0.0, 0.0, int(started_at or now_ms), now_ms, now_ms, now_ms, '{"manual":true}'
-                        )
+                if str(alert_type or '').lower() == 'standing':
+                    cur = self.db.execute(
+                        "DELETE FROM vehicle_alerts WHERE track_key=? AND alert_type='standing'",
+                        (str(track_key),)
                     )
-                    changed = 1
+                    changed = cur.rowcount
+                else:
+                    q = "UPDATE vehicle_alerts SET status=?, ended_at=?, updated_at=? WHERE track_key=? AND status='active'"
+                    params = [st_lbl, now_ms, now_ms, str(track_key)]
+                    if alert_type:
+                        q += ' AND alert_type=?'
+                        params.append(str(alert_type))
+                    cur = self.db.execute(q, params)
+                    changed = cur.rowcount
+                    if changed == 0 and alert_type == 'long_stay':
+                        rid = uuid.uuid4().hex
+                        self.db.execute(
+                            '''INSERT INTO vehicle_alerts(
+                                id, alert_type, stream, camera_name, plate, vehicle_type, track_key, status,
+                                measured_val, limit_val, peak_val, started_at, triggered_at, updated_at, ended_at, details
+                            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                            (
+                                rid, 'long_stay', stream or 'manual', camera_name or '', str(plate or '').upper(),
+                                normalize_vehicle_type(vehicle_type), str(track_key), st_lbl,
+                                0.0, 0.0, 0.0, int(started_at or now_ms), now_ms, now_ms, now_ms, '{"manual":true}'
+                            )
+                        )
+                        changed = 1
             self.db.commit()
         if changed:
             self._bump_version('alerts')
@@ -3762,8 +3771,14 @@ class Store:
         self._bump_version('crowd')
         return eid
     def update_overcrowding_event(self, eid, vehicle_count=None, peak_count=None, duration_sec=None, breakdown=None, resolved_ts=None, status=None, snapshot=None):
-        """Update an active overcrowding event in place (peak count, duration, snapshot, or resolution)."""
+        """Update an active overcrowding event, or delete it immediately when cleared/resolved."""
         if not eid:
+            return
+        if str(status or '').lower() in ('resolved', 'cleared'):
+            with self.lock:
+                self.db.execute('DELETE FROM overcrowding_events WHERE id=?', (str(eid),))
+                self.db.commit()
+            self._bump_version('crowd')
             return
         updates, params = [], []
         if vehicle_count is not None:
@@ -3865,34 +3880,28 @@ class Store:
             self.db.commit()
         self._bump_version('crowd')
     def resolve_overcrowding_event(self, eid=None, stream=None, status='resolved', resolved_ts=None):
-        """Mark active overcrowding event(s) resolved/cleared and return (count, affected_streams)."""
-        now_ms = int(resolved_ts if resolved_ts is not None else time.time() * 1000)
-        st_lbl = 'cleared' if status == 'cleared' else 'resolved'
+        """Immediately delete overcrowding event(s) from DB and return (count, affected_streams)."""
         affected_streams = []
         changed = 0
         with self.lock:
             if eid:
                 rows = self.db.execute(
-                    'SELECT id, stream, ts, status FROM overcrowding_events WHERE id=?',
+                    'SELECT id, stream FROM overcrowding_events WHERE id=?',
                     (str(eid),)
                 ).fetchall()
             elif stream and stream != 'all':
                 rows = self.db.execute(
-                    "SELECT id, stream, ts, status FROM overcrowding_events WHERE stream=? AND status='active'",
+                    'SELECT id, stream FROM overcrowding_events WHERE stream=?',
                     (str(stream),)
                 ).fetchall()
             else:
                 rows = self.db.execute(
-                    "SELECT id, stream, ts, status FROM overcrowding_events WHERE status='active'"
+                    'SELECT id, stream FROM overcrowding_events'
                 ).fetchall()
-            for r_id, r_stream, r_ts, r_stat in rows:
+            for r_id, r_stream in rows:
                 if r_stream and r_stream not in affected_streams:
                     affected_streams.append(r_stream)
-                dur_s = round(max(0.0, (now_ms - int(r_ts or now_ms)) / 1000.0), 1)
-                self.db.execute(
-                    'UPDATE overcrowding_events SET status=?, resolved_ts=?, duration_sec=CASE WHEN duration_sec>0 THEN duration_sec ELSE ? END WHERE id=?',
-                    (st_lbl, now_ms, dur_s, r_id)
-                )
+                self.db.execute('DELETE FROM overcrowding_events WHERE id=?', (r_id,))
                 changed += 1
             if changed:
                 self.db.commit()
@@ -7162,10 +7171,10 @@ class Engine:
         slots = worker.setdefault('stationary_slots', {})
         ops = []
 
-        # Expire orphaned slots unseen beyond occlusion grace (150s once settled/triggered, 90s otherwise)
+        # Expire orphaned slots unseen beyond occlusion grace (45s once settled/triggered, 35s otherwise)
         for sk in [
             k for k, sl in slots.items()
-            if (now_mono - sl.get('last_seen_mono', 0)) > (150.0 if (sl.get('triggered') or (sl.get('last_seen_mono', 0) - sl.get('first_seen_mono', sl.get('last_seen_mono', 0))) >= 20.0) else 90.0)
+            if (now_mono - sl.get('last_seen_mono', 0)) > (45.0 if (sl.get('triggered') or (sl.get('last_seen_mono', 0) - sl.get('first_seen_mono', sl.get('last_seen_mono', 0))) >= 20.0) else 35.0)
         ]:
             sl = slots.pop(sk, None)
             if sl and sl.get('triggered') and sl.get('alert_key'):
