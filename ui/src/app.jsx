@@ -1560,7 +1560,7 @@ function BasementInKpiCard({ vehicleCounts, loading = false }) {
 
 /* ── Fullscreen Stream Modal ──────────────────────────────── */
 
-function FullscreenModal({ stream, device, worker, feedSource, onClose }) {
+function FullscreenModal({ stream, device, worker, feedSource, hudEnabled = true, onToggleHud, onClose }) {
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') onClose();
@@ -1598,6 +1598,23 @@ function FullscreenModal({ stream, device, worker, feedSource, onClose }) {
           )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+          {onToggleHud && (
+            <button
+              className="btn sm"
+              onClick={onToggleHud}
+              style={{
+                background: hudEnabled ? '#17835c' : '#334155',
+                color: '#fff',
+                borderColor: hudEnabled ? '#17835c' : '#475569',
+                fontSize: 11,
+                fontWeight: 700,
+                padding: '6px 12px',
+              }}
+              title="Toggle live bounding-box & zone HUD overlay (AI inference keeps running 24/7)"
+            >
+              {hudEnabled ? 'HUD: ON' : 'HUD: OFF'}
+            </button>
+          )}
           <small style={{ color: '#8ca0bc', fontSize: 11 }}>Press [ESC] or click to exit</small>
           <button className="btn primary sm" onClick={onClose} style={{ fontSize: 11, padding: '7px 14px' }}>
             ✕ Exit Fullscreen
@@ -1606,7 +1623,8 @@ function FullscreenModal({ stream, device, worker, feedSource, onClose }) {
       </div>
       <div className="fullscreen-body" onClick={onClose}>
         <img
-          src={`${API}/devices/${stream}/stream.mjpg?mode=${feedSource || 'live'}`}
+          key={`${stream}_${feedSource || 'live'}_${hudEnabled ? 'hud1' : 'hud0'}`}
+          src={`${API}/devices/${stream}/stream.mjpg?mode=${feedSource || 'live'}&hud=${hudEnabled ? 1 : 0}`}
           alt={device?.name || stream}
           onClick={(e) => e.stopPropagation()}
         />
@@ -1786,23 +1804,26 @@ function CameraSlot({
   activeSlots,
   onChangeSlot,
   onRemoveSlot,
+  onToggleCameraEnabled,
   onFullscreen,
   canRemove,
   engineWorkers,
   videoHeight,
   feedSource,
+  hudEnabled = true,
   snapshotOnly = false,
   snapshotIntervalMs = 1200
 }) {
   const device = devices.find(d => d.stream === stream);
+  const isEnabled = device ? device.enabled !== false : true;
   const worker = stream ? engineWorkers?.[stream] : null;
-  const fps = worker?.fps ?? 0;
-  const hasDetections = worker?.plates > 0;
-  const isCrowdActive = Boolean(worker?.crowd_active);
+  const fps = isEnabled ? (worker?.fps ?? 0) : 0;
+  const hasDetections = isEnabled && worker?.plates > 0;
+  const isCrowdActive = isEnabled && Boolean(worker?.crowd_active);
   const crowdEnabled = Boolean(device?.crowd_detection || worker?.crowd_detection);
-  const vehCount = worker?.vehicles_in_frame ?? 0;
-  const hasError = Boolean(worker?.error);
-  const hasJpeg = Boolean(worker?.jpeg);
+  const vehCount = isEnabled ? (worker?.vehicles_in_frame ?? 0) : 0;
+  const hasError = isEnabled && Boolean(worker?.error);
+  const hasJpeg = isEnabled && Boolean(worker?.jpeg);
   const [imgErr, setImgErr] = useState(false);
   const [streamEpoch, setStreamEpoch] = useState(0);
   const [snapSrc, setSnapSrc] = useState(null);
@@ -1811,7 +1832,7 @@ function CameraSlot({
     setImgErr(false);
     setStreamEpoch(v => v + 1);
     setSnapSrc(null);
-  }, [stream, feedSource]);
+  }, [stream, feedSource, hudEnabled]);
 
   useEffect(() => {
     if (!snapshotOnly || !stream || !feedSource || hasError || !worker || !hasJpeg) {
@@ -1823,7 +1844,7 @@ function CameraSlot({
     const loadSnap = () => {
       if (cancelled || loading) return;
       loading = true;
-      const url = `${API}/devices/${stream}/frame.jpg?mode=${feedSource}&t=${Date.now()}`;
+      const url = `${API}/devices/${stream}/frame.jpg?mode=${feedSource}&hud=${hudEnabled ? 1 : 0}&t=${Date.now()}`;
       const pre = new Image();
       pre.onload = () => {
         loading = false;
@@ -1843,7 +1864,7 @@ function CameraSlot({
       cancelled = true;
       clearInterval(iv);
     };
-  }, [snapshotOnly, snapshotIntervalMs, stream, feedSource, hasError, worker, hasJpeg]);
+  }, [snapshotOnly, snapshotIntervalMs, stream, feedSource, hudEnabled, hasError, worker, hasJpeg]);
 
   useEffect(() => {
     if (snapshotOnly || !hasJpeg || hasError || !imgErr) return undefined;
@@ -1858,6 +1879,9 @@ function CameraSlot({
   let statusBadge = null;
   if (!stream) {
     borderColor = '#2a3a4f';
+  } else if (!isEnabled) {
+    borderColor = '#475569';
+    statusBadge = <span className="badge" style={{ background: '#334155', color: '#cbd5e1', fontSize: '9px' }}>STREAM OFF</span>;
   } else if (!worker || hasError) {
     borderColor = '#c04848';
     statusBadge = <span className="badge err" style={{ fontSize: '9px' }}>{hasError ? 'OFFLINE' : 'NO STREAM'}</span>;
@@ -1916,12 +1940,31 @@ function CameraSlot({
             </span>
           )}
           {statusBadge}
+          {stream && device && onToggleCameraEnabled && (
+            <button
+              title={isEnabled ? 'Camera ON (pulling RTSP stream). Click to turn OFF and stop pulling stream' : 'Camera OFF (not pulling stream). Click to turn ON'}
+              className="btn sm"
+              onClick={() => onToggleCameraEnabled(stream, !isEnabled)}
+              style={{
+                padding: '3px 8px',
+                fontSize: 9,
+                fontWeight: 800,
+                background: isEnabled ? '#17835c' : '#334155',
+                color: '#fff',
+                border: `1px solid ${isEnabled ? '#22a06e' : '#475569'}`,
+                borderRadius: 6
+              }}
+            >
+              {isEnabled ? 'ON' : 'OFF'}
+            </button>
+          )}
           {stream && (
             <button
               title="Fullscreen"
               className="btn sm"
               onClick={() => onFullscreen(stream)}
-              style={{ padding: '3px 7px', background: '#1c293c', color: '#c3d0e0', border: '1px solid #324765', borderRadius: 6 }}
+              disabled={!isEnabled}
+              style={{ padding: '3px 7px', background: '#1c293c', color: '#c3d0e0', border: '1px solid #324765', borderRadius: 6, opacity: isEnabled ? 1 : 0.45 }}
             >
               ⛶
             </button>
@@ -1953,7 +1996,26 @@ function CameraSlot({
         transition: 'height 0.2s ease-in-out'
       }}>
         {stream ? (
-          !feedSource ? (
+          !isEnabled ? (
+            <div style={{ color: '#94a3b8', fontSize: 12, textAlign: 'center', padding: 20, lineHeight: 1.6 }}>
+              <div style={{ fontWeight: 700, color: '#cbd5e1', marginBottom: 6 }}>
+                ⏸️ Camera Stream OFF
+              </div>
+              <small style={{ color: '#64748b', display: 'block', marginBottom: 10 }}>
+                RTSP stream pull &amp; inference paused (zero load)
+              </small>
+              {onToggleCameraEnabled && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => onToggleCameraEnabled(stream, true)}
+                  style={{ background: '#17835c', color: '#fff', borderColor: '#22a06e', fontWeight: 700, padding: '6px 14px' }}
+                >
+                  ▶ Turn Camera ON
+                </button>
+              )}
+            </div>
+          ) : !feedSource ? (
             <div style={{ color: '#5d7089', fontSize: 11, textAlign: 'center', padding: 20 }}>
               Connecting stream...
             </div>
@@ -1968,14 +2030,14 @@ function CameraSlot({
             </div>
           ) : snapshotOnly ? (
             <img
-              src={snapSrc || `${API}/devices/${stream}/frame.jpg?mode=${feedSource}`}
+              src={snapSrc || `${API}/devices/${stream}/frame.jpg?mode=${feedSource}&hud=${hudEnabled ? 1 : 0}`}
               alt={device?.name || stream}
               style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
             />
           ) : (
             <img
-              key={`${stream}_${feedSource}_${streamEpoch}`}
-              src={`${API}/devices/${stream}/stream.mjpg?mode=${feedSource}&v=${streamEpoch}`}
+              key={`${stream}_${feedSource}_${hudEnabled ? 'hud1' : 'hud0'}_${streamEpoch}`}
+              src={`${API}/devices/${stream}/stream.mjpg?mode=${feedSource}&hud=${hudEnabled ? 1 : 0}&v=${streamEpoch}`}
               alt={device?.name || stream}
               style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
               onError={() => setImgErr(true)}
@@ -2042,6 +2104,7 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
   const [url, setUrl] = useState('');
   const [name, setName] = useState('');
   const [role, setRole] = useState('checkpoint');
+  const [enabled, setEnabled] = useState(false);
   const [anpr, setAnpr] = useState(true);
   const [crowdDetection, setCrowdDetection] = useState(false);
   const [crowdEmailTo, setCrowdEmailTo] = useState('');
@@ -2092,6 +2155,7 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
         url: url.trim(),
         name: name.trim() || stream,
         role,
+        enabled: Boolean(enabled),
         anpr,
         crowd_detection: crowdDetection,
         crowd_email_to: crowdEmailTo.trim(),
@@ -2112,7 +2176,7 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
       if (result?.error) throw new Error(result.error);
       saveCrowdDetectionFlag(stream, crowdDetection);
       onAdd(result);
-      setUrl(''); setName(''); setRole('checkpoint'); setAnpr(true); setCrowdDetection(false); setCrowdEmailTo(''); setGateGroup(''); setCountEnabled(true);
+      setUrl(''); setName(''); setRole('checkpoint'); setEnabled(false); setAnpr(true); setCrowdDetection(false); setCrowdEmailTo(''); setGateGroup(''); setCountEnabled(true);
       setStandingEnabled(false); setStandingLimitMin(''); setStandingZone(''); setStandingEmailTo('');
       setSpeedEnabled(false); setSpeedLimitKmh(''); setSpeedCalib(''); setSpeedEmailTo('');
       setReservedZones([]);
@@ -2154,6 +2218,21 @@ function AddCameraModal({ open, rules, onClose, onAdd }) {
                 ))}
               </select>
             </div>
+            <label style={{
+              display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', marginBottom: 12,
+              borderRadius: 8, border: `1px solid ${enabled ? '#a7f3d0' : '#cbd5e1'}`,
+              background: enabled ? '#ecfdf5' : '#f8fafc', cursor: 'pointer'
+            }}>
+              <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />
+              <div>
+                <div style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>
+                  Start Pulling Stream Immediately ({enabled ? 'ON' : 'OFF'})
+                </div>
+                <small style={{ fontSize: 10, color: '#64748b' }}>
+                  Leave unchecked (OFF) to save camera without pulling RTSP until you switch it ON
+                </small>
+              </div>
+            </label>
             <GateCountingFields
               role={role}
               gateGroup={gateGroup}
@@ -2212,6 +2291,7 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
   const [name, setName] = useState(device?.name || '');
   const [url, setUrl] = useState(device?.url || '');
   const [role, setRole] = useState(normalizeCameraRole(device?.role));
+  const [enabled, setEnabled] = useState(device?.enabled !== false);
   const [anpr, setAnpr] = useState(device?.anpr ?? true);
   const [crowdDetection, setCrowdDetection] = useState(() => (
     device?.crowd_detection !== undefined ? Boolean(device.crowd_detection) : loadCrowdDetectionFlag(device?.stream)
@@ -2238,6 +2318,7 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
       setName(device.name || '');
       setUrl(device.url || '');
       setRole(normalizeCameraRole(device.role));
+      setEnabled(device.enabled !== false);
       setAnpr(Boolean(device.anpr ?? true));
       setCrowdDetection(
         device.crowd_detection !== undefined ? Boolean(device.crowd_detection) : loadCrowdDetectionFlag(device.stream)
@@ -2273,6 +2354,7 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
         url: url.trim(),
         name: name.trim() || device.stream,
         role,
+        enabled: Boolean(enabled),
         anpr: Boolean(anpr),
         crowd_detection: crowdDetection,
         crowd_email_to: crowdEmailTo.trim(),
@@ -2341,6 +2423,21 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
                 ))}
               </select>
             </div>
+            <label style={{
+              display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', marginBottom: 12,
+              borderRadius: 8, border: `1px solid ${enabled ? '#a7f3d0' : '#cbd5e1'}`,
+              background: enabled ? '#ecfdf5' : '#f8fafc', cursor: 'pointer'
+            }}>
+              <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />
+              <div>
+                <div style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>
+                  Camera Stream Pull ({enabled ? 'ON — Active' : 'OFF — Paused'})
+                </div>
+                <small style={{ fontSize: 10, color: '#64748b' }}>
+                  Turn OFF to stop pulling RTSP feed and eliminate decode/inference load
+                </small>
+              </div>
+            </label>
             <GateCountingFields
               role={role}
               gateGroup={gateGroup}
@@ -2398,24 +2495,47 @@ function EditCameraModal({ device, open, rules, onClose, onSave, onDelete }) {
 
 /* ── Registered Cameras Panel ────────────────────────────── */
 
-function RegisteredCameras({ devices, activeSlots, onToggleViewSlot, onEditCamera, onOpenAdd }) {
+function RegisteredCameras({ devices, activeSlots, onToggleViewSlot, onToggleCameraEnabled, onEditCamera, onOpenAdd }) {
+  const activeCount = devices.filter(d => d.enabled !== false).length;
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-        <b style={{ fontSize: 13, color: '#26334a' }}>Registered Cameras ({devices.length})</b>
+        <b style={{ fontSize: 13, color: '#26334a' }}>Registered Cameras ({activeCount}/{devices.length} ON)</b>
         <button className="btn sm primary" onClick={onOpenAdd}>+ Add</button>
       </div>
       <div className="devices">
         {devices.map(d => {
           const slotIdx = activeSlots.indexOf(d.stream);
           const inView = slotIdx !== -1;
+          const isEnabled = d.enabled !== false;
           return (
-            <div key={d.stream} className={`device ${(d.anpr || d.crowd_detection) ? 'live-dot' : ''}`}>
-              <div className="cam">📹</div>
+            <div
+              key={d.stream}
+              className={`device ${(isEnabled && (d.anpr || d.crowd_detection)) ? 'live-dot' : ''}`}
+              style={{ opacity: isEnabled ? 1 : 0.72 }}
+            >
+              <div className="cam">{isEnabled ? '📹' : '⏸️'}</div>
               <div className="info">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, minWidth: 0 }}>
                   <b title={d.name}>{d.name}</b>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 4, flex: 'none' }}>
+                    {onToggleCameraEnabled && (
+                      <button
+                        className="btn sm"
+                        onClick={() => onToggleCameraEnabled(d.stream, !isEnabled)}
+                        title={isEnabled ? 'Camera ON (pulling stream). Click to switch OFF and stop stream pull' : 'Camera OFF (not pulling stream). Click to switch ON'}
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 800,
+                          padding: '3px 8px',
+                          background: isEnabled ? '#17835c' : '#e2e8f0',
+                          color: isEnabled ? '#fff' : '#475569',
+                          borderColor: isEnabled ? '#17835c' : '#cbd5e1',
+                        }}
+                      >
+                        {isEnabled ? 'ON' : 'OFF'}
+                      </button>
+                    )}
                     <button
                       className="btn sm"
                       onClick={() => onToggleViewSlot(d.stream)}
@@ -2436,6 +2556,11 @@ function RegisteredCameras({ devices, activeSlots, onToggleViewSlot, onEditCamer
                   {d.url || d.stream}
                 </small>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', marginTop: 1 }}>
+                  {!isEnabled && (
+                    <span className="badge" style={{ background: '#e2e8f0', color: '#475569', fontSize: 8, fontWeight: 700 }}>
+                      PAUSED
+                    </span>
+                  )}
                   <span className={`badge ${d.role}`} style={{ fontSize: 8 }}>{formatRoleLabel(d.role)}</span>
                   {d.crowd_detection && (
                     <span className="badge" style={{ background: '#fee2e2', color: '#b91c1c', fontSize: 8 }} title="Vehicle overcrowding detection enabled">
@@ -5149,7 +5274,6 @@ function AlertPopupStack({ popups, onDismiss, onClearAll, onInspect, onOpenPhoto
   }, [popups, paused, onDismiss]);
 
   if (!popups || popups.length === 0) return null;
-  const visible = popups.slice(0, 6);
 
   return (
     <div
@@ -5157,20 +5281,9 @@ function AlertPopupStack({ popups, onDismiss, onClearAll, onInspect, onOpenPhoto
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
     >
-      {popups.length > 1 && (
-        <div style={{ display: 'flex', justifyContent: 'flex-end', pointerEvents: 'auto' }}>
-          <button
-            type="button"
-            className="btn sm"
-            onClick={onClearAll}
-            style={{ background: '#0f172a', color: '#f8fafc', borderColor: '#334155', fontSize: 10, padding: '4px 10px', borderRadius: 999 }}
-          >
-            Dismiss All ({popups.length})
-          </button>
-        </div>
-      )}
-      {visible.map(p => (
-        <div key={p.key} className={`alert-toast-card sev-${p.severity || 'high'}`}>
+      <div className="alert-toast-scroll">
+        {popups.map(p => (
+          <div key={p.key} className={`alert-toast-card sev-${p.severity || 'high'}`}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <span
               className="badge"
@@ -5252,7 +5365,27 @@ function AlertPopupStack({ popups, onDismiss, onClearAll, onInspect, onOpenPhoto
             )}
           </div>
         </div>
-      ))}
+        ))}
+      </div>
+      <div className="alert-toast-footer">
+        <button
+          type="button"
+          className="btn sm"
+          onClick={onClearAll}
+          style={{
+            background: '#0f172a',
+            color: '#f8fafc',
+            borderColor: '#334155',
+            fontSize: 11,
+            fontWeight: 700,
+            padding: '6px 14px',
+            borderRadius: 999,
+            boxShadow: '0 8px 20px -6px rgba(15, 23, 42, 0.45)',
+          }}
+        >
+          ✕ Clear All ({popups.length})
+        </button>
+      </div>
     </div>
   );
 }
@@ -5310,13 +5443,8 @@ function AlertBellControl({ history, unreadCount, soundEnabled, onToggleSound, o
         <div className="alert-bell-menu">
           <div style={{ padding: '10px 12px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
             <b style={{ fontSize: 12, color: '#0f172a' }}>Live Alert Feed ({history.length})</b>
-            {history.length > 0 && (
-              <button type="button" className="btn sm" style={{ fontSize: 10, padding: '3px 7px' }} onClick={onClearHistory}>
-                Clear
-              </button>
-            )}
           </div>
-          <div style={{ maxHeight: 310, overflowY: 'auto' }}>
+          <div style={{ maxHeight: 320, overflowY: 'auto' }}>
             {history.length === 0 ? (
               <div style={{ padding: 18, textAlign: 'center', fontSize: 11, color: '#64748b' }}>
                 No new popup alerts yet in this session. Popups trigger live for Ambulance Arrivals, Wrong Vehicle Parked, Standing, Speeding &amp; Overcrowding.
@@ -5336,6 +5464,13 @@ function AlertBellControl({ history, unreadCount, soundEnabled, onToggleSound, o
               </div>
             ))}
           </div>
+          {history.length > 0 && (
+            <div style={{ padding: '8px 12px', background: '#f8fafc', borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'flex-end' }}>
+              <button type="button" className="btn sm" style={{ fontSize: 11, fontWeight: 700, padding: '4px 12px' }} onClick={onClearHistory}>
+                ✕ Clear All ({history.length})
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -6604,6 +6739,22 @@ function App() {
     return ['mgptz', 'mg_outside', 'exit_gate', 'egtmp'];
   });
 
+  // Live stream HUD overlay toggle (ON = draw zones/bboxes/plates, OFF = raw clean video to cut CPU draw load)
+  const [hudEnabled, setHudEnabled] = useState(() => {
+    try {
+      const saved = localStorage.getItem('vehicle_tracker_hud_enabled');
+      if (saved !== null) return saved === '1' || saved === 'true';
+    } catch { }
+    return true;
+  });
+  const toggleHud = useCallback(() => {
+    setHudEnabled(prev => {
+      const next = !prev;
+      try { localStorage.setItem('vehicle_tracker_hud_enabled', next ? '1' : '0'); } catch { }
+      return next;
+    });
+  }, []);
+
 
   // Modals
   const [fullscreenStream, setFullscreenStream] = useState(null);
@@ -7413,6 +7564,19 @@ function App() {
     fetchOvercrowding(true);
   }, [crowdStreamFilter, fetchOvercrowding]);
 
+  const handleToggleCameraEnabled = useCallback(async (stream, nextEnabled) => {
+    if (!stream) return;
+    try {
+      const res = await api('/devices/toggle', { stream, enabled: Boolean(nextEnabled) });
+      if (res?.devices) {
+        setState(prev => (prev ? { ...prev, devices: res.devices } : prev));
+      }
+      loadState();
+    } catch (err) {
+      setError(err?.message || 'Failed to toggle camera stream');
+    }
+  }, [loadState]);
+
   // Download ONLY the filtered list matching current server filters
   const handleExportExcel = async () => {
     if (!journeyTotal) {
@@ -7570,7 +7734,7 @@ function App() {
               Live Vehicle Camera Feeds ({slotCount}-Slot Grid)
             </h3>
             <span className="badge" style={{ background: '#e3f6ef', color: '#17835c', fontSize: 9 }}>
-              ⚡ Inference running 24/7 on all {devices.length} cameras
+              ⚡ Inference active on {devices.filter(d => d.enabled !== false).length} / {devices.length} cameras
             </span>
           </div>
 
@@ -7614,6 +7778,21 @@ function App() {
             </button>
             <button
               className="btn sm"
+              onClick={toggleHud}
+              style={{
+                background: hudEnabled ? '#17835c' : '#334155',
+                color: '#fff',
+                borderColor: hudEnabled ? '#17835c' : '#475569',
+                fontWeight: 700,
+              }}
+              title={hudEnabled
+                ? 'HUD ON: Drawing live bboxes & zones on stream. Click to switch OFF for lower CPU load (AI keeps running 24/7)'
+                : 'HUD OFF: Clean raw camera feed (skips backend overlay drawing). Click to show live bboxes & zones'}
+            >
+              {hudEnabled ? 'HUD: ON' : 'HUD: OFF'}
+            </button>
+            <button
+              className="btn sm"
               onClick={handleAddSlot}
               style={{ background: '#206e69', color: '#fff', borderColor: '#206e69', fontWeight: 700 }}
               title="Add another camera slot to grid"
@@ -7652,11 +7831,13 @@ function App() {
                   activeSlots={activeSlots}
                   onChangeSlot={handleSlotChange}
                   onRemoveSlot={handleRemoveSlot}
+                  onToggleCameraEnabled={handleToggleCameraEnabled}
                   onFullscreen={(s) => setFullscreenStream(s)}
                   canRemove={activeSlots.length > 1}
                   engineWorkers={engine?.workers}
                   videoHeight={videoHeight}
                   feedSource={feedSource}
+                  hudEnabled={hudEnabled}
                   snapshotOnly={useSnapshot}
                   snapshotIntervalMs={fullscreenStream ? 2500 : 1200}
                 />
@@ -8030,6 +8211,7 @@ function App() {
                 devices={devices}
                 activeSlots={activeSlots}
                 onToggleViewSlot={handleToggleViewSlot}
+                onToggleCameraEnabled={handleToggleCameraEnabled}
                 onEditCamera={d => setEditDevice(d)}
                 onOpenAdd={() => setAddOpen(true)}
               />
@@ -8142,6 +8324,8 @@ function App() {
         device={deviceMap[fullscreenStream]}
         worker={engine?.workers?.[fullscreenStream]}
         feedSource={feedSource}
+        hudEnabled={hudEnabled}
+        onToggleHud={toggleHud}
         onClose={() => setFullscreenStream(null)}
       />
 

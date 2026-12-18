@@ -1721,9 +1721,37 @@ table.tbl {
   bottom: 18px;
   z-index: 9960;
   width: min(395px, calc(100vw - 24px));
-  display: grid;
-  gap: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   pointer-events: none;
+}
+
+.alert-toast-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: min(68vh, 520px);
+  overflow-y: auto;
+  padding-right: 4px;
+  pointer-events: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #94a3b8 transparent;
+}
+
+.alert-toast-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.alert-toast-scroll::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.55);
+  border-radius: 999px;
+}
+
+.alert-toast-footer {
+  display: flex;
+  justify-content: flex-end;
+  pointer-events: auto;
 }
 
 .alert-toast-card {

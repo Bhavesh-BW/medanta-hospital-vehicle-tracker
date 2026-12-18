@@ -310,8 +310,10 @@ GARBAGE_WORDS = [
     'outside', 'ptz', 'egtmp', 'speed', 'slow', 'stop', 'police',
     'traffic', 'parking', 'park', 'camera', 'caution', 'notice',
     'live', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun',
-    'kalka', 'gurgaon', 'delhi', 'porch', 'tower', 'block'
+    'kalka', 'gurgaon', 'delhi', 'porch', 'tower', 'block',
+    'ambulance', 'emergency', 'helpline', 'contact', 'mobile', 'phone', 'dial'
 ]
+_PHONE_PREFIX_RE = re.compile(r'^(?:PH|MOB|TEL|CALL|HELPLINE|TOLL|0124|1800|91\d{8,})', re.IGNORECASE)
 def is_garbage_text(raw):
     if not raw:
         return True
@@ -359,8 +361,20 @@ _STATE_LETTER_CONFUSABLES = {
 def fix_plate(raw_text, ocr_conf=None):
     if is_garbage_text(raw_text):
         return None
+    raw_alnum = re.sub(r'[^A-Za-z0-9]', '', str(raw_text or '')).upper()
+    # Reject ambulance contact/helpline mobile numbers (e.g. PH9415215793, 9811456789, 7584201234, +91...)
+    if not raw_alnum or _PHONE_PREFIX_RE.match(raw_alnum):
+        return None
     text = clean_indian_text(raw_text)
     if is_garbage_text(text) or len(text) < 7 or len(text) > 11:
+        return None
+    # Every valid Indian plate has >=2 real letters and <=7 digits before digit-to-letter coercion;
+    # pure 10-digit mobile numbers (even after partial OCR noise) fail this check immediately.
+    alpha_cnt = sum(1 for ch in text if ch.isalpha())
+    digit_cnt = sum(1 for ch in text if ch.isdigit())
+    if alpha_cnt < 2 or digit_cnt > 7:
+        return None
+    if text[0].isdigit() and text[1].isdigit():
         return None
 
     fixes = 0
@@ -867,17 +881,43 @@ class VehicleDetector:
             self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
 
         # Detect model type:
-        # Custom 5-class model: 0: car, 1: no_plate, 2: auto, 3: bike, 4: ambulance
+        # Custom 7-class v2 model: 0: car, 1: no_plate, 2: auto, 3: bike, 4: ambulance, 5: ambulance_siren, 6: ambulance_text
+        # Custom 5-class v1 model: 0: car, 1: no_plate, 2: auto, 3: bike, 4: ambulance
         # COCO 80-class fallback: 2: car, 3: motorcycle, 5: bus, 7: truck
         self.is_custom = ('vehicle' in model_path.name.lower() and 'yolov8n' not in model_path.name.lower())
-        if self.is_custom:
+        self.num_classes = 5
+        if self.use_ort:
+            try:
+                _probe = self.sess.run([self.output_name], {self.input_name: np.zeros((1, 3, 640, 640), dtype=np.float32)})[0]
+                self.num_classes = int(min(_probe.shape[1], _probe.shape[2]) - 4)
+            except Exception:
+                self.num_classes = 7 if self.is_custom else 80
+        else:
+            try:
+                _blob = cv2.dnn.blobFromImage(np.zeros((640, 640, 3), dtype=np.uint8), 1.0 / 255.0, (640, 640), swapRB=True, crop=False)
+                with VehicleDetector._CV_DNN_LOCK:
+                    self.net.setInput(_blob)
+                    _probe = self.net.forward()
+                self.num_classes = int(min(_probe.shape[1], _probe.shape[2]) - 4)
+            except Exception:
+                self.num_classes = 7 if self.is_custom else 80
+
+        self.is_custom_7 = bool(self.is_custom and self.num_classes == 7)
+        if self.is_custom_7:
+            self.cls_names = {
+                0: 'car', 1: 'no_plate', 2: 'auto', 3: 'bike',
+                4: 'ambulance', 5: 'ambulance_siren', 6: 'ambulance_text'
+            }
+            self.v_cls = [0, 1, 2, 3, 4, 5, 6]
+        elif self.is_custom:
             self.cls_names = {0: 'car', 1: 'no_plate', 2: 'auto', 3: 'bike', 4: 'ambulance'}
             self.v_cls = [0, 1, 2, 3, 4]
         else:
             self.cls_names = {2: 'car', 3: 'motorcycle', 5: 'bus', 7: 'truck'}
             self.v_cls = [2, 3, 5, 7]
 
-        print(f"[VehicleDetector] Successfully loaded: {model_path.name} (Engine: {engine_lbl})", flush=True)
+        cls_tag = f"{self.num_classes}-class" if self.is_custom else "COCO-80"
+        print(f"[VehicleDetector] Successfully loaded: {model_path.name} ({cls_tag}, Engine: {engine_lbl})", flush=True)
 
     @staticmethod
     def _letterbox(frame, new_shape=(640, 640), color=(114, 114, 114)):
@@ -947,9 +987,12 @@ class VehicleDetector:
         boxes = out[:, :4]
         scores = out[:, 4:]
 
+        is_custom_7 = (scores.shape[1] == 7)
         is_custom_5 = (scores.shape[1] == 5)
-        if is_custom_5:
-            # Decode vehicle classes separately from direct 'no_plate' (cls=1) so plate anchors cannot suppress vehicles
+        is_custom_model = is_custom_7 or is_custom_5
+        if is_custom_model:
+            # Decode vehicle classes separately from 'no_plate' (1), 'ambulance_siren' (5), and 'ambulance_text' (6)
+            # so plate/siren/text anchors cannot suppress vehicle bounding boxes in NMS.
             v_cls = [0, 2, 3, 4]
         else:
             v_cls = [2, 3, 5, 7]
@@ -972,11 +1015,33 @@ class VehicleDetector:
                 sub_idx = int(np.argmax(s_row[v_cls]))
                 chosen_cid = v_cls[sub_idx]
                 chosen_score = float(s_row[chosen_cid])
-                # Preserve direct 'car' winner without biased overrides; require clear margins for specialized classes
                 v_probs = None
                 raw_amb_s = 0.0
                 is_livery_cand = False
-                if is_custom_5:
+                if is_custom_7:
+                    car_s = float(s_row[0])
+                    amb_s = float(s_row[4])
+                    auto_s = float(s_row[2])
+                    bike_s = float(s_row[3])
+                    raw_amb_s = amb_s
+                    v_probs = {'car': car_s, 'auto': auto_s, 'bike': bike_s, 'ambulance': amb_s}
+                    # v2 YOLOv8s trained on 335 ambulances (95.7% recall, 89.8% prec, 0 auto/amb confusion):
+                    # Trust direct ambulance calls cleanly while requiring a modest margin over car/auto.
+                    amb_direct_ok = (amb_s >= 0.44 and amb_s >= car_s * 1.10 and amb_s >= auto_s * 1.25)
+                    if chosen_cid == 4 and not amb_direct_ok:
+                        chosen_cid = 0 if car_s >= auto_s else 2
+                        chosen_score = max(float(s_row[chosen_cid]), amb_s * 0.80)
+                        if chosen_cid == 0:
+                            v_probs['car'] = max(car_s, chosen_score)
+                        else:
+                            v_probs['auto'] = max(auto_s, chosen_score)
+                    elif chosen_cid in (2, 3) and ((chosen_score < 0.30 and car_s >= 0.18) or (car_s >= 0.22 and chosen_score < car_s * 1.15)):
+                        spec_key = 'auto' if chosen_cid == 2 else 'bike'
+                        chosen_cid = 0
+                        chosen_score = max(car_s, chosen_score * 0.85)
+                        v_probs['car'] = max(car_s, chosen_score)
+                        v_probs[spec_key] = min(v_probs[spec_key], max(0.0, float(v_probs['car']) * 0.70))
+                elif is_custom_5:
                     car_s = float(s_row[0])
                     amb_s = float(s_row[4])
                     auto_s = float(s_row[2])
@@ -984,7 +1049,6 @@ class VehicleDetector:
                     raw_amb_s = amb_s
                     v_probs = {'car': car_s, 'auto': auto_s, 'bike': bike_s, 'ambulance': amb_s}
                     amb_strong = (amb_s >= 0.65 and amb_s >= car_s * 1.45 and amb_s >= auto_s * 1.45)
-                    # Allow orange-red+white ambulance livery candidates (checked post-NMS via HSV) without relaxing plain white cars
                     amb_livery_cand = (
                         not amb_strong
                         and chosen_cid == 4
@@ -1033,33 +1097,38 @@ class VehicleDetector:
                 livery_cand = amb_livery_cands[idx]
                 amb_verified_flag = False
                 if cid == 4 and frame is not None and bw > 10 and bh > 10:
-                    is_amb_livery, _, _, v_p75, sat_mean, pure_white_frac = self._inspect_ambulance_livery(frame, [bx, by, bx + bw, by + bh])
-                    body_bright_min = min(130.0, max(58.0, float(ambient_p75) * 0.88)) if (ambient_p75 is not None and ambient_p75 < 125.0) else 130.0
-                    is_dark_body = v_p75 < body_bright_min
-                    if is_amb_livery and not is_dark_body:
-                        amb_verified_flag = True
-                        score_val = max(score_val, 0.72)
-                        if cls_scores_val is not None:
-                            cls_scores_val = dict(cls_scores_val)
-                            cls_scores_val['ambulance'] = max(float(cls_scores_val.get('ambulance', 0.0)), float(score_val))
+                    if is_custom_7:
+                        # v2 handles white, yellow, and red/orange ambulances natively; mark high-confidence calls verified
+                        if score_val >= 0.60:
+                            amb_verified_flag = True
                     else:
-                        is_saturated_auto_color = (not is_dark_body and is_custom_5 and v_p75 >= 135.0 and (ambient_p75 is None or ambient_p75 >= 100.0) and pure_white_frac < 0.14 and sat_mean >= 45.0)
-                        if livery_cand or is_dark_body or is_saturated_auto_color:
-                            demote_to_auto = False
-                            if is_saturated_auto_color and cls_scores_val is not None and not livery_cand:
-                                auto_v = float(cls_scores_val.get('auto', 0.0))
-                                car_v = float(cls_scores_val.get('car', 0.0))
-                                demote_to_auto = (auto_v >= car_v and (auto_v >= 0.08 or (bw / max(1.0, float(bh))) < 1.15))
-                            cid = 2 if demote_to_auto else 0
-                            if livery_cand and cls_scores_val is not None:
-                                score_val = max(float(cls_scores_val.get('car', 0.0)), float(score_val) * 0.80)
+                        is_amb_livery, _, _, v_p75, sat_mean, pure_white_frac = self._inspect_ambulance_livery(frame, [bx, by, bx + bw, by + bh])
+                        body_bright_min = min(130.0, max(58.0, float(ambient_p75) * 0.88)) if (ambient_p75 is not None and ambient_p75 < 125.0) else 130.0
+                        is_dark_body = v_p75 < body_bright_min
+                        if is_amb_livery and not is_dark_body:
+                            amb_verified_flag = True
+                            score_val = max(score_val, 0.72)
                             if cls_scores_val is not None:
                                 cls_scores_val = dict(cls_scores_val)
-                                if demote_to_auto:
-                                    cls_scores_val['auto'] = max(float(cls_scores_val.get('auto', 0.0)), float(score_val))
-                                else:
-                                    cls_scores_val['car'] = max(float(cls_scores_val.get('car', 0.0)), float(score_val))
-                                cls_scores_val['ambulance'] = 0.0
+                                cls_scores_val['ambulance'] = max(float(cls_scores_val.get('ambulance', 0.0)), float(score_val))
+                        else:
+                            is_saturated_auto_color = (not is_dark_body and is_custom_5 and v_p75 >= 135.0 and (ambient_p75 is None or ambient_p75 >= 100.0) and pure_white_frac < 0.14 and sat_mean >= 45.0)
+                            if livery_cand or is_dark_body or is_saturated_auto_color:
+                                demote_to_auto = False
+                                if is_saturated_auto_color and cls_scores_val is not None and not livery_cand:
+                                    auto_v = float(cls_scores_val.get('auto', 0.0))
+                                    car_v = float(cls_scores_val.get('car', 0.0))
+                                    demote_to_auto = (auto_v >= car_v and (auto_v >= 0.08 or (bw / max(1.0, float(bh))) < 1.15))
+                                cid = 2 if demote_to_auto else 0
+                                if livery_cand and cls_scores_val is not None:
+                                    score_val = max(float(cls_scores_val.get('car', 0.0)), float(score_val) * 0.80)
+                                if cls_scores_val is not None:
+                                    cls_scores_val = dict(cls_scores_val)
+                                    if demote_to_auto:
+                                        cls_scores_val['auto'] = max(float(cls_scores_val.get('auto', 0.0)), float(score_val))
+                                    else:
+                                        cls_scores_val['car'] = max(float(cls_scores_val.get('car', 0.0)), float(score_val))
+                                    cls_scores_val['ambulance'] = 0.0
                 item = {
                     "bbox": [bx, by, bx + bw, by + bh],
                     "score": round(score_val, 3),
@@ -1075,7 +1144,7 @@ class VehicleDetector:
                 results.append(item)
 
         # Preserve direct 'no_plate' predictions unchanged for ANPR Stage 1B
-        if is_custom_5:
+        if is_custom_model:
             p_scores = scores[:, 1]
             p_mask = p_scores >= conf_thresh
             if np.any(p_mask):
@@ -1097,6 +1166,31 @@ class VehicleDetector:
                         "cls": 1,
                         "name": "no_plate",
                     })
+
+        # Decode v2 auxiliary ambulance cues (cls 5: ambulance_siren, cls 6: ambulance_text)
+        if is_custom_7:
+            for aux_cid, aux_name, aux_thresh in ((5, "ambulance_siren", 0.25), (6, "ambulance_text", 0.25)):
+                a_scores = scores[:, aux_cid]
+                a_mask = a_scores >= aux_thresh
+                if np.any(a_mask):
+                    a_cands, a_sc = [], []
+                    for b, sc_v in zip(boxes[a_mask], a_scores[a_mask]):
+                        cx, cy, bw, bh = b
+                        x1 = max(0, int(((cx - bw / 2.0) - dw) / r))
+                        y1 = max(0, int(((cy - bh / 2.0) - dh) / r))
+                        x2 = min(w, int(((cx + bw / 2.0) - dw) / r))
+                        y2 = min(h, int(((cy + bh / 2.0) - dh) / r))
+                        a_cands.append([x1, y1, max(1, x2 - x1), max(1, y2 - y1)])
+                        a_sc.append(float(sc_v))
+                    for ai in cv2.dnn.NMSBoxes(a_cands, a_sc, aux_thresh, 0.45):
+                        aidx = ai[0] if isinstance(ai, (list, tuple, np.ndarray)) else ai
+                        bx, by, bw, bh = a_cands[aidx]
+                        results.append({
+                            "bbox": [bx, by, bx + bw, by + bh],
+                            "score": round(a_sc[aidx], 3),
+                            "cls": aux_cid,
+                            "name": aux_name,
+                        })
 
         # Suppress weak partial bumper/sub-box false positives wholly contained inside a high-confidence car
         if len(results) > 1:
@@ -1430,7 +1524,8 @@ class Detector:
     def __init__(self):
         self.vehicle_detector = VehicleDetector()
         self.coco_guard = CocoPersonGuard() if self.vehicle_detector.is_custom else None
-        self.ambulance_classifier = AmbulanceClassifier()
+        # Unified 7-class vehicle.onnx v2 replaces standalone ambulance_cls.onnx
+        self.ambulance_classifier = None
         self.db_input_size = 480
 
         # 1. DBNet text detector (fallback) — GPU ONNXRuntime with OpenCV-DNN fallback
@@ -1494,7 +1589,8 @@ class Detector:
         # Fallback CRNN recognizer
         crnn_path = MODELS / 'text_recognition_CRNN_EN_2023feb_fp16.onnx'
         self.recognizer_crnn = cv2.dnn.readNet(str(crnn_path)) if crnn_path.is_file() else None
-        print(f"[Detector] Engines Summary -> DBNet: {db_eng} | YuNet: {yn_eng} | PP-OCRv4: {ocr_eng} | AmbCls: {self.ambulance_classifier.engine_lbl}", flush=True)
+        veh_mode = f"{self.vehicle_detector.num_classes}-class" if self.vehicle_detector.is_custom else "COCO"
+        print(f"[Detector] Engines Summary -> Veh: {veh_mode} | DBNet: {db_eng} | YuNet: {yn_eng} | PP-OCRv4: {ocr_eng}", flush=True)
 
         # Precomputed night/glare recovery lookup tables & CLAHE (zero per-frame alloc cost)
         self._lut_dark = np.array([min(255, int(((i / 255.0) ** 1.75) * 255.0)) for i in range(256)], dtype=np.uint8)
@@ -1919,25 +2015,28 @@ class Detector:
             pass
         return found_for_target
 
-    _AMB_TEXT_RE = re.compile(r'(AMBUL|MBULAN|INTENSIV|EMERGENC|CRITICAL|TRAUMA)')
+    _AMB_TEXT_RE = re.compile(r'(AMBUL|MBULAN|ECNALUB|INTENSIV|EMERGENC|CRITICAL|TRAUMA|MEDANTA)')
+    _POLICE_TEXT_RE = re.compile(r'(POLICE|PCR|PATROL|TRAFFIC\s*POL|HARYANA\s*POL|DELHI\s*POL)')
 
-    def _has_ambulance_ocr_keyword(self, frame, bbox):
-        """Run lightweight DBNet + OCR check strictly inside a single candidate ambulance ROI."""
+    def _inspect_vehicle_ocr_keywords(self, frame, bbox):
+        """Check normal + horizontally flipped text inside a vehicle ROI for ambulance vs police markings."""
         fh, fw = frame.shape[:2]
         x1, y1, x2, y2 = [max(0, int(v)) for v in bbox]
         x2, y2 = min(fw, x2), min(fh, y2)
         cw, ch = x2 - x1, y2 - y1
         if cw < 80 or ch < 60:
-            return False
+            return False, False
         crop = frame[y1:y2, x1:x2]
         try:
             boxes, scores = self._detect_db_text(cv2.resize(crop, (self.db_input_size, self.db_input_size)))
         except Exception:
-            return False
+            return False, False
         if boxes is None or len(boxes) == 0:
-            return False
+            return False, False
         sx = cw / float(self.db_input_size)
         sy = ch / float(self.db_input_size)
+        has_amb = False
+        has_police = False
         for box in boxes[:15]:
             quad = np.array(box, dtype=np.float64).reshape(-1, 2)
             quad[:, 0] *= sx
@@ -1949,119 +2048,228 @@ class Detector:
             if sub is None:
                 continue
             txt, conf = self._ocr_crop_detail(sub)
-            if txt and conf >= 0.48 and self._AMB_TEXT_RE.search(txt):
-                return True
-        return False
+            for cand_txt, cand_conf in ((txt, conf), self._ocr_crop_detail(cv2.flip(sub, 1))):
+                if not cand_txt or cand_conf < 0.45:
+                    continue
+                up = cand_txt.upper()
+                if self._AMB_TEXT_RE.search(up):
+                    has_amb = True
+                if self._POLICE_TEXT_RE.search(up):
+                    has_police = True
+            if has_amb:
+                break
+        return has_amb, has_police
 
-    def _rescue_verified_ambulances(self, frame, vehicles):
-        """Verify/rescue ambulance candidates via Stage-2 ambulance_cls.onnx (with legacy HSV+OCR fallback) without affecting bike/auto/ANPR."""
-        amb_cls = getattr(self, 'ambulance_classifier', None)
-        if amb_cls is None or not amb_cls.enabled:
+    def _has_ambulance_ocr_keyword(self, frame, bbox):
+        """Run lightweight DBNet + OCR check strictly inside a single candidate ambulance ROI."""
+        has_amb, _ = self._inspect_vehicle_ocr_keywords(frame, bbox)
+        return has_amb
+
+    @staticmethod
+    def _match_cues_to_vehicle(v_bbox, amb_cues):
+        """Return (best_text_score, best_siren_score) for 7-class v2 cues belonging to this vehicle."""
+        if not amb_cues or not v_bbox or len(v_bbox) < 4:
+            return 0.0, 0.0
+        vx1, vy1, vx2, vy2 = v_bbox
+        vw = max(1.0, float(vx2 - vx1))
+        vh = max(1.0, float(vy2 - vy1))
+        best_text = 0.0
+        best_siren = 0.0
+        for cue in amb_cues:
+            cname = cue.get('name')
+            if cname not in ('ambulance_text', 'ambulance_siren'):
+                continue
+            cb = cue.get('bbox')
+            if not cb or len(cb) < 4:
+                continue
+            cx = 0.5 * (cb[0] + cb[2])
+            cy = 0.5 * (cb[1] + cb[3])
+            cscore = float(cue.get('score', 0.0))
+            if cname == 'ambulance_text':
+                # Text sits on the windshield, hood, doors, or rear of the vehicle
+                if (vx1 - 0.04 * vw) <= cx <= (vx2 + 0.04 * vw) and (vy1 - 0.04 * vh) <= cy <= (vy2 + 0.04 * vh):
+                    if cscore > best_text:
+                        best_text = cscore
+            else:
+                # Roof siren may sit slightly above the top edge of the vehicle box (up to +14% vh)
+                if (vx1 - 0.04 * vw) <= cx <= (vx2 + 0.04 * vw) and (vy1 - 0.14 * vh) <= cy <= (vy1 + 0.45 * vh):
+                    if cscore > best_siren:
+                        best_siren = cscore
+        return best_text, best_siren
+
+    def _rescue_verified_ambulances(self, frame, vehicles, amb_cues=None):
+        """Unified 7-class v2 ambulance cue fusion (ambulance + ambulance_text + ambulance_siren)
+        with modified Omni/Eeco/Trax promotion, police-siren filtering, and auto/bike protection."""
+        is_v2_7cls = bool(getattr(self.vehicle_detector, 'is_custom_7', False))
+        if is_v2_7cls:
             for v in vehicles:
-                if v.get('name') not in ('car', 'ambulance'):
+                vname = v.get('name')
+                # Hard guard: never let ambulance cues promote an auto or bike into an ambulance
+                if vname not in ('car', 'ambulance'):
                     continue
                 bx1, by1, bx2, by2 = v['bbox']
-                bw, bh = bx2 - bx1, by2 - by1
-                if bw < 95 or bh < 75:
-                    continue
-                raw_amb = float(v.get('raw_amb') or (v.get('cls_scores') or {}).get('ambulance', 0.0))
-                if v.get('name') == 'ambulance':
-                    if raw_amb >= 0.65:
+                bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
+                cs = dict(v.get('cls_scores') or {})
+                raw_amb = float(v.get('raw_amb') or cs.get('ambulance', 0.0))
+                text_sc, siren_sc = self._match_cues_to_vehicle(v['bbox'], amb_cues)
+                has_text = text_sc >= 0.32
+                has_siren = siren_sc >= 0.32
+
+                if has_text:
+                    v['amb_text_score'] = round(text_sc, 3)
+                if has_siren:
+                    v['amb_siren_score'] = round(siren_sc, 3)
+
+                if vname == 'ambulance':
+                    # Strong direct v2 ambulance OR confirmed by ambulance_text / ambulance_siren
+                    if has_text or raw_amb >= 0.62:
+                        promo = max(float(v.get('score', 0.0)), raw_amb, 0.78 if has_text else 0.72)
+                        v['cls'] = 4
+                        v['name'] = 'ambulance'
+                        v['score'] = round(promo, 3)
                         v['amb_verified'] = True
+                        cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
+                        v['cls_scores'] = cs
+                    elif has_siren:
+                        # Siren without ambulance_text: verify it is not a Police/PCR vehicle
+                        has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
+                        if has_ocr_pol and not has_ocr_amb:
+                            car_sc = max(0.35, float(cs.get('car', 0.0)), float(v.get('score', 0.40)) * 0.85)
+                            v['cls'] = 0
+                            v['name'] = 'car'
+                            v['amb_verified'] = False
+                            v['score'] = round(car_sc, 3)
+                            cs['car'] = car_sc
+                            cs['ambulance'] = 0.0
+                            v['cls_scores'] = cs
+                        else:
+                            promo = max(float(v.get('score', 0.0)), raw_amb, 0.75 if has_ocr_amb else 0.68)
+                            v['cls'] = 4
+                            v['name'] = 'ambulance'
+                            v['score'] = round(promo, 3)
+                            v['amb_verified'] = True
+                            cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
+                            v['cls_scores'] = cs
+                    elif raw_amb >= 0.50:
+                        # Moderate body-only ambulance call (e.g. rear/side angle): check OCR for police/ambulance
+                        has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
+                        if has_ocr_pol and not has_ocr_amb:
+                            car_sc = max(0.35, float(cs.get('car', 0.0)), float(v.get('score', 0.40)) * 0.85)
+                            v['cls'] = 0
+                            v['name'] = 'car'
+                            v['amb_verified'] = False
+                            v['score'] = round(car_sc, 3)
+                            cs['car'] = car_sc
+                            cs['ambulance'] = 0.0
+                            v['cls_scores'] = cs
+                        else:
+                            v['amb_verified'] = True
+                            if has_ocr_amb:
+                                promo = max(float(v.get('score', 0.0)), 0.80)
+                                v['score'] = round(promo, 3)
+                                cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
+                                v['cls_scores'] = cs
+                    else:
+                        # Marginal 0.44..0.50 ambulance without siren/text: require OCR or livery to verify
+                        is_liv = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])[0]
+                        has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
+                        if has_ocr_pol and not has_ocr_amb:
+                            car_sc = max(0.35, float(cs.get('car', 0.0)), float(v.get('score', 0.40)) * 0.85)
+                            v['cls'] = 0
+                            v['name'] = 'car'
+                            v['amb_verified'] = False
+                            v['score'] = round(car_sc, 3)
+                            cs['car'] = car_sc
+                            cs['ambulance'] = 0.0
+                            v['cls_scores'] = cs
+                        elif has_ocr_amb or is_liv:
+                            v['amb_verified'] = True
                     continue
-                is_livery, white_f, _, v75, _, _ = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])
-                # Trigger OCR verification ONLY for livery-matching candidates or high-raw white/bright van candidates
-                should_ocr = is_livery or (raw_amb >= 0.35 and white_f >= 0.22 and v75 >= 175.0)
-                if not should_ocr:
-                    continue
-                ocr_hit = self._has_ambulance_ocr_keyword(frame, v['bbox'])
-                coco_van = v.get('coco_cid') in (5, 7)
-                raw_car = float((v.get('cls_scores') or {}).get('car', 0.0))
-                white_van_match = (
-                    coco_van and raw_amb >= 0.61 and raw_amb >= raw_car * 1.15
-                    and white_f >= 0.32 and v75 >= 225.0
-                )
-                if ocr_hit or white_van_match or (is_livery and (raw_amb >= 0.32 or (coco_van and (bw * bh) >= 45000))):
-                    promo_score = 0.84 if ocr_hit else 0.72
+
+                # vname == 'car' — check modified Omni / Eeco / Trax ambulance cues!
+                # 1. Strong ambulance_text (or ambulance_text + ambulance_siren) -> promote immediately (police never have AMBULANCE text)
+                if text_sc >= 0.36 or (text_sc >= 0.28 and siren_sc >= 0.30):
+                    promo = max(float(v.get('score', 0.0)), 0.82 if (text_sc >= 0.36 and has_siren) else 0.76)
                     v['cls'] = 4
                     v['name'] = 'ambulance'
-                    v['score'] = round(max(float(v.get('score', 0.0)), promo_score), 3)
+                    v['score'] = round(promo, 3)
                     v['amb_verified'] = True
-                    cs = dict(v.get('cls_scores') or {})
-                    cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo_score)
+                    cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
+                    cs['car'] = min(float(cs.get('car', 0.0)), max(0.0, 1.0 - promo))
                     v['cls_scores'] = cs
+                    continue
+
+                # 2. Siren-only on a 'car' (NO ambulance_text) -> Police Vehicle Guard!
+                if siren_sc >= 0.35:
+                    has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
+                    if has_ocr_pol and not has_ocr_amb:
+                        # Explicitly Police / PCR vehicle — keep as car
+                        cs['ambulance'] = 0.0
+                        v['cls_scores'] = cs
+                        continue
+                    is_liv = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])[0]
+                    # Only promote siren-only 'car' if OCR reads AMBULANCE OR model/livery supports ambulance body
+                    if has_ocr_amb or raw_amb >= 0.25 or is_liv:
+                        promo = max(float(v.get('score', 0.0)), 0.80 if has_ocr_amb else 0.72)
+                        v['cls'] = 4
+                        v['name'] = 'ambulance'
+                        v['score'] = round(promo, 3)
+                        v['amb_verified'] = True
+                        cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
+                        cs['car'] = min(float(cs.get('car', 0.0)), max(0.0, 1.0 - promo))
+                        v['cls_scores'] = cs
+                    continue
+
+                # 3. Fallback rescue for modified vans with visible livery + moderate raw_amb
+                if bw >= 95 and bh >= 75 and raw_amb >= 0.30:
+                    is_liv = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])[0]
+                    if is_liv:
+                        has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
+                        if has_ocr_amb and not has_ocr_pol:
+                            promo = max(float(v.get('score', 0.0)), 0.78)
+                            v['cls'] = 4
+                            v['name'] = 'ambulance'
+                            v['score'] = round(promo, 3)
+                            v['amb_verified'] = True
+                            cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
+                            v['cls_scores'] = cs
             return
 
-        priority_eval = []
-        general_cars = []
-        for idx_v, v in enumerate(vehicles):
+        # Legacy 5-class fallback path
+        for v in vehicles:
             if v.get('name') not in ('car', 'ambulance'):
                 continue
             bx1, by1, bx2, by2 = v['bbox']
-            bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
-            area = bw * bh
-            cs = dict(v.get('cls_scores') or {})
-            if bw < 56 or bh < 46 or area < 3000:
-                if v.get('name') == 'ambulance':
-                    v['cls'] = 0
-                    v['name'] = 'car'
-                    v['amb_verified'] = False
-                    car_sc = max(float(cs.get('car', 0.0)), float(v.get('score', 0.30)) * 0.80)
-                    cs['car'] = car_sc
-                    cs['ambulance'] = 0.0
-                    v['cls_scores'] = cs
-                    v['score'] = round(car_sc, 3)
+            bw, bh = bx2 - bx1, by2 - by1
+            if bw < 95 or bh < 75:
                 continue
-            raw_amb = float(v.get('raw_amb') or cs.get('ambulance', 0.0))
-            is_liv_pre = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])[0]
-            if v.get('name') == 'ambulance' or raw_amb >= 0.06 or v.get('coco_cid') in (5, 7) or is_liv_pre:
-                priority_eval.append((idx_v, v, is_liv_pre, raw_amb))
-            elif bw >= 68 and bh >= 54 and area >= 4400:
-                general_cars.append((area, idx_v, v, is_liv_pre, raw_amb))
-
-        general_cars.sort(key=lambda item: item[0], reverse=True)
-        eval_items = priority_eval + [(idx_v, v, is_liv_pre, raw_amb) for _, idx_v, v, is_liv_pre, raw_amb in general_cars[:6]]
-
-        for _, v, is_liv_pre, raw_amb in eval_items:
-            p_amb = amb_cls.predict(frame, v['bbox'])
-            v['amb_cls_prob'] = round(p_amb, 4)
-            cs = dict(v.get('cls_scores') or {})
+            raw_amb = float(v.get('raw_amb') or (v.get('cls_scores') or {}).get('ambulance', 0.0))
             if v.get('name') == 'ambulance':
-                confirmed = (p_amb >= 0.65) or (
-                    p_amb >= 0.42 and is_liv_pre and self._has_ambulance_ocr_keyword(frame, v['bbox'])
-                )
-                if confirmed:
-                    promo = max(0.72, float(p_amb))
-                    v['cls'] = 4
-                    v['name'] = 'ambulance'
+                if raw_amb >= 0.65:
                     v['amb_verified'] = True
-                    v['score'] = round(max(float(v.get('score', 0.0)), promo), 3)
-                    cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
-                    cs['car'] = min(float(cs.get('car', 0.0)), max(0.0, 1.0 - promo))
-                else:
-                    car_prev = float(cs.get('car', 0.0))
-                    new_sc = round(max(0.28, car_prev, float(v.get('score', 0.35)) * 0.82), 3)
-                    v['cls'] = 0
-                    v['name'] = 'car'
-                    v['amb_verified'] = False
-                    v['score'] = new_sc
-                    cs['car'] = max(car_prev, new_sc)
-                    cs['ambulance'] = round(float(p_amb) * 0.20, 4)
-            else:
-                promoted = (p_amb >= 0.80) or (
-                    p_amb >= 0.62 and (is_liv_pre or raw_amb >= 0.25) and self._has_ambulance_ocr_keyword(frame, v['bbox'])
-                )
-                if promoted:
-                    promo = max(0.80, float(p_amb))
-                    v['cls'] = 4
-                    v['name'] = 'ambulance'
-                    v['amb_verified'] = True
-                    v['score'] = round(max(float(v.get('score', 0.0)), promo), 3)
-                    cs['ambulance'] = promo
-                    cs['car'] = min(float(cs.get('car', 0.0)), max(0.0, 1.0 - promo))
-                else:
-                    cs['ambulance'] = min(float(cs.get('ambulance', 0.0)), round(float(p_amb) * 0.20, 4))
-            v['cls_scores'] = cs
+                continue
+            is_livery, white_f, _, v75, _, _ = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])
+            should_ocr = is_livery or (raw_amb >= 0.35 and white_f >= 0.22 and v75 >= 175.0)
+            if not should_ocr:
+                continue
+            has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
+            if has_ocr_pol and not has_ocr_amb:
+                continue
+            coco_van = v.get('coco_cid') in (5, 7)
+            raw_car = float((v.get('cls_scores') or {}).get('car', 0.0))
+            white_van_match = (
+                coco_van and raw_amb >= 0.61 and raw_amb >= raw_car * 1.15
+                and white_f >= 0.32 and v75 >= 225.0
+            )
+            if has_ocr_amb or white_van_match or (is_livery and (raw_amb >= 0.32 or (coco_van and (bw * bh) >= 45000))):
+                promo_score = 0.84 if has_ocr_amb else 0.72
+                v['cls'] = 4
+                v['name'] = 'ambulance'
+                v['score'] = round(max(float(v.get('score', 0.0)), promo_score), 3)
+                v['amb_verified'] = True
+                cs = dict(v.get('cls_scores') or {})
+                cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo_score)
+                v['cls_scores'] = cs
 
     def scan(self, frame, skip_bboxes=None, run_anpr=True, include_coco_vehicles=False, master_zone_pts=None):
         h, w = frame.shape[:2]
@@ -2080,12 +2288,13 @@ class Detector:
             if enh_detections:
                 raw_detections = self._merge_vehicle_boxes(raw_detections, enh_detections)
 
-        vehicles = [d for d in raw_detections if d['name'] != 'no_plate']
+        vehicles = [d for d in raw_detections if d['name'] not in ('no_plate', 'ambulance_siren', 'ambulance_text')]
+        amb_cues = [d for d in raw_detections if d['name'] in ('ambulance_siren', 'ambulance_text')]
         if self.coco_guard is not None:
             vehicles = self.coco_guard.filter_and_merge(vehicles, frame, include_coco_vehicles=include_coco_vehicles)
         if master_zone_pts:
             vehicles = [v for v in vehicles if _bbox_in_master_zone(v['bbox'], w, h, master_zone_pts)]
-        self._rescue_verified_ambulances(frame, vehicles)
+        self._rescue_verified_ambulances(frame, vehicles, amb_cues=amb_cues)
         if not run_anpr:
             return [], vehicles
         direct_plates = [d for d in raw_detections if d['name'] == 'no_plate']
@@ -3377,6 +3586,18 @@ class Store:
             self.db.commit()
         self._bump_version('meta')
         self.rebuild_visits()
+    def set_device_enabled(self, stream, enabled=True):
+        stream = str(stream or '').strip()
+        if not stream:
+            raise ValueError('Unknown device')
+        val = 1 if enabled else 0
+        with self.lock:
+            cur = self.db.execute('UPDATE devices SET enabled=? WHERE stream=?', (val, stream))
+            if not cur.rowcount:
+                raise ValueError('Unknown device')
+            self.db.commit()
+        self._bump_version('meta')
+        return self.devices()
     def upsert_vehicle_alert(self, alert_type, stream, camera_name='', plate='', vehicle_type='car', track_key='',
                              status='active', measured_val=0.0, limit_val=0.0, peak_val=0.0, started_at=None,
                              triggered_at=None, updated_at=None, ended_at=None, details=None, photo=None, plate_photo=None):
@@ -5734,13 +5955,17 @@ class Engine:
                 self.workers[stream] = {
                     'gen': self.generation,
                     'running': True,
-                    'latest': None, 'jpeg': None, 'sequence': 0, 'seen': {}, 'pending': {}, 'noise': {},
+                    'latest': None, 'jpeg': None, 'raw_jpeg': None, 'sequence': 0, 'seen': {}, 'pending': {}, 'noise': {},
                     'tracks': {}, 'retired_tracks': {}, 'stationary_slots': {}, 'reserved_slots': {}, 'next_track_id': 1,
                     'active_boxes': ([], []), 'scan_seq': 0,
                     'crowd_alert': None,
                     'stream_cond': threading.Condition(),
                     'viewers': 0,
+                    'hud_viewers': 0,
+                    'raw_viewers': 0,
                     'last_view_mono': 0.0,
+                    'last_hud_view_mono': 0.0,
+                    'last_raw_view_mono': 0.0,
                     'live_counts': {
                         'in_frame': Store._empty_vtype_bucket(),
                         'session': Store._empty_vtype_bucket(),
@@ -5856,6 +6081,7 @@ class Engine:
                     if stream in self.workers and self.workers[stream].get('gen') == my_gen:
                         w_err = self.workers[stream]
                         w_err['jpeg'] = None
+                        w_err['raw_jpeg'] = None
                         w_err['meta']['fps'] = 0
                         w_err['meta']['error'] = f'Camera connection unavailable; auto-retry in {retry_delay}s'
                 if w_err and w_err.get('stream_cond'):
@@ -5939,6 +6165,7 @@ class Engine:
                             if stream in self.workers and self.workers[stream].get('gen') == my_gen:
                                 w_err = self.workers[stream]
                                 w_err['jpeg'] = None
+                                w_err['raw_jpeg'] = None
                                 w_err['meta']['fps'] = 0
                                 w_err['meta']['error'] = 'Camera connection unavailable; auto-retry in 15s'
                         if w_err and w_err.get('stream_cond'):
@@ -5992,8 +6219,12 @@ class Engine:
                     active_v, active_d = w.get('active_boxes', ([], [])) if has_vehicle_features else ([], [])
                     crowd_alert = w.get('crowd_alert') if crowd_enabled_cap else None
                     cur_scan_seq = w.get('scan_seq', 0)
-                    has_viewers = w.get('viewers', 0) > 0
-                    need_thumb = (w.get('jpeg') is None) or ((now - w.get('last_view_mono', 0.0)) < 8.0)
+                    hud_viewers = int(w.get('hud_viewers', 0))
+                    raw_viewers = int(w.get('raw_viewers', 0))
+                    has_viewers = (hud_viewers + raw_viewers) > 0 or w.get('viewers', 0) > 0
+                    need_hud = hud_viewers > 0 or ((now - w.get('last_hud_view_mono', 0.0)) < 8.0)
+                    need_raw = raw_viewers > 0 or (w.get('raw_jpeg') is None) or ((now - w.get('last_raw_view_mono', 0.0)) < 8.0)
+                    need_thumb = (w.get('jpeg') is None and w.get('raw_jpeg') is None) or ((now - w.get('last_view_mono', 0.0)) < 8.0)
 
                 fps_history.append(now)
                 cutoff = now - 1.0
@@ -6022,108 +6253,143 @@ class Engine:
 
                 # Encode MJPEG at 15 FPS ONLY when actively viewed/thumbnail-requested, else 0.5 FPS background keep-fresh
                 enc_interval = 0.064 if (has_viewers or need_thumb) else 2.0
-                if w.get('jpeg') is None or (now - last_enc_mono) >= enc_interval:
+                if (w.get('jpeg') is None and w.get('raw_jpeg') is None) or (now - last_enc_mono) >= enc_interval:
                     last_enc_mono = now
-                    has_overlay = bool(
-                        (master_zone_enabled and master_zone_pts is not None)
-                        or (standing_enabled and standing_zone_poly is not None)
-                        or reserved_zones_list
-                        or active_v
-                        or active_d
-                        or crowd_alert
-                    )
-                    if has_overlay:
-                        hud_frame = frame.copy()
-                        if master_zone_enabled and master_zone_pts is not None:
-                            if master_poly is None or len(master_poly) != len(master_zone_pts):
-                                master_poly = np.array([[int(px * fw_f), int(py * fh_f)] for px, py in master_zone_pts], dtype=np.int32)
-                            cv2.polylines(hud_frame, [master_poly], True, (235, 195, 20), 2, cv2.LINE_AA)
-                            for mpt in master_poly:
-                                cv2.circle(hud_frame, (int(mpt[0]), int(mpt[1])), 4, (235, 195, 20), -1, cv2.LINE_AA)
-                            cv2.putText(hud_frame, "MASTER ZONE", (int(master_poly[0][0]) + 6, max(18, int(master_poly[0][1]) - 6)),
-                                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 195, 20), 2, cv2.LINE_AA)
-                        if standing_enabled and standing_zone_poly is not None:
-                            st_poly = np.array([[int(px * fw_f), int(py * fh_f)] for px, py in standing_zone_poly], dtype=np.int32)
-                            cv2.polylines(hud_frame, [st_poly], True, (245, 158, 11), 2, cv2.LINE_AA)
-                            for spt in st_poly:
-                                cv2.circle(hud_frame, (int(spt[0]), int(spt[1])), 3, (245, 158, 11), -1, cv2.LINE_AA)
-                        for rz in reserved_zones_list:
-                            rz_geom = rz.get('points') or _rect_to_poly(rz['rect'])
-                            rz_poly = np.array([[int(px * fw_f), int(py * fh_f)] for px, py in rz_geom], dtype=np.int32)
-                            zx1, zy1, _, _ = rz['rect']
-                            rx1, ry1 = int(zx1 * fw_f), int(zy1 * fh_f)
-                            has_viol = any(
-                                any(rv.get('zone_id') == rz['id'] and rv.get('violating') for rv in (av.get('rz_violations') or ()))
-                                for av in active_v
-                            )
-                            rz_col = (48, 48, 235) if has_viol else (129, 185, 16)
-                            cv2.polylines(hud_frame, [rz_poly], True, rz_col, 2, cv2.LINE_AA)
-                            for rpt in rz_poly:
-                                cv2.circle(hud_frame, (int(rpt[0]), int(rpt[1])), 3, rz_col, -1, cv2.LINE_AA)
-                            rz_lbl = f"{rz['name']} ({'/'.join(t.upper() for t in rz['allowed_types'])})"
-                            cv2.putText(hud_frame, rz_lbl, (int(rz_poly[0][0]) + 4, max(16, ry1 + 16)),
-                                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, rz_col, 2, cv2.LINE_AA)
+                    raw_bytes = None
+                    hud_bytes = None
 
-                        for v in active_v:
-                            vx1, vy1, vx2, vy2 = v['bbox']
-                            tid_v = v.get('tid')
-                            sp_info = speed_tracks.get(tid_v) if (speed_enabled and tid_v is not None) else None
-                            sp_kmh = sp_info.get('last_kmh') if sp_info else None
-                            sp_over = bool(sp_info and sp_kmh is not None and sp_kmh >= (speed_limit_kmh + speed_buffer_kmh) and sp_info.get('over_hits', 0) >= 2)
-                            st_min = v.get('standing_min')
-                            st_sec = v.get('standing_sec')
-                            is_st_over = bool(v.get('standing_exceeded'))
-                            rz_vlist = v.get('rz_violations') or []
-                            rz_active_v = next((rv for rv in rz_vlist if rv.get('violating')), None)
-                            rz_warn_v = next((rv for rv in rz_vlist if not rv.get('violating')), None)
-                            if sp_over or is_st_over or rz_active_v:
-                                box_color = (48, 48, 235)
-                            elif rz_warn_v or (standing_enabled and st_sec is not None and st_sec >= 15):
-                                box_color = (0, 165, 255)
+                    # 1. Encode clean raw frame (no frame.copy(), zero OpenCV HUD drawing) when HUD is OFF or camera is idle
+                    if need_raw or not need_hud:
+                        if frame.shape[1] > 680:
+                            raw_stream_frame = cv2.resize(frame, (680, max(1, int(frame.shape[0] * 680 / frame.shape[1]))), interpolation=cv2.INTER_LINEAR)
+                        else:
+                            raw_stream_frame = frame
+                        ok_raw, raw_enc = cv2.imencode('.jpg', raw_stream_frame, [cv2.IMWRITE_JPEG_QUALITY, 55])
+                        if ok_raw:
+                            raw_bytes = raw_enc.tobytes()
+
+                    # 2. Only run full-frame copy + bbox/zone OpenCV HUD drawing when an active viewer requests HUD=ON
+                    if need_hud:
+                        has_overlay = bool(
+                            (master_zone_enabled and master_zone_pts is not None)
+                            or (standing_enabled and standing_zone_poly is not None)
+                            or reserved_zones_list
+                            or active_v
+                            or active_d
+                            or crowd_alert
+                        )
+                        if has_overlay:
+                            hud_frame = frame.copy()
+                            if master_zone_enabled and master_zone_pts is not None:
+                                if master_poly is None or len(master_poly) != len(master_zone_pts):
+                                    master_poly = np.array([[int(px * fw_f), int(py * fh_f)] for px, py in master_zone_pts], dtype=np.int32)
+                                cv2.polylines(hud_frame, [master_poly], True, (235, 195, 20), 2, cv2.LINE_AA)
+                                for mpt in master_poly:
+                                    cv2.circle(hud_frame, (int(mpt[0]), int(mpt[1])), 4, (235, 195, 20), -1, cv2.LINE_AA)
+                                cv2.putText(hud_frame, "MASTER ZONE", (int(master_poly[0][0]) + 6, max(18, int(master_poly[0][1]) - 6)),
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 195, 20), 2, cv2.LINE_AA)
+                            if standing_enabled and standing_zone_poly is not None:
+                                st_poly = np.array([[int(px * fw_f), int(py * fh_f)] for px, py in standing_zone_poly], dtype=np.int32)
+                                cv2.polylines(hud_frame, [st_poly], True, (245, 158, 11), 2, cv2.LINE_AA)
+                                for spt in st_poly:
+                                    cv2.circle(hud_frame, (int(spt[0]), int(spt[1])), 3, (245, 158, 11), -1, cv2.LINE_AA)
+                            for rz in reserved_zones_list:
+                                rz_geom = rz.get('points') or _rect_to_poly(rz['rect'])
+                                rz_poly = np.array([[int(px * fw_f), int(py * fh_f)] for px, py in rz_geom], dtype=np.int32)
+                                zx1, zy1, _, _ = rz['rect']
+                                rx1, ry1 = int(zx1 * fw_f), int(zy1 * fh_f)
+                                has_viol = any(
+                                    any(rv.get('zone_id') == rz['id'] and rv.get('violating') for rv in (av.get('rz_violations') or ()))
+                                    for av in active_v
+                                )
+                                rz_col = (48, 48, 235) if has_viol else (129, 185, 16)
+                                cv2.polylines(hud_frame, [rz_poly], True, rz_col, 2, cv2.LINE_AA)
+                                for rpt in rz_poly:
+                                    cv2.circle(hud_frame, (int(rpt[0]), int(rpt[1])), 3, rz_col, -1, cv2.LINE_AA)
+                                rz_lbl = f"{rz['name']} ({'/'.join(t.upper() for t in rz['allowed_types'])})"
+                                cv2.putText(hud_frame, rz_lbl, (int(rz_poly[0][0]) + 4, max(16, ry1 + 16)),
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.48, rz_col, 2, cv2.LINE_AA)
+
+                            for v in active_v:
+                                vx1, vy1, vx2, vy2 = v['bbox']
+                                tid_v = v.get('tid')
+                                sp_info = speed_tracks.get(tid_v) if (speed_enabled and tid_v is not None) else None
+                                sp_kmh = sp_info.get('last_kmh') if sp_info else None
+                                sp_over = bool(sp_info and sp_kmh is not None and sp_kmh >= (speed_limit_kmh + speed_buffer_kmh) and sp_info.get('over_hits', 0) >= 2)
+                                st_min = v.get('standing_min')
+                                st_sec = v.get('standing_sec')
+                                is_st_over = bool(v.get('standing_exceeded'))
+                                rz_vlist = v.get('rz_violations') or []
+                                rz_active_v = next((rv for rv in rz_vlist if rv.get('violating')), None)
+                                rz_warn_v = next((rv for rv in rz_vlist if not rv.get('violating')), None)
+                                if sp_over or is_st_over or rz_active_v:
+                                    box_color = (48, 48, 235)
+                                elif rz_warn_v or (standing_enabled and st_sec is not None and st_sec >= 15):
+                                    box_color = (0, 165, 255)
+                                else:
+                                    box_color = (240, 160, 40)
+                                lbl = f"{v['name']} {int(v['score']*100)}%"
+                                if (standing_enabled or reserved_zones_list) and tid_v is not None:
+                                    lbl = f"#T{tid_v} " + lbl
+                                if sp_kmh is not None and sp_kmh >= 2.0:
+                                    lbl += f" | {sp_kmh:.0f} km/h"
+                                if rz_active_v:
+                                    lbl += f" | WRONG ZONE {int(rz_active_v.get('elapsed_sec', 0))}s!"
+                                elif rz_warn_v:
+                                    lbl += f" | ZONE? {int(rz_warn_v.get('elapsed_sec', 0))}s"
+                                if is_st_over and st_min is not None:
+                                    lbl += f" | STAY {st_min:.1f}m!"
+                                elif standing_enabled and st_sec is not None and st_sec >= 10:
+                                    lbl += f" | {int(st_sec)}s" if st_sec < 60 else f" | {st_min:.1f}m"
+                                cv2.rectangle(hud_frame, (vx1, vy1), (vx2, vy2), box_color, 2)
+                                cv2.putText(hud_frame, lbl, (vx1, max(18, vy1 - 6)),
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, box_color, 2, cv2.LINE_AA)
+
+                            for det in active_d:
+                                x, y, w_d, h_d = det['bbox']
+                                cv2.polylines(hud_frame, [det['quad'].astype(np.int32)], True, (60, 220, 120), 2)
+                                cv2.putText(hud_frame, det['plate'], (x, max(15, y - 7)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (60, 220, 120), 2, cv2.LINE_AA)
+                            self._draw_crowd_banner(hud_frame, crowd_alert)
+
+                            if hud_frame.shape[1] > 680:
+                                stream_frame = cv2.resize(hud_frame, (680, max(1, int(hud_frame.shape[0] * 680 / hud_frame.shape[1]))), interpolation=cv2.INTER_LINEAR)
                             else:
-                                box_color = (240, 160, 40)
-                            lbl = f"{v['name']} {int(v['score']*100)}%"
-                            if (standing_enabled or reserved_zones_list) and tid_v is not None:
-                                lbl = f"#T{tid_v} " + lbl
-                            if sp_kmh is not None and sp_kmh >= 2.0:
-                                lbl += f" | {sp_kmh:.0f} km/h"
-                            if rz_active_v:
-                                lbl += f" | WRONG ZONE {int(rz_active_v.get('elapsed_sec', 0))}s!"
-                            elif rz_warn_v:
-                                lbl += f" | ZONE? {int(rz_warn_v.get('elapsed_sec', 0))}s"
-                            if is_st_over and st_min is not None:
-                                lbl += f" | STAY {st_min:.1f}m!"
-                            elif standing_enabled and st_sec is not None and st_sec >= 10:
-                                lbl += f" | {int(st_sec)}s" if st_sec < 60 else f" | {st_min:.1f}m"
-                            cv2.rectangle(hud_frame, (vx1, vy1), (vx2, vy2), box_color, 2)
-                            cv2.putText(hud_frame, lbl, (vx1, max(18, vy1 - 6)),
-                                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, box_color, 2, cv2.LINE_AA)
+                                stream_frame = hud_frame
+                            ok_enc, jpeg = cv2.imencode('.jpg', stream_frame, [cv2.IMWRITE_JPEG_QUALITY, 55])
+                            if ok_enc:
+                                hud_bytes = jpeg.tobytes()
+                        else:
+                            if raw_bytes is not None:
+                                hud_bytes = raw_bytes
+                            else:
+                                if frame.shape[1] > 680:
+                                    stream_frame = cv2.resize(frame, (680, max(1, int(frame.shape[0] * 680 / frame.shape[1]))), interpolation=cv2.INTER_LINEAR)
+                                else:
+                                    stream_frame = frame
+                                ok_enc, jpeg = cv2.imencode('.jpg', stream_frame, [cv2.IMWRITE_JPEG_QUALITY, 55])
+                                if ok_enc:
+                                    hud_bytes = jpeg.tobytes()
 
-                        for det in active_d:
-                            x, y, w_d, h_d = det['bbox']
-                            cv2.polylines(hud_frame, [det['quad'].astype(np.int32)], True, (60, 220, 120), 2)
-                            cv2.putText(hud_frame, det['plate'], (x, max(15, y - 7)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (60, 220, 120), 2, cv2.LINE_AA)
-                        self._draw_crowd_banner(hud_frame, crowd_alert)
-                    else:
-                        hud_frame = frame
-
-                    # Resize to <= 680px wide for crisp low-latency WAN MJPEG without saturating CPU/bandwidth
-                    if hud_frame.shape[1] > 680:
-                        stream_frame = cv2.resize(hud_frame, (680, max(1, int(hud_frame.shape[0] * 680 / hud_frame.shape[1]))), interpolation=cv2.INTER_LINEAR)
-                    else:
-                        stream_frame = hud_frame
-
-                    ok_enc, jpeg = cv2.imencode('.jpg', stream_frame, [cv2.IMWRITE_JPEG_QUALITY, 55])
-                    if ok_enc:
+                    if raw_bytes is not None or hud_bytes is not None:
                         s_cond = w.get('stream_cond')
                         if s_cond is not None:
                             with s_cond:
                                 if w.get('gen') == my_gen and w.get('running', True):
-                                    w['jpeg'] = jpeg.tobytes()
+                                    if raw_bytes is not None:
+                                        w['raw_jpeg'] = raw_bytes
+                                    if hud_bytes is not None:
+                                        w['jpeg'] = hud_bytes
+                                    elif w.get('jpeg') is None and raw_bytes is not None:
+                                        w['jpeg'] = raw_bytes
                                     w['sequence'] += 1
                                     s_cond.notify_all()
                         else:
-                            w['jpeg'] = jpeg.tobytes()
+                            if raw_bytes is not None:
+                                w['raw_jpeg'] = raw_bytes
+                            if hud_bytes is not None:
+                                w['jpeg'] = hud_bytes
+                            elif w.get('jpeg') is None and raw_bytes is not None:
+                                w['jpeg'] = raw_bytes
                             w['sequence'] += 1
 
                 # Accurate real-time frame pacing (1.0x normal speed playback)
@@ -6800,7 +7066,7 @@ class Engine:
                 meta = (w or {}).get('meta') or {}
                 in_frame = dict(live.get('in_frame') or Store._empty_vtype_bucket())
                 session = dict(live.get('session') or Store._empty_vtype_bucket())
-                online = bool(w and w.get('jpeg') is not None and not meta.get('error'))
+                online = bool(w and (w.get('jpeg') is not None or w.get('raw_jpeg') is not None) and not meta.get('error'))
                 out.append({
                     'stream': s,
                     'name': d.get('name', s),
@@ -8206,7 +8472,7 @@ class Engine:
             time.sleep(2)
     def state(self):
         with self.lock:
-            workers = {s: {'jpeg': w['jpeg'] is not None, **w['meta']} for s, w in self.workers.items()}
+            workers = {s: {'jpeg': (w.get('jpeg') is not None or w.get('raw_jpeg') is not None), **w['meta']} for s, w in self.workers.items()}
         return {'running': True, 'model': 'PP-OCRv3 + CRNN' if self.detector else 'loading',
                 'model_error': self.detector_error, 'workers': workers, 'objects_backends': len(OBJECTS_URLS), **self.stats}
 
@@ -8715,11 +8981,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.wfile.write(blob)
             match = re.match(r'^/devices/([A-Za-z0-9_-]+)/frame.jpg$', path_str)
             if match:
+                want_hud = str(query.get('hud', ['1'])[0]).strip().lower() not in ('0', 'false', 'off', 'no')
+                now_m = time.monotonic()
                 with self.engine.lock:
                     worker = self.engine.workers.get(match.group(1))
                     if worker:
-                        worker['last_view_mono'] = time.monotonic()
-                    blob = worker['jpeg'] if worker else None
+                        worker['last_view_mono'] = now_m
+                        if want_hud:
+                            worker['last_hud_view_mono'] = now_m
+                        else:
+                            worker['last_raw_view_mono'] = now_m
+                    if worker:
+                        blob = (worker.get('jpeg') or worker.get('raw_jpeg')) if want_hud else (worker.get('raw_jpeg') or worker.get('jpeg'))
+                    else:
+                        blob = None
                 if not blob:
                     return self.send_json(404, {'error': 'No frame yet'})
                 self.send_response(200)
@@ -8733,13 +9008,18 @@ class Handler(BaseHTTPRequestHandler):
             if match:
                 stream = match.group(1)
                 req_mode = query.get('mode', [None])[0]
+                want_hud = str(query.get('hud', ['1'])[0]).strip().lower() not in ('0', 'false', 'off', 'no')
                 if req_mode and req_mode != self.engine.get_feed_mode():
                     return self.send_json(409, {'error': f'Mode mismatch: requested {req_mode}, active is {self.engine.get_feed_mode()}'})
 
                 with self.engine.lock:
                     worker = self.engine.workers.get(stream)
                     if worker:
-                        worker['viewers'] = worker.get('viewers', 0) + 1
+                        if want_hud:
+                            worker['hud_viewers'] = worker.get('hud_viewers', 0) + 1
+                        else:
+                            worker['raw_viewers'] = worker.get('raw_viewers', 0) + 1
+                        worker['viewers'] = worker.get('hud_viewers', 0) + worker.get('raw_viewers', 0)
                 if not worker:
                     return self.send_json(404, {'error': 'No stream worker on this device'})
                 stream_cond = worker.get('stream_cond') or self.engine.lock
@@ -8762,13 +9042,15 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         frame = None
                         with stream_cond:
-                            if worker.get('running', True) and worker.get('gen', 0) == stream_gen and (worker['jpeg'] is None or worker['sequence'] == sequence):
+                            cur_blob = (worker.get('jpeg') or worker.get('raw_jpeg')) if want_hud else (worker.get('raw_jpeg') or worker.get('jpeg'))
+                            if worker.get('running', True) and worker.get('gen', 0) == stream_gen and (cur_blob is None or worker['sequence'] == sequence):
                                 stream_cond.wait(timeout=0.5)
                             if not worker.get('running', True) or worker.get('gen', 0) != stream_gen:
                                 return
-                            if worker['jpeg'] is not None and worker['sequence'] != sequence:
+                            cur_blob = (worker.get('jpeg') or worker.get('raw_jpeg')) if want_hud else (worker.get('raw_jpeg') or worker.get('jpeg'))
+                            if cur_blob is not None and worker['sequence'] != sequence:
                                 sequence = worker['sequence']
-                                frame = worker['jpeg']
+                                frame = cur_blob
                         if frame is not None:
                             self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ' + str(len(frame)).encode() + b'\r\n\r\n' + frame + b'\r\n')
                             self.wfile.flush()
@@ -8776,7 +9058,11 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 finally:
                     with self.engine.lock:
-                        worker['viewers'] = max(0, worker.get('viewers', 1) - 1)
+                        if want_hud:
+                            worker['hud_viewers'] = max(0, worker.get('hud_viewers', 1) - 1)
+                        else:
+                            worker['raw_viewers'] = max(0, worker.get('raw_viewers', 1) - 1)
+                        worker['viewers'] = worker.get('hud_viewers', 0) + worker.get('raw_viewers', 0)
             # Serve static UI files from DIST_DIR
             if DIST_DIR.exists():
                 rel = path_str.lstrip('/')
@@ -8822,7 +9108,7 @@ class Handler(BaseHTTPRequestHandler):
                     anpr=data.get('anpr', True),
                     url=data.get('url', ''),
                     masks=data.get('masks'),
-                    enabled=data.get('enabled', True),
+                    enabled=bool(data['enabled']) if 'enabled' in data else (bool(prev.get('enabled', True)) if prev else False),
                     gate_group=data.get('gate_group', ''),
                     count_enabled=data.get('count_enabled', True),
                     crowd_detection=bool(data.get('crowd_detection', False)),
