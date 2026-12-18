@@ -2318,7 +2318,7 @@ class Detector:
                 cs = dict(v.get('cls_scores') or {})
                 raw_amb = float(v.get('raw_amb') or cs.get('ambulance', 0.0))
                 text_sc, siren_sc = self._match_cues_to_vehicle(v['bbox'], amb_cues)
-                has_text = text_sc >= 0.32
+                has_text = text_sc >= 0.30
                 has_siren = siren_sc >= 0.32
 
                 if has_text:
@@ -2327,13 +2327,11 @@ class Detector:
                     v['amb_siren_score'] = round(siren_sc, 3)
 
                 if vname == 'ambulance':
-                    is_liv, white_f, _, v75, _, pure_white_f = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])
-                    blue_green_f, yellow_f = VehicleDetector._inspect_body_colors(frame, v['bbox'])
+                    is_liv, _, _, _, _, pure_white_f = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])
+                    blue_green_f, _ = VehicleDetector._inspect_body_colors(frame, v['bbox'])
                     aspect = bw / max(1.0, float(bh))
-                    is_night = bool(getattr(getattr(self, '_tls', None), 'last_scan_night', getattr(self, 'last_scan_night', False)))
                     # Protect wide white-roof mint-green Force Traveller ambulances (aspect >= 1.30 or pure_white >= 0.18)
                     is_blue_green_auto = (blue_green_f >= 0.16 and pure_white_f < 0.18 and aspect < 1.30)
-                    is_dark_non_white = (v75 < 142.0 and white_f < 0.18 and pure_white_f < 0.14 and yellow_f < 0.18 and not is_liv)
 
                     def _demote_false_amb(prefer_auto=False):
                         auto_prev = float(cs.get('auto', 0.0))
@@ -2352,7 +2350,9 @@ class Detector:
                         cs['ambulance'] = 0.0
                         v['cls_scores'] = cs
 
-                    # 1. Strong ambulance_text cue -> verified ambulance (handles front, side & rear ambulances)
+                    # Strict Compulsory AMBULANCE Text Rule:
+                    # Must have either 7-class `ambulance_text` cue OR readable OCR ambulance keyword.
+                    # Siren-only (red cones, brake lights, basement reflections, police cars) is NEVER accepted without text!
                     if has_text:
                         promo = max(float(v.get('score', 0.0)), raw_amb, 0.78)
                         v['cls'] = 4
@@ -2362,32 +2362,6 @@ class Detector:
                         v['amb_has_text'] = True
                         cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
                         v['cls_scores'] = cs
-                    # 2. Roof siren cue without ambulance_text -> Brake-Light & Police Guard!
-                    #    Require OCR ambulance keyword OR strong second proof (high siren + high raw_amb + ambulance body color)
-                    elif has_siren:
-                        has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
-                        has_strong_body_proof = (
-                            siren_sc >= 0.45
-                            and raw_amb >= 0.78
-                            and (is_liv or white_f >= 0.24 or pure_white_f >= 0.18 or yellow_f >= 0.20)
-                            and (not is_dark_non_white)
-                        )
-                        if (has_ocr_pol and not has_ocr_amb) or (is_blue_green_auto and not has_ocr_amb):
-                            _demote_false_amb(prefer_auto=(is_blue_green_auto and aspect < 1.25))
-                        elif has_ocr_amb or has_strong_body_proof:
-                            promo = max(float(v.get('score', 0.0)), raw_amb, 0.78 if has_ocr_amb else 0.72)
-                            v['cls'] = 4
-                            v['name'] = 'ambulance'
-                            v['score'] = round(promo, 3)
-                            v['amb_verified'] = True
-                            v['amb_has_text'] = bool(has_ocr_amb)
-                            cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
-                            v['cls_scores'] = cs
-                        else:
-                            # Likely a car/SUV third brake light or red glow with no AMBULANCE text/livery -> demote
-                            _demote_false_amb(prefer_auto=(aspect < 1.12 and not is_liv))
-                    # 3. Body-only ambulance (NO ambulance_text, NO ambulance_siren):
-                    #    Strict "No Proof, No Ambulance" rule — require readable OCR ambulance keyword, zero night/body-only bypass!
                     else:
                         has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
                         if has_ocr_amb and not has_ocr_pol:
@@ -2403,10 +2377,10 @@ class Detector:
                             _demote_false_amb(prefer_auto=(is_blue_green_auto or (aspect < 1.12 and not is_liv)))
                     continue
 
-                # vname == 'car' — check modified Omni / Eeco / Trax ambulance cues!
-                # 1. Strong ambulance_text (or ambulance_text + ambulance_siren) -> promote immediately (police never have AMBULANCE text)
-                if text_sc >= 0.36 or (text_sc >= 0.28 and siren_sc >= 0.30):
-                    promo = max(float(v.get('score', 0.0)), 0.82 if (text_sc >= 0.36 and has_siren) else 0.76)
+                # vname == 'car' — modified Omni / Eeco / Trax ambulance promotion (AMBULANCE text compulsory!)
+                # 1. Explicit ambulance_text cue -> promote immediately (police & regular cars never have AMBULANCE text)
+                if text_sc >= 0.34 or (text_sc >= 0.26 and siren_sc >= 0.30):
+                    promo = max(float(v.get('score', 0.0)), 0.82 if (text_sc >= 0.34 and has_siren) else 0.76)
                     v['cls'] = 4
                     v['name'] = 'ambulance'
                     v['score'] = round(promo, 3)
@@ -2417,42 +2391,22 @@ class Detector:
                     v['cls_scores'] = cs
                     continue
 
-                # 2. Siren-only on a 'car' (NO ambulance_text) -> Strict Brake-Light & Police Vehicle Guard!
-                if siren_sc >= 0.45:
+                # 2. Fallback OCR text check for siren/livery-bearing modified vans (still requires readable AMBULANCE text!)
+                if siren_sc >= 0.45 or (bw >= 95 and bh >= 75 and raw_amb >= 0.30 and VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])[0]):
                     has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
-                    if has_ocr_pol and not has_ocr_amb:
-                        # Explicitly Police / PCR vehicle — keep as car
-                        cs['ambulance'] = 0.0
-                        v['cls_scores'] = cs
-                        continue
-                    is_liv, white_f, _, _, _, _ = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])
-                    # Only promote siren-only 'car' if OCR reads AMBULANCE OR strong livery + white body + raw_amb >= 0.40
-                    if has_ocr_amb or (raw_amb >= 0.40 and is_liv and white_f >= 0.24):
-                        promo = max(float(v.get('score', 0.0)), 0.80 if has_ocr_amb else 0.72)
+                    if has_ocr_amb and not has_ocr_pol:
+                        promo = max(float(v.get('score', 0.0)), 0.80)
                         v['cls'] = 4
                         v['name'] = 'ambulance'
                         v['score'] = round(promo, 3)
                         v['amb_verified'] = True
-                        v['amb_has_text'] = bool(has_ocr_amb)
+                        v['amb_has_text'] = True
                         cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
                         cs['car'] = min(float(cs.get('car', 0.0)), max(0.0, 1.0 - promo))
                         v['cls_scores'] = cs
-                    continue
-
-                # 3. Fallback rescue for modified vans with visible livery + moderate raw_amb
-                if bw >= 95 and bh >= 75 and raw_amb >= 0.30:
-                    is_liv = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])[0]
-                    if is_liv:
-                        has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
-                        if has_ocr_amb and not has_ocr_pol:
-                            promo = max(float(v.get('score', 0.0)), 0.78)
-                            v['cls'] = 4
-                            v['name'] = 'ambulance'
-                            v['score'] = round(promo, 3)
-                            v['amb_verified'] = True
-                            v['amb_has_text'] = True
-                            cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
-                            v['cls_scores'] = cs
+                    else:
+                        cs['ambulance'] = 0.0
+                        v['cls_scores'] = cs
             return
 
         # Legacy 5-class fallback path
