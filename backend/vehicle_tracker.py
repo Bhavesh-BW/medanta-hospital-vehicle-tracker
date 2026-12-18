@@ -976,6 +976,29 @@ class VehicleDetector:
         is_amb_livery = (red_orange_frac >= 0.10 and pure_white_frac >= 0.05) or (red_orange_frac >= 0.14 and white_frac >= 0.08)
         return is_amb_livery, white_frac, red_orange_frac, v75, sat_mean, pure_white_frac
 
+    @staticmethod
+    def _inspect_body_colors(frame, bbox):
+        """Return (blue_green_frac, yellow_frac) on vehicle body ROI to catch blue/green autos vs yellow ambulances."""
+        if frame is None or frame.size == 0 or not bbox or len(bbox) < 4:
+            return 0.0, 0.0
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+        bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+        if bw <= 10 or bh <= 10:
+            return 0.0, 0.0
+        rx1, rx2 = max(0, x1 + int(bw * 0.10)), min(w, x1 + int(bw * 0.90))
+        ry1, ry2 = max(0, y1 + int(bh * 0.12)), min(h, y1 + int(bh * 0.85))
+        body = frame[ry1:ry2, rx1:rx2]
+        if body.size == 0:
+            return 0.0, 0.0
+        hsv = cv2.cvtColor(body, cv2.COLOR_BGR2HSV)
+        hc, sc, vc = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        # Blue TVS e-autos (H: 90-135) and Green CNG autos (H: 40-89)
+        blue_green_frac = float(np.mean((hc >= 40) & (hc <= 135) & (sc >= 55) & (vc >= 45)))
+        # Bright yellow ambulance body (H: 18-36)
+        yellow_frac = float(np.mean((hc >= 18) & (hc <= 36) & (sc >= 75) & (vc >= 110)))
+        return blue_green_frac, yellow_frac
+
     def detect(self, frame, conf_thresh=0.25, ambient_p75=None):
         if frame is None or frame.size == 0:
             return []
@@ -1098,9 +1121,9 @@ class VehicleDetector:
                 amb_verified_flag = False
                 if cid == 4 and frame is not None and bw > 10 and bh > 10:
                     if is_custom_7:
-                        # v2 handles white, yellow, and red/orange ambulances natively; mark high-confidence calls verified
-                        if score_val >= 0.60:
-                            amb_verified_flag = True
+                        # Defer amb_verified strictly to Detector._rescue_verified_ambulances()
+                        # so body-only backside autos/cars cannot bypass cue/color/multi-frame checks.
+                        amb_verified_flag = False
                     else:
                         is_amb_livery, _, _, v_p75, sat_mean, pure_white_frac = self._inspect_ambulance_livery(frame, [bx, by, bx + bw, by + bh])
                         body_bright_min = min(130.0, max(58.0, float(ambient_p75) * 0.88)) if (ambient_p75 is not None and ambient_p75 < 125.0) else 130.0
@@ -2121,27 +2144,43 @@ class Detector:
                     v['amb_siren_score'] = round(siren_sc, 3)
 
                 if vname == 'ambulance':
-                    # Strong direct v2 ambulance OR confirmed by ambulance_text / ambulance_siren
-                    if has_text or raw_amb >= 0.62:
-                        promo = max(float(v.get('score', 0.0)), raw_amb, 0.78 if has_text else 0.72)
+                    is_liv, white_f, _, v75, _, pure_white_f = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])
+                    blue_green_f, yellow_f = VehicleDetector._inspect_body_colors(frame, v['bbox'])
+                    aspect = bw / max(1.0, float(bh))
+                    is_night = bool(getattr(getattr(self, '_tls', None), 'last_scan_night', getattr(self, 'last_scan_night', False)))
+                    is_blue_green_auto = (blue_green_f >= 0.16 and pure_white_f < 0.16)
+                    is_dark_non_white = (not is_night and v75 < 125.0 and white_f < 0.16 and yellow_f < 0.18 and not is_liv)
+
+                    def _demote_false_amb(prefer_auto=False):
+                        auto_prev = float(cs.get('auto', 0.0))
+                        car_prev = float(cs.get('car', 0.0))
+                        to_auto = bool(prefer_auto or (auto_prev >= car_prev and (auto_prev >= 0.08 or aspect < 1.18)))
+                        new_cid = 2 if to_auto else 0
+                        new_name = 'auto' if to_auto else 'car'
+                        base_sc = auto_prev if to_auto else car_prev
+                        new_sc = round(max(0.35, base_sc, float(v.get('score', 0.40)) * 0.80), 3)
+                        v['cls'] = new_cid
+                        v['name'] = new_name
+                        v['amb_verified'] = False
+                        v['score'] = new_sc
+                        cs[new_name] = max(base_sc, new_sc)
+                        cs['ambulance'] = 0.0
+                        v['cls_scores'] = cs
+
+                    # 1. Strong ambulance_text cue -> verified ambulance (handles front, side & rear ambulances)
+                    if has_text:
+                        promo = max(float(v.get('score', 0.0)), raw_amb, 0.78)
                         v['cls'] = 4
                         v['name'] = 'ambulance'
                         v['score'] = round(promo, 3)
                         v['amb_verified'] = True
                         cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
                         v['cls_scores'] = cs
+                    # 2. Roof siren cue without ambulance_text -> check police OCR & block blue/green auto shapes
                     elif has_siren:
-                        # Siren without ambulance_text: verify it is not a Police/PCR vehicle
                         has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
-                        if has_ocr_pol and not has_ocr_amb:
-                            car_sc = max(0.35, float(cs.get('car', 0.0)), float(v.get('score', 0.40)) * 0.85)
-                            v['cls'] = 0
-                            v['name'] = 'car'
-                            v['amb_verified'] = False
-                            v['score'] = round(car_sc, 3)
-                            cs['car'] = car_sc
-                            cs['ambulance'] = 0.0
-                            v['cls_scores'] = cs
+                        if (has_ocr_pol and not has_ocr_amb) or (is_blue_green_auto and not has_ocr_amb):
+                            _demote_false_amb(prefer_auto=(is_blue_green_auto and aspect < 1.25))
                         else:
                             promo = max(float(v.get('score', 0.0)), raw_amb, 0.75 if has_ocr_amb else 0.68)
                             v['cls'] = 4
@@ -2150,40 +2189,29 @@ class Detector:
                             v['amb_verified'] = True
                             cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
                             v['cls_scores'] = cs
-                    elif raw_amb >= 0.50:
-                        # Moderate body-only ambulance call (e.g. rear/side angle): check OCR for police/ambulance
-                        has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
-                        if has_ocr_pol and not has_ocr_amb:
-                            car_sc = max(0.35, float(cs.get('car', 0.0)), float(v.get('score', 0.40)) * 0.85)
-                            v['cls'] = 0
-                            v['name'] = 'car'
-                            v['amb_verified'] = False
-                            v['score'] = round(car_sc, 3)
-                            cs['car'] = car_sc
-                            cs['ambulance'] = 0.0
-                            v['cls_scores'] = cs
-                        else:
-                            v['amb_verified'] = True
-                            if has_ocr_amb:
-                                promo = max(float(v.get('score', 0.0)), 0.80)
-                                v['score'] = round(promo, 3)
-                                cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
-                                v['cls_scores'] = cs
+                    # 3. Body-only ambulance (NO ambulance_text, NO ambulance_siren):
+                    #    Require OCR keyword OR valid ambulance body color + high sustained confidence (never 1-frame verify!)
                     else:
-                        # Marginal 0.44..0.50 ambulance without siren/text: require OCR or livery to verify
-                        is_liv = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])[0]
                         has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
-                        if has_ocr_pol and not has_ocr_amb:
-                            car_sc = max(0.35, float(cs.get('car', 0.0)), float(v.get('score', 0.40)) * 0.85)
-                            v['cls'] = 0
-                            v['name'] = 'car'
-                            v['amb_verified'] = False
-                            v['score'] = round(car_sc, 3)
-                            cs['car'] = car_sc
-                            cs['ambulance'] = 0.0
-                            v['cls_scores'] = cs
-                        elif has_ocr_amb or is_liv:
+                        if has_ocr_amb and not has_ocr_pol:
+                            promo = max(float(v.get('score', 0.0)), raw_amb, 0.80)
+                            v['cls'] = 4
+                            v['name'] = 'ambulance'
+                            v['score'] = round(promo, 3)
                             v['amb_verified'] = True
+                            cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
+                            v['cls_scores'] = cs
+                        elif has_ocr_pol or is_blue_green_auto or is_dark_non_white:
+                            _demote_false_amb(prefer_auto=(is_blue_green_auto and aspect < 1.25))
+                        else:
+                            # Valid white / yellow / livery van with no text or siren visible from this angle:
+                            # Keep as UNVERIFIED ambulance only when raw_amb is strong (>=0.72) AND body looks white/yellow/livery
+                            # (requires >=3 sustained track hits in _resolve_track_type_from_track, never 1-frame spam!).
+                            has_amb_body_color = bool(is_liv or white_f >= 0.24 or yellow_f >= 0.20 or is_night)
+                            if raw_amb >= 0.72 and has_amb_body_color and aspect >= 1.10:
+                                v['amb_verified'] = False
+                            else:
+                                _demote_false_amb(prefer_auto=(aspect < 1.12 and not is_liv))
                     continue
 
                 # vname == 'car' — check modified Omni / Eeco / Trax ambulance cues!
@@ -6823,7 +6851,7 @@ class Engine:
                     tr['hits'] >= 3
                     or (tr['hits'] >= 2 and not tr.get('last_edge_clipped', False) and avg_score >= min_2hit_avg)
                     or (tr['hits'] >= 2 and (tr.get('plate_confirmed') or tr['best_score'] >= 0.55))
-                    or (bool(tr.get('amb_verified')) and tr['hits'] >= 1 and tr.get('resolved_type') == 'ambulance' and (int(tr.get('amb_cls_evals', 0)) == 0 or float(tr.get('amb_cls_max', 0.0)) >= 0.88))
+                    or (bool(tr.get('amb_verified')) and tr['hits'] >= 2 and not tr.get('last_edge_clipped', False) and tr.get('resolved_type') == 'ambulance')
                 )
                 if not is_confirmed:
                     continue
