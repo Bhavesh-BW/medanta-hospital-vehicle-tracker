@@ -1526,17 +1526,67 @@ function TablePaginator({
   );
 }
 
-function KpiCard({ label, value, sub, color }) {
+function InfoTip({ title, text, align = 'right' }) {
+  const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const wrapRef = useRef(null);
+
+  useEffect(() => {
+    if (!pinned) return;
+    const onDocDown = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) {
+        setPinned(false);
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [pinned]);
+
+  return (
+    <div
+      ref={wrapRef}
+      className={`info-tip${open ? ' open' : ''}`}
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => { if (!pinned) setOpen(false); }}
+    >
+      <button
+        type="button"
+        className="info-tip-btn"
+        aria-label={title ? `Info about ${title}` : 'More info'}
+        onClick={(e) => {
+          e.stopPropagation();
+          const next = !pinned;
+          setPinned(next);
+          setOpen(next);
+        }}
+      >
+        i
+      </button>
+      {open && (
+        <div className={`info-tip-box${align === 'left' ? ' align-left' : ''}`} role="tooltip">
+          {title && <div className="info-tip-title">{title}</div>}
+          <div>{text}</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function KpiCard({ label, value, sub, color, info, infoAlign = 'right' }) {
   return (
     <div className="kpi" style={{ '--kpi': color }}>
-      <span>{label}</span>
+      <div className="kpi-head">
+        <span>{label}</span>
+        {info && <InfoTip title={label} text={info} align={infoAlign} />}
+      </div>
       <b>{value ?? '—'}</b>
       {sub && <small>{sub}</small>}
     </div>
   );
 }
 
-function BasementInKpiCard({ vehicleCounts, loading = false }) {
+function BasementInKpiCard({ vehicleCounts, loading = false, info }) {
   const bIn = vehicleCounts?.basement?.incoming?.car ?? 0;
   const bOut = vehicleCounts?.basement?.outgoing?.car ?? 0;
   return (
@@ -1554,6 +1604,7 @@ function BasementInKpiCard({ vehicleCounts, loading = false }) {
         )
       }
       color="#ea580c"
+      info={info}
     />
   );
 }
@@ -2879,8 +2930,15 @@ function GateAnalyticsCard({ analytics, devices, timeFilter, setTimeFilter, load
         {/* KPI Mini Summary Tiles */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 14, marginBottom: 20 }}>
           <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 10, padding: '12px 16px' }}>
-            <div style={{ fontSize: 11, fontWeight: 700, color: '#166534', textTransform: 'uppercase', marginBottom: 4 }}>
-              🟢 Total Inflow (All Cameras)
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 4 }}>
+              <div style={{ fontSize: 11, fontWeight: 700, color: '#166534', textTransform: 'uppercase' }}>
+                🟢 Total Inflow (All Cameras)
+              </div>
+              <InfoTip
+                title="Total Inflow (All Cameras)"
+                text="Total vehicle visits recorded across all cameras (Entry, Basement, Porch, and Exit) in the selected time range. Equals Total Departed + Currently Inside."
+                align="left"
+              />
             </div>
             <div style={{ fontSize: 24, fontWeight: 900, color: '#14532d' }}>
               {totalInflow.toLocaleString()}
@@ -2891,8 +2949,14 @@ function GateAnalyticsCard({ analytics, devices, timeFilter, setTimeFilter, load
           </div>
 
           <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 10, padding: '12px 16px' }}>
-            <div style={{ fontSize: 11, fontWeight: 700, color: '#1e40af', textTransform: 'uppercase', marginBottom: 4 }}>
-              🔵 Total Departed
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 4 }}>
+              <div style={{ fontSize: 11, fontWeight: 700, color: '#1e40af', textTransform: 'uppercase' }}>
+                🔵 Total Departed
+              </div>
+              <InfoTip
+                title="Total Departed"
+                text="Vehicles from this time range that have left campus — either verified by an Exit camera or auto-closed after 45 minutes with no new sighting."
+              />
             </div>
             <div style={{ fontSize: 24, fontWeight: 900, color: '#1e3a8a' }}>
               {totalExited.toLocaleString()}
@@ -2903,8 +2967,14 @@ function GateAnalyticsCard({ analytics, devices, timeFilter, setTimeFilter, load
           </div>
 
           <div style={{ background: '#fefce8', border: '1px solid #fef08a', borderRadius: 10, padding: '12px 16px' }}>
-            <div style={{ fontSize: 11, fontWeight: 700, color: '#854d0e', textTransform: 'uppercase', marginBottom: 4 }}>
-              🟡 Currently Inside
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 4 }}>
+              <div style={{ fontSize: 11, fontWeight: 700, color: '#854d0e', textTransform: 'uppercase' }}>
+                🟡 Currently Inside
+              </div>
+              <InfoTip
+                title="Currently Inside"
+                text="Vehicles from this time range still active on campus — last seen within the past 45 minutes with no exit camera read yet."
+              />
             </div>
             <div style={{ fontSize: 24, fontWeight: 900, color: '#713f12' }}>
               {onSiteCount.toLocaleString()}
@@ -2915,8 +2985,14 @@ function GateAnalyticsCard({ analytics, devices, timeFilter, setTimeFilter, load
           </div>
 
           <div style={{ background: '#faf5ff', border: '1px solid #e9d5ff', borderRadius: 10, padding: '12px 16px' }}>
-            <div style={{ fontSize: 11, fontWeight: 700, color: '#6b21a8', textTransform: 'uppercase', marginBottom: 4 }}>
-              ⏱ Clearance Rate
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 4 }}>
+              <div style={{ fontSize: 11, fontWeight: 700, color: '#6b21a8', textTransform: 'uppercase' }}>
+                ⏱ Clearance Rate
+              </div>
+              <InfoTip
+                title="Clearance Rate"
+                text="Percentage of inflow vehicles in this time range that have already departed (Total Departed ÷ Total Inflow)."
+              />
             </div>
             <div style={{ fontSize: 24, fontWeight: 900, color: '#581c87' }}>
               {clearanceRate}%
@@ -7722,10 +7798,33 @@ function App() {
 
       {/* ── KPI Cards (Always locked to Today's IST data regardless of section filters) ── */}
       <div className="kpis">
-        <KpiCard label="VEHICLES TODAY" value={todayAnalytics?.vehicles_today ?? '—'} sub="Today's total visits" color="var(--teal)" />
-        <KpiCard label="ON SITE NOW" value={todayAnalytics?.on_site ?? '—'} sub="Currently in premises" color="var(--blue)" />
-        <BasementInKpiCard vehicleCounts={todayVehicleCounts} loading={!todayVehicleCounts} />
-        <KpiCard label="UNIQUE PLATES" value={todayAnalytics?.unique_plates ?? '—'} sub="Today's unique plates" color="var(--purple)" />
+        <KpiCard
+          label="VEHICLES TODAY"
+          value={todayAnalytics?.vehicles_today ?? '—'}
+          sub="Today's total visits"
+          color="var(--teal)"
+          infoAlign="left"
+          info="Total vehicle visits recorded today (IST) across all cameras (Entry, Basement, Porch, and Exit). If the same vehicle exits or returns after 30+ minutes, it counts as a new visit."
+        />
+        <KpiCard
+          label="ON SITE NOW"
+          value={todayAnalytics?.on_site ?? '—'}
+          sub="Currently in premises"
+          color="var(--blue)"
+          info="Vehicles currently inside hospital premises — seen by any camera within the last 45 minutes with no exit camera read yet."
+        />
+        <BasementInKpiCard
+          vehicleCounts={todayVehicleCounts}
+          loading={!todayVehicleCounts}
+          info="Cars counted entering the basement today using YOLO vehicle detection (counts cars even when no license plate is readable). The subtitle shows cars counted exiting the basement today."
+        />
+        <KpiCard
+          label="UNIQUE PLATES"
+          value={todayAnalytics?.unique_plates ?? '—'}
+          sub="Today's unique plates"
+          color="var(--purple)"
+          info="Number of distinct license plates detected today (IST). Lower than Vehicles Today when repeat vehicles (ambulances, taxis, staff cars) enter more than once in the same day."
+        />
       </div>
 
       {/* ── Live Camera Grid Card with Dynamic Add/Remove & Auto-Enlarge ── */}
