@@ -1849,6 +1849,14 @@ table.tbl {
 .alert-toast-card.sev-emergency { border-left-color: #0284c7; }
 .alert-toast-card.sev-high { border-left-color: #ea580c; }
 .alert-toast-card.sev-warning { border-left-color: #d97706; }
+.alert-toast-card.sev-vip {
+  border-left-color: #059669;
+  background: linear-gradient(180deg, #ecfdf5 0%, #ffffff 46%);
+}
+.alert-toast-card.sev-blocked {
+  border-left-color: #b91c1c;
+  background: linear-gradient(180deg, #fef2f2 0%, #ffffff 48%);
+}
 
 .alert-bell-menu {
   position: absolute;

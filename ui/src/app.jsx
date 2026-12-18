@@ -5233,7 +5233,15 @@ function playAlertChime(severity = 'high') {
     const ctx = _getAlertAudioCtx();
     if (!ctx) return;
     const now = ctx.currentTime;
-    const notes = severity === 'critical' ? [880, 1174.66] : severity === 'emergency' ? [784, 1046.5] : [659.25, 880];
+    const notes = severity === 'blocked'
+      ? [987.77, 1318.5, 987.77]
+      : severity === 'vip'
+        ? [523.25, 659.25, 783.99]
+        : severity === 'critical'
+          ? [880, 1174.66]
+          : severity === 'emergency'
+            ? [784, 1046.5]
+            : [659.25, 880];
     notes.forEach((freq, idx) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -5254,6 +5262,39 @@ function buildViolationDispatchPayload(a, rules) {
   const det = a.details || {};
   const plateLbl = a.plate || 'UNPLATED VEHICLE';
   const vTypeLbl = String(a.vehicle_type || 'car').toUpperCase();
+  if (a.alert_type === 'watchlist_blocked' || a.alert_type === 'watchlist_notify') {
+    const isBlk = a.alert_type === 'watchlist_blocked';
+    const person = String(det.person_name || '').trim();
+    const reason = String(det.reason || '').trim();
+    const scopeLbl = det.camera_scope === 'entry' ? 'Entry Gates Only' : 'All Cameras';
+    return {
+      endpoint: '/alerts/dispatch-email',
+      alert_id: a.id,
+      alert_type: a.alert_type,
+      modalTitle: isBlk ? 'Dispatch Blocked Vehicle Security Alert' : 'Dispatch VIP / Priority Arrival Notification',
+      modalSubtitle: isBlk
+        ? 'Send banned/flagged vehicle security alert via AWS SES (Port 31040) with vehicle photo & plate crop'
+        : 'Send VIP / priority arrival notification via AWS SES (Port 31040) with vehicle photo & plate crop',
+      photoLabel: isBlk ? '🚫 BLOCKED VEHICLE SNAPSHOT' : '⭐ VIP ARRIVAL SNAPSHOT',
+      metaTitle: isBlk ? '🚫 Blocked Vehicle Watchlist Details' : '⭐ VIP / Priority Watchlist Details',
+      defaultTo: det.email_to || rules?.alert_email_to || '',
+      subject: isBlk
+        ? `🚫 Medanta Security Alert — Blocked Vehicle ${plateLbl} Detected (${a.camera_name})`
+        : `⭐ Medanta VIP / Priority Arrival — ${plateLbl}${person ? ` (${person})` : ''} at ${a.camera_name}`,
+      photo_url: a.photo_url,
+      plate_url: a.plate_url,
+      metadata: {
+        'Category': isBlk ? 'Blocked / Banned Vehicle' : 'VIP / Priority Notify',
+        'License Plate': plateLbl,
+        'Person / Label': person || '—',
+        'Reason / Note': reason || '—',
+        'Camera': a.camera_name,
+        'Vehicle Type': vTypeLbl,
+        'Trigger Scope': scopeLbl,
+        'Detected (IST)': tsDate(a.triggered_at),
+      },
+    };
+  }
   if (a.alert_type === 'zone_violation') {
     const zName = det.zone_name || 'Reserved Zone';
     const allowedStr = (det.allowed_types || []).map(x => String(x).toUpperCase()).join(', ') || 'AUTHORIZED ONLY';
@@ -5501,7 +5542,7 @@ function AlertBellControl({ history, unreadCount, soundEnabled, onToggleSound, o
           if (next && onOpenMenu) onOpenMenu();
         }}
         className="btn sm"
-        title="Live Alert Notifications (Ambulance, Wrong Zone, Standing, Speed, Overcrowding)"
+        title="Live Alert Notifications (VIP Arrivals, Blocked Vehicles, Ambulance, Wrong Zone, Standing, Speed, Overcrowding)"
         style={{
           position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 5,
           padding: '6px 10px', fontSize: 12, fontWeight: 700,
@@ -5526,7 +5567,7 @@ function AlertBellControl({ history, unreadCount, soundEnabled, onToggleSound, o
           <div style={{ maxHeight: 320, overflowY: 'auto' }}>
             {history.length === 0 ? (
               <div style={{ padding: 18, textAlign: 'center', fontSize: 11, color: '#64748b' }}>
-                No new popup alerts yet in this session. Popups trigger live for Ambulance Arrivals, Wrong Vehicle Parked, Standing, Speeding &amp; Overcrowding.
+                No new popup alerts yet in this session. Popups trigger live for VIP Arrivals, Blocked Vehicles, Ambulance Arrivals, Wrong Vehicle Parked, Standing, Speeding &amp; Overcrowding.
               </div>
             ) : history.map(h => (
               <div
@@ -5610,6 +5651,794 @@ function LookbackDaysControl({
         </div>
       )}
     </>
+  );
+}
+
+/* ── Vehicle Watchlist Card (VIP Arrival Notify & Blocked / Banned Vehicles) ── */
+
+function VehicleWatchlistCard({
+  watchlistData,
+  eventsData,
+  rules,
+  activeTab,
+  setActiveTab,
+  historyTypeFilter = 'all',
+  setHistoryTypeFilter,
+  historyStatusFilter = 'all',
+  setHistoryStatusFilter,
+  historyDays = '7',
+  setHistoryDays,
+  historyPage = 1,
+  setHistoryPage,
+  historyPageSize = 15,
+  setHistoryPageSize,
+  historySearch = '',
+  onHistorySearchChange,
+  loading = false,
+  onSaveVehicle,
+  onToggleVehicle,
+  onDeleteVehicle,
+  onRefresh,
+  onOpenPhoto,
+  onOpenDispatchEmail,
+  onResolve,
+}) {
+  const [localTab, setLocalTab] = useState('notify');
+  const tab = activeTab || localTab;
+  const setTab = setActiveTab || setLocalTab;
+
+  const [listSearch, setListSearch] = useState('');
+  const [histSearchInput, setHistSearchInput] = useState(historySearch || '');
+  const [customHistDays, setCustomHistDays] = useState('14');
+  const [formOpen, setFormOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [formErr, setFormErr] = useState('');
+  const [form, setForm] = useState({
+    id: '',
+    list_type: 'notify',
+    plate: '',
+    person_name: '',
+    reason: '',
+    camera_scope: 'all',
+    email_to: '',
+    enabled: true,
+  });
+
+  useEffect(() => {
+    setHistSearchInput(historySearch || '');
+  }, [historySearch]);
+
+  const lastSentHistSearchRef = useRef(String(historySearch || '').trim());
+  useEffect(() => {
+    if (!onHistorySearchChange) return undefined;
+    const trimmed = histSearchInput.trim();
+    if (trimmed === lastSentHistSearchRef.current) return undefined;
+    const delay = trimmed ? 300 : 0;
+    const tid = setTimeout(() => {
+      lastSentHistSearchRef.current = trimmed;
+      onHistorySearchChange(trimmed);
+    }, delay);
+    return () => clearTimeout(tid);
+  }, [histSearchInput, onHistorySearchChange]);
+
+  const allItems = watchlistData?.items || [];
+  const notifyCount = watchlistData?.counts?.notify ?? allItems.filter(x => x.list_type === 'notify').length;
+  const blockedCount = watchlistData?.counts?.blocked ?? allItems.filter(x => x.list_type === 'blocked').length;
+
+  const filteredListItems = useMemo(() => {
+    const targetType = tab === 'blocked' ? 'blocked' : 'notify';
+    const base = allItems.filter(x => x.list_type === targetType);
+    const q = listSearch.trim().toUpperCase();
+    if (!q) return base;
+    const qConf = normConfusablePlate(q);
+    const qLow = q.toLowerCase();
+    return base.filter(x => {
+      const p = String(x.plate || '').toUpperCase();
+      const hitPlate = p.includes(q) || (qConf && normConfusablePlate(p).includes(qConf));
+      if (hitPlate) return true;
+      return (
+        String(x.person_name || '').toLowerCase().includes(qLow) ||
+        String(x.reason || '').toLowerCase().includes(qLow) ||
+        String(x.last_seen_camera || '').toLowerCase().includes(qLow)
+      );
+    });
+  }, [allItems, tab, listSearch]);
+
+  const openAddForm = (presetType) => {
+    const nextType = presetType === 'blocked' ? 'blocked' : 'notify';
+    setForm({
+      id: '',
+      list_type: nextType,
+      plate: '',
+      person_name: '',
+      reason: '',
+      camera_scope: nextType === 'notify' ? 'entry' : 'all',
+      email_to: '',
+      enabled: true,
+    });
+    setFormErr('');
+    setFormOpen(true);
+  };
+
+  const openEditForm = (item) => {
+    setForm({
+      id: item.id || '',
+      list_type: item.list_type === 'blocked' ? 'blocked' : 'notify',
+      plate: item.plate || '',
+      person_name: item.person_name || '',
+      reason: item.reason || '',
+      camera_scope: item.camera_scope === 'entry' ? 'entry' : 'all',
+      email_to: item.email_to || '',
+      enabled: Boolean(item.enabled),
+    });
+    setFormErr('');
+    setFormOpen(true);
+  };
+
+  const handleSubmitForm = async (e) => {
+    e.preventDefault();
+    const cleanPlate = String(form.plate || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (cleanPlate.length < 4 || cleanPlate.length > 14) {
+      setFormErr('Please enter a valid car plate number (4–14 letters/numbers, e.g. HR26CH4073).');
+      return;
+    }
+    setSaving(true);
+    setFormErr('');
+    try {
+      await onSaveVehicle({
+        ...form,
+        plate: cleanPlate,
+      });
+      setFormOpen(false);
+      setTab(form.list_type === 'blocked' ? 'blocked' : 'notify');
+    } catch (err) {
+      setFormErr(err?.message || 'Failed to save watchlist vehicle.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const events = eventsData?.events || [];
+  const evPag = eventsData?.pagination || { page: 1, limit: historyPageSize, total: events.length, total_pages: 1 };
+  const isBlockedForm = form.list_type === 'blocked';
+
+  return (
+    <div id="vehicle-watchlist-section" className="card" style={{ marginBottom: 18, padding: 18 }}>
+      {/* Header */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 14 }}>
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <h3 style={{ margin: 0, fontSize: 16, fontWeight: 800, color: '#0f172a' }}>
+              🛡️ Vehicle Watchlist — VIP Arrival Notify &amp; Blocked Vehicles
+            </h3>
+            <InfoTip
+              align="left"
+              title="VIP Notify & Blocked Vehicle Watchlist"
+              text="Register vehicle numbers under two lists: 1) VIP / Priority Notify (for IG Head, senior leadership, or priority guests) and 2) Blocked / Banned Vehicles (flagged for security or unusual activity). Whenever an active camera reads a matching plate (including OCR-confusable character matching), a live screen popup + distinct audio chime fires immediately, logs a 90-day snapshot record, and optionally dispatches an email alert (5-minute cooldown per camera)."
+            />
+            <span
+              onClick={() => setTab('notify')}
+              style={{
+                cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4,
+                padding: '3px 9px', borderRadius: 999, fontSize: 11, fontWeight: 800,
+                background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0',
+              }}
+            >
+              ⭐ {notifyCount} VIP / Notify
+            </span>
+            <span
+              onClick={() => setTab('blocked')}
+              style={{
+                cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4,
+                padding: '3px 9px', borderRadius: 999, fontSize: 11, fontWeight: 800,
+                background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca',
+              }}
+            >
+              🚫 {blockedCount} Blocked / Banned
+            </span>
+          </div>
+          <div style={{ fontSize: 12, color: '#64748b', marginTop: 3 }}>
+            Instant live popup + chime when a listed car plate arrives at Entry Gates or any campus camera
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() => openAddForm('notify')}
+            style={{ background: '#059669', color: '#fff', borderColor: '#047857', fontWeight: 700, fontSize: 12, padding: '6px 12px' }}
+          >
+            + Add VIP / Notify
+          </button>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() => openAddForm('blocked')}
+            style={{ background: '#dc2626', color: '#fff', borderColor: '#b91c1c', fontWeight: 700, fontSize: 12, padding: '6px 12px' }}
+          >
+            + Add Blocked Vehicle
+          </button>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={onRefresh}
+            disabled={loading}
+            style={{ fontSize: 12, fontWeight: 700, padding: '6px 11px' }}
+          >
+            {loading ? 'Refreshing…' : '↻ Refresh'}
+          </button>
+        </div>
+      </div>
+
+      {/* Add / Edit Drawer Form */}
+      {formOpen && (
+        <form
+          onSubmit={handleSubmitForm}
+          style={{
+            marginBottom: 16,
+            padding: 15,
+            borderRadius: 10,
+            background: isBlockedForm ? '#fffafa' : '#f6fef9',
+            border: `1.5px solid ${isBlockedForm ? '#fca5a5' : '#6ee7b7'}`,
+            display: 'grid',
+            gap: 12,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ fontSize: 13, fontWeight: 800, color: '#0f172a' }}>
+              {form.id ? '✏️ Edit Watchlist Vehicle' : (isBlockedForm ? '🚫 Register Blocked / Banned Vehicle' : '⭐ Register VIP / Important Person Vehicle')}
+            </div>
+            <div style={{ display: 'inline-flex', gap: 6 }}>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setForm(f => ({ ...f, list_type: 'notify' }))}
+                style={{
+                  fontSize: 11, fontWeight: 800, padding: '5px 11px',
+                  background: !isBlockedForm ? '#059669' : '#fff',
+                  color: !isBlockedForm ? '#fff' : '#047857',
+                  borderColor: '#6ee7b7',
+                }}
+              >
+                ⭐ 1. VIP / Priority Notify
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setForm(f => ({ ...f, list_type: 'blocked' }))}
+                style={{
+                  fontSize: 11, fontWeight: 800, padding: '5px 11px',
+                  background: isBlockedForm ? '#dc2626' : '#fff',
+                  color: isBlockedForm ? '#fff' : '#b91c1c',
+                  borderColor: '#fca5a5',
+                }}
+              >
+                🚫 2. Blocked / Banned Vehicle
+              </button>
+            </div>
+          </div>
+
+          {formErr && (
+            <div style={{ padding: '8px 11px', borderRadius: 7, background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', fontSize: 12, fontWeight: 700 }}>
+              ⚠️ {formErr}
+            </div>
+          )}
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 10 }}>
+            <div>
+              <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: '#334155', marginBottom: 4 }}>
+                Car Plate Number *
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="e.g. HR26CH4073"
+                value={form.plate}
+                onChange={e => setForm(f => ({ ...f, plate: e.target.value.toUpperCase() }))}
+                style={{
+                  width: '100%', padding: '7px 10px', borderRadius: 7,
+                  border: '1px solid #cbd5e1', fontSize: 13, fontWeight: 800, letterSpacing: '0.6px',
+                  textTransform: 'uppercase', background: '#fff',
+                }}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: '#334155', marginBottom: 4 }}>
+                {isBlockedForm ? 'Owner / Driver / Label' : 'VIP Name / Designation'}
+              </label>
+              <input
+                type="text"
+                placeholder={isBlockedForm ? 'e.g. Unauthorized Cab / Repeat Offender' : 'e.g. IG Head / Chairman / Senior Guest'}
+                value={form.person_name}
+                onChange={e => setForm(f => ({ ...f, person_name: e.target.value }))}
+                style={{ width: '100%', padding: '7px 10px', borderRadius: 7, border: '1px solid #cbd5e1', fontSize: 12, background: '#fff' }}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: '#334155', marginBottom: 4 }}>
+                {isBlockedForm ? 'Ban / Block Reason' : 'Arrival Note / Protocol Instruction'}
+              </label>
+              <input
+                type="text"
+                placeholder={isBlockedForm ? 'e.g. Misbehavior at Gate 2 — Deny Entry' : 'e.g. Notify reception & escort to VIP porch'}
+                value={form.reason}
+                onChange={e => setForm(f => ({ ...f, reason: e.target.value }))}
+                style={{ width: '100%', padding: '7px 10px', borderRadius: 7, border: '1px solid #cbd5e1', fontSize: 12, background: '#fff' }}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: '#334155', marginBottom: 4 }}>
+                Popup Trigger Cameras
+              </label>
+              <select
+                value={form.camera_scope}
+                onChange={e => setForm(f => ({ ...f, camera_scope: e.target.value }))}
+                style={{ width: '100%', padding: '7px 10px', borderRadius: 7, border: '1px solid #cbd5e1', fontSize: 12, fontWeight: 700, background: '#fff' }}
+              >
+                <option value="all">📹 All Cameras (Entry, Basement, Porch, Exit)</option>
+                <option value="entry">🚪 Entry Gates Only</option>
+              </select>
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: '#334155', marginBottom: 4 }}>
+                Auto-Email Recipients (comma-separated, optional)
+              </label>
+              <input
+                type="text"
+                placeholder="e.g. security@medanta.org, admin@medanta.org"
+                value={form.email_to}
+                onChange={e => setForm(f => ({ ...f, email_to: e.target.value }))}
+                style={{ width: '100%', padding: '7px 10px', borderRadius: 7, border: '1px solid #cbd5e1', fontSize: 12, background: '#fff' }}
+              />
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 700, color: '#334155', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={Boolean(form.enabled)}
+                onChange={e => setForm(f => ({ ...f, enabled: e.target.checked }))}
+              />
+              Popup Alert Active Immediately
+            </label>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => { setFormOpen(false); setFormErr(''); }}
+                disabled={saving}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn sm"
+                disabled={saving}
+                style={{
+                  background: isBlockedForm ? '#dc2626' : '#059669',
+                  color: '#fff',
+                  borderColor: isBlockedForm ? '#b91c1c' : '#047857',
+                  fontWeight: 800,
+                  padding: '6px 15px',
+                }}
+              >
+                {saving ? 'Saving…' : (form.id ? '✓ Update Vehicle' : (isBlockedForm ? '🚫 Add to Blocked List' : '⭐ Add to VIP Notify List'))}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {/* Tabs */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10, borderBottom: '1px solid #e2e8f0', paddingBottom: 10, marginBottom: 12 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() => setTab('notify')}
+            style={{
+              fontWeight: 800, fontSize: 12, padding: '6px 12px',
+              background: tab === 'notify' ? '#059669' : '#f8fafc',
+              color: tab === 'notify' ? '#fff' : '#334155',
+              borderColor: tab === 'notify' ? '#047857' : '#cbd5e1',
+            }}
+          >
+            ⭐ VIP / Important Person Notify ({notifyCount})
+          </button>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() => setTab('blocked')}
+            style={{
+              fontWeight: 800, fontSize: 12, padding: '6px 12px',
+              background: tab === 'blocked' ? '#dc2626' : '#f8fafc',
+              color: tab === 'blocked' ? '#fff' : '#334155',
+              borderColor: tab === 'blocked' ? '#b91c1c' : '#cbd5e1',
+            }}
+          >
+            🚫 Blocked / Banned Vehicles ({blockedCount})
+          </button>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() => setTab('history')}
+            style={{
+              fontWeight: 800, fontSize: 12, padding: '6px 12px',
+              background: tab === 'history' ? '#0f172a' : '#f8fafc',
+              color: tab === 'history' ? '#fff' : '#334155',
+              borderColor: tab === 'history' ? '#0f172a' : '#cbd5e1',
+            }}
+          >
+            📋 Detection History — Kept 90 Days ({evPag.total ?? 0})
+          </button>
+        </div>
+
+        {(tab === 'notify' || tab === 'blocked') ? (
+          <input
+            type="text"
+            placeholder={`🔍 Search ${tab === 'blocked' ? 'blocked' : 'VIP'} plate, person, or reason...`}
+            value={listSearch}
+            onChange={e => setListSearch(e.target.value)}
+            style={{ padding: '5px 10px', border: '1px solid #cbd5e1', borderRadius: 7, fontSize: 12, minWidth: 230 }}
+          />
+        ) : (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <select
+              value={historyTypeFilter}
+              onChange={e => setHistoryTypeFilter && setHistoryTypeFilter(e.target.value)}
+              style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}
+            >
+              <option value="all">All Categories</option>
+              <option value="notify">⭐ VIP / Notify Only</option>
+              <option value="blocked">🚫 Blocked / Banned Only</option>
+            </select>
+            <select
+              value={historyStatusFilter}
+              onChange={e => setHistoryStatusFilter && setHistoryStatusFilter(e.target.value)}
+              style={{ padding: '4px 8px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}
+            >
+              <option value="all">All Statuses</option>
+              <option value="active">Active (Unacknowledged)</option>
+              <option value="resolved">Acknowledged</option>
+            </select>
+            <LookbackDaysControl
+              value={historyDays}
+              onChange={v => setHistoryDays && setHistoryDays(v)}
+              customInput={customHistDays}
+              setCustomInput={setCustomHistDays}
+              onApplyCustom={n => setHistoryDays && setHistoryDays(String(n))}
+              presets={[1, 3, 7, 14, 30, 90]}
+              maxDays={90}
+            />
+            <input
+              type="text"
+              placeholder="🔍 Plate or camera..."
+              value={histSearchInput}
+              onChange={e => setHistSearchInput(e.target.value)}
+              style={{ padding: '4px 9px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, width: 155 }}
+            />
+            <select
+              value={historyPageSize}
+              onChange={e => setHistoryPageSize && setHistoryPageSize(Number(e.target.value))}
+              style={{ padding: '4px 7px', border: '1px solid #dfe6f0', borderRadius: 6, fontSize: 11, fontWeight: 700 }}
+            >
+              <option value={10}>10 / page</option>
+              <option value={15}>15 / page</option>
+              <option value={25}>25 / page</option>
+              <option value={50}>50 / page</option>
+            </select>
+          </div>
+        )}
+      </div>
+
+      {/* Registered VIP / Blocked Table */}
+      {(tab === 'notify' || tab === 'blocked') && (
+        filteredListItems.length === 0 ? (
+          <div style={{ padding: '28px 16px', textAlign: 'center', background: '#f8fafc', borderRadius: 10, border: '1px dashed #cbd5e1' }}>
+            <div style={{ fontSize: 14, fontWeight: 800, color: '#334155', marginBottom: 4 }}>
+              {tab === 'blocked' ? '🚫 No Blocked / Banned Vehicles Registered Yet' : '⭐ No VIP / Priority Notify Vehicles Registered Yet'}
+            </div>
+            <div style={{ fontSize: 12, color: '#64748b', marginBottom: 12 }}>
+              {tab === 'blocked'
+                ? 'Add banned or flagged car plate numbers to trigger an instant security alert popup whenever they appear on camera.'
+                : 'Add IG Head, senior leadership, or VIP car numbers to get an instant arrival popup whenever their vehicle arrives.'}
+            </div>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => openAddForm(tab)}
+              style={{
+                background: tab === 'blocked' ? '#dc2626' : '#059669',
+                color: '#fff',
+                borderColor: tab === 'blocked' ? '#b91c1c' : '#047857',
+                fontWeight: 700,
+              }}
+            >
+              {tab === 'blocked' ? '+ Add First Blocked Vehicle' : '+ Add First VIP / Notify Vehicle'}
+            </button>
+          </div>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table className="tbl" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+              <thead>
+                <tr style={{ textAlign: 'left', color: '#64748b', fontSize: 10, borderBottom: '1px solid #e2e8f0' }}>
+                  <th style={{ padding: '8px 10px' }}>PLATE NUMBER</th>
+                  <th style={{ padding: '8px 10px' }}>{tab === 'blocked' ? 'PERSON / LABEL' : 'VIP / DESIGNATION'}</th>
+                  <th style={{ padding: '8px 10px' }}>{tab === 'blocked' ? 'BAN / BLOCK REASON' : 'ARRIVAL NOTE'}</th>
+                  <th style={{ padding: '8px 10px' }}>TRIGGER SCOPE</th>
+                  <th style={{ padding: '8px 10px' }}>AUTO-EMAIL</th>
+                  <th style={{ padding: '8px 10px' }}>SIGHTINGS &amp; LAST SEEN</th>
+                  <th style={{ padding: '8px 10px' }}>ALERT</th>
+                  <th style={{ padding: '8px 10px', textAlign: 'right' }}>ACTIONS</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredListItems.map(item => {
+                  const isBlk = item.list_type === 'blocked';
+                  return (
+                    <tr key={item.id} style={{ borderBottom: '1px solid #f1f5f9', opacity: item.enabled ? 1 : 0.58 }}>
+                      <td style={{ padding: '10px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                          <span className="plate" style={{ fontSize: 12, padding: '3px 9px' }}>{item.plate}</span>
+                          <span
+                            className="badge"
+                            style={{
+                              fontSize: 9, fontWeight: 800,
+                              background: isBlk ? '#fef2f2' : '#ecfdf5',
+                              color: isBlk ? '#b91c1c' : '#047857',
+                              border: `1px solid ${isBlk ? '#fecaca' : '#a7f3d0'}`,
+                            }}
+                          >
+                            {isBlk ? '🚫 BLOCKED' : '⭐ VIP'}
+                          </span>
+                        </div>
+                      </td>
+                      <td style={{ padding: '10px', fontWeight: 700, color: '#0f172a' }}>
+                        {item.person_name || <span style={{ color: '#94a3b8', fontWeight: 500 }}>—</span>}
+                      </td>
+                      <td style={{ padding: '10px', color: '#475569', maxWidth: 260 }}>
+                        {item.reason || <span style={{ color: '#94a3b8' }}>—</span>}
+                      </td>
+                      <td style={{ padding: '10px' }}>
+                        <span
+                          className="badge"
+                          style={{
+                            fontSize: 10, fontWeight: 700,
+                            background: item.camera_scope === 'entry' ? '#eff6ff' : '#f1f5f9',
+                            color: item.camera_scope === 'entry' ? '#1d4ed8' : '#334155',
+                            border: `1px solid ${item.camera_scope === 'entry' ? '#bfdbfe' : '#cbd5e1'}`,
+                          }}
+                        >
+                          {item.camera_scope === 'entry' ? '🚪 Entry Gates Only' : '📹 All Cameras'}
+                        </span>
+                      </td>
+                      <td style={{ padding: '10px', fontSize: 11, color: '#475569', maxWidth: 180 }}>
+                        {item.email_to ? (
+                          <span title={item.email_to} style={{ color: '#0369a1', fontWeight: 700 }}>
+                            📧 {item.email_to.split(',')[0]}{item.email_to.split(',').length > 1 ? ` +${item.email_to.split(',').length - 1}` : ''}
+                          </span>
+                        ) : (
+                          <span style={{ color: '#94a3b8' }}>Popup Only</span>
+                        )}
+                      </td>
+                      <td style={{ padding: '10px', fontSize: 11 }}>
+                        {item.hits_count > 0 ? (
+                          <div>
+                            <div style={{ fontWeight: 800, color: '#0f172a' }}>
+                              {item.hits_count} detection{item.hits_count === 1 ? '' : 's'}
+                            </div>
+                            <div style={{ color: '#64748b', fontSize: 10 }}>
+                              {item.last_seen_camera ? `${item.last_seen_camera} • ` : ''}{item.last_seen_at ? tsDate(item.last_seen_at) : ''}
+                            </div>
+                          </div>
+                        ) : (
+                          <span style={{ color: '#94a3b8' }}>Waiting for sighting</span>
+                        )}
+                      </td>
+                      <td style={{ padding: '10px' }}>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => onToggleVehicle && onToggleVehicle(item.id, !item.enabled)}
+                          style={{
+                            fontSize: 10, fontWeight: 800, padding: '3px 9px',
+                            background: item.enabled ? '#dcfce7' : '#f1f5f9',
+                            color: item.enabled ? '#15803d' : '#64748b',
+                            borderColor: item.enabled ? '#86efac' : '#cbd5e1',
+                          }}
+                        >
+                          {item.enabled ? '● ON' : '○ OFF'}
+                        </button>
+                      </td>
+                      <td style={{ padding: '10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => openEditForm(item)}
+                          style={{ fontSize: 11, padding: '4px 8px', marginRight: 6 }}
+                        >
+                          ✏️ Edit
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => {
+                            if (window.confirm(`Remove ${item.plate} from ${isBlk ? 'Blocked Vehicles' : 'VIP Notify'} watchlist?`)) {
+                              onDeleteVehicle && onDeleteVehicle(item.id);
+                            }
+                          }}
+                          style={{ fontSize: 11, padding: '4px 8px', color: '#b91c1c', borderColor: '#fecaca', background: '#fff5f5' }}
+                        >
+                          🗑️ Remove
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )
+      )}
+
+      {/* 90-Day Watchlist Detection History Tab */}
+      {tab === 'history' && (
+        <>
+          {events.length === 0 ? (
+            <div style={{ padding: '26px 16px', textAlign: 'center', background: '#f8fafc', borderRadius: 10, border: '1px dashed #cbd5e1', color: '#64748b', fontSize: 12 }}>
+              No VIP or Blocked vehicle detections recorded in the selected lookback window.
+            </div>
+          ) : (
+            <div style={{ overflowX: 'auto' }}>
+              <table className="tbl" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                <thead>
+                  <tr style={{ textAlign: 'left', color: '#64748b', fontSize: 10, borderBottom: '1px solid #e2e8f0' }}>
+                    <th style={{ padding: '8px 10px' }}>SNAPSHOT</th>
+                    <th style={{ padding: '8px 10px' }}>CATEGORY</th>
+                    <th style={{ padding: '8px 10px' }}>PLATE</th>
+                    <th style={{ padding: '8px 10px' }}>PERSON &amp; REASON / NOTE</th>
+                    <th style={{ padding: '8px 10px' }}>CAMERA</th>
+                    <th style={{ padding: '8px 10px' }}>DETECTED (IST)</th>
+                    <th style={{ padding: '8px 10px' }}>STATUS</th>
+                    <th style={{ padding: '8px 10px', textAlign: 'right' }}>ACTIONS</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {events.map(a => {
+                    const det = a.details || {};
+                    const isBlk = a.alert_type === 'watchlist_blocked';
+                    const isResolved = a.status !== 'active';
+                    return (
+                      <tr key={a.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                        <td style={{ padding: '8px 10px' }}>
+                          {a.photo_url ? (
+                            <img
+                              src={`${API}${a.photo_url}`}
+                              alt={a.plate || 'Watchlist hit'}
+                              onClick={() => onOpenPhoto && onOpenPhoto({
+                                id: a.id,
+                                source: 'alert',
+                                stream: a.stream,
+                                plate: a.plate || 'UNPLATED',
+                                ts: a.triggered_at,
+                                photo_url: a.photo_url,
+                                plate_url: a.plate_url,
+                                vehicle_type: a.vehicle_type,
+                              })}
+                              style={{
+                                width: 62, height: 44, objectFit: 'cover', borderRadius: 6,
+                                border: '1px solid #cbd5e1', cursor: 'pointer',
+                              }}
+                            />
+                          ) : (
+                            <span style={{ color: '#94a3b8', fontSize: 11 }}>No photo</span>
+                          )}
+                        </td>
+                        <td style={{ padding: '8px 10px' }}>
+                          <span
+                            className="badge"
+                            style={{
+                              fontSize: 9, fontWeight: 800,
+                              background: isBlk ? '#fef2f2' : '#ecfdf5',
+                              color: isBlk ? '#b91c1c' : '#047857',
+                              border: `1px solid ${isBlk ? '#fca5a5' : '#6ee7b7'}`,
+                            }}
+                          >
+                            {isBlk ? '🚫 BLOCKED' : '⭐ VIP NOTIFY'}
+                          </span>
+                        </td>
+                        <td style={{ padding: '8px 10px' }}>
+                          <span className="plate" style={{ fontSize: 11, padding: '2px 8px' }}>{a.plate || '—'}</span>
+                        </td>
+                        <td style={{ padding: '8px 10px', maxWidth: 270 }}>
+                          <div style={{ fontWeight: 700, color: '#0f172a' }}>{det.person_name || '—'}</div>
+                          {det.reason && <div style={{ fontSize: 11, color: '#64748b' }}>{det.reason}</div>}
+                        </td>
+                        <td style={{ padding: '8px 10px', fontWeight: 700, color: '#334155' }}>
+                          {a.camera_name || a.stream}
+                        </td>
+                        <td style={{ padding: '8px 10px', color: '#475569', whiteSpace: 'nowrap' }}>
+                          {tsDate(a.triggered_at)}
+                        </td>
+                        <td style={{ padding: '8px 10px' }}>
+                          <span
+                            className="badge"
+                            style={{
+                              fontSize: 9, fontWeight: 800,
+                              background: isResolved ? '#f1f5f9' : (isBlk ? '#fee2e2' : '#dcfce7'),
+                              color: isResolved ? '#64748b' : (isBlk ? '#b91c1c' : '#15803d'),
+                            }}
+                          >
+                            {isResolved ? '✓ ACKNOWLEDGED' : '● NEW ALERT'}
+                          </span>
+                        </td>
+                        <td style={{ padding: '8px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => onOpenDispatchEmail && onOpenDispatchEmail(buildViolationDispatchPayload(a, rules))}
+                            style={{ fontSize: 10, padding: '4px 8px', marginRight: 6, background: '#e0f2fe', color: '#0369a1', borderColor: '#7dd3fc', fontWeight: 700 }}
+                          >
+                            📧 Email
+                          </button>
+                          {!isResolved && (
+                            <button
+                              type="button"
+                              className="btn sm"
+                              onClick={() => onResolve && onResolve({ id: a.id, alert_type: a.alert_type, status: 'resolved' })}
+                              style={{ fontSize: 10, padding: '4px 8px', fontWeight: 700 }}
+                            >
+                              ✓ Acknowledge
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Pagination Footer */}
+          {evPag.total > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginTop: 12, paddingTop: 10, borderTop: '1px solid #f1f5f9', fontSize: 11, color: '#64748b' }}>
+              <span>
+                Showing <b>{Math.min(evPag.total, (evPag.page - 1) * evPag.limit + 1)}–{Math.min(evPag.total, evPag.page * evPag.limit)}</b> of <b>{evPag.total}</b> watchlist detections
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={historyPage <= 1}
+                  onClick={() => setHistoryPage && setHistoryPage(p => Math.max(1, p - 1))}
+                >
+                  ← Prev
+                </button>
+                <span style={{ fontWeight: 700, color: '#334155' }}>
+                  Page {evPag.page} of {evPag.total_pages || 1}
+                </span>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={historyPage >= (evPag.total_pages || 1)}
+                  onClick={() => setHistoryPage && setHistoryPage(p => p + 1)}
+                >
+                  Next →
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </div>
   );
 }
 
@@ -6892,6 +7721,26 @@ function App() {
   const [zoneLoading, setZoneLoading] = useState(false);
   const [speedLoading, setSpeedLoading] = useState(false);
 
+  const [watchlistData, setWatchlistData] = useState(null);
+  const [wlTab, setWlTab] = useState('notify');
+  const [wlEventsData, setWlEventsData] = useState(null);
+  const [wlLiveData, setWlLiveData] = useState(null);
+  const [wlHistType, setWlHistType] = useState('all');
+  const [wlHistStatus, setWlHistStatus] = useState('all');
+  const [wlHistDays, setWlHistDays] = useState('7');
+  const prevWlHistDaysRef = useRef('7');
+  const [wlHistPage, setWlHistPage] = useState(1);
+  const [wlHistPageSize, setWlHistPageSize] = useState(15);
+  const [wlHistSearch, setWlHistSearch] = useState('');
+  const [wlLoading, setWlLoading] = useState(false);
+  const [wlEventsLoading, setWlEventsLoading] = useState(false);
+
+  const handleSetWlHistType = useCallback((v) => { setWlHistPage(1); setWlHistType(v); }, []);
+  const handleSetWlHistStatus = useCallback((v) => { setWlHistPage(1); setWlHistStatus(v); }, []);
+  const handleSetWlHistDays = useCallback((v) => { if (v !== 'custom') setWlHistPage(1); setWlHistDays(v); }, []);
+  const handleSetWlHistPageSize = useCallback((sz) => { setWlHistPage(1); setWlHistPageSize(sz); }, []);
+  const handleSetWlHistSearch = useCallback((q) => { setWlHistPage(1); setWlHistSearch(q); }, []);
+
   const handleSetZoneDays = useCallback((v) => { if (v !== 'custom') setZonePage(1); setZoneDays(v); }, []);
   const handleSetZoneStatus = useCallback((v) => { setZonePage(1); setZoneStatus(v); }, []);
   const handleSetZoneSearch = useCallback((q) => { setZonePage(1); setZoneSearch(q); }, []);
@@ -6924,10 +7773,13 @@ function App() {
   const alReqRef = useRef(0);
   const zoneReqRef = useRef(0);
   const speedReqRef = useRef(0);
+  const wlReqRef = useRef(0);
+  const wlEvReqRef = useRef(0);
+  const wlLiveReqRef = useRef(0);
   const pollInFlightRef = useRef(false);
   const pollTickRef = useRef(0);
   const seenPopupKeysRef = useRef(new Set());
-  const baselineReadyRef = useRef({ amb: false, alerts: false, longStay: false, crowd: false, mode: null });
+  const baselineReadyRef = useRef({ amb: false, alerts: false, longStay: false, crowd: false, watchlist: false, mode: null });
 
   const devices = state?.devices || [];
   const rules = state?.rules;
@@ -7180,6 +8032,88 @@ function App() {
     if (maxPs && speedPage > maxPs) setSpeedPage(Math.max(1, maxPs));
   }, [speedData, speedPage]);
 
+  const fetchWatchlist = useCallback(async (showLoader = false) => {
+    const reqId = ++wlReqRef.current;
+    if (showLoader) setWlLoading(true);
+    try {
+      const res = await api('/watchlist', null, 12000).catch(() => null);
+      if (reqId === wlReqRef.current && res) setWatchlistData(res);
+      return res;
+    } finally {
+      if (reqId === wlReqRef.current) setWlLoading(false);
+    }
+  }, []);
+
+  const fetchWatchlistLive = useCallback(async () => {
+    const reqId = ++wlLiveReqRef.current;
+    try {
+      const res = await api('/watchlist/events?days=1&limit=30', null, 12000).catch(() => null);
+      if (reqId === wlLiveReqRef.current && res) setWlLiveData(res);
+      return res;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const fetchWatchlistHistory = useCallback(async (showLoader = false) => {
+    if (wlHistDays !== 'custom') prevWlHistDaysRef.current = wlHistDays || '7';
+    const activeDays = wlHistDays === 'custom' ? (prevWlHistDaysRef.current || '7') : (wlHistDays || '7');
+    const reqId = ++wlEvReqRef.current;
+    if (showLoader) setWlEventsLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        list_type: String(wlHistType || 'all'),
+        status: String(wlHistStatus || 'all'),
+        days: String(activeDays),
+        page: String(wlHistPage || 1),
+        limit: String(wlHistPageSize || 15),
+      });
+      if (wlHistSearch && wlHistSearch.trim()) qs.set('q', wlHistSearch.trim());
+      const res = await api('/watchlist/events?' + qs.toString(), null, 15000).catch(() => null);
+      if (reqId === wlEvReqRef.current && res) setWlEventsData(res);
+      return res;
+    } finally {
+      if (reqId === wlEvReqRef.current) setWlEventsLoading(false);
+    }
+  }, [wlHistType, wlHistStatus, wlHistDays, wlHistPage, wlHistPageSize, wlHistSearch]);
+
+  useEffect(() => {
+    fetchWatchlistHistory(true);
+  }, [wlTab, wlHistType, wlHistStatus, wlHistDays, wlHistPage, wlHistPageSize, wlHistSearch, fetchWatchlistHistory]);
+
+  useEffect(() => {
+    const maxPw = wlEventsData?.pagination?.total_pages;
+    if (maxPw && wlHistPage > maxPw) setWlHistPage(Math.max(1, maxPw));
+  }, [wlEventsData, wlHistPage]);
+
+  const handleSaveWatchlistVehicle = useCallback(async (payload) => {
+    const res = await api('/watchlist', payload);
+    if (res?.items) {
+      setWatchlistData({ items: res.items, counts: res.counts });
+    } else {
+      fetchWatchlist(false);
+    }
+    return res;
+  }, [fetchWatchlist]);
+
+  const handleToggleWatchlistVehicle = useCallback(async (id, enabled) => {
+    const res = await api('/watchlist/toggle', { id, enabled });
+    if (res?.items) {
+      setWatchlistData({ items: res.items, counts: res.counts });
+    } else {
+      fetchWatchlist(false);
+    }
+  }, [fetchWatchlist]);
+
+  const handleDeleteWatchlistVehicle = useCallback(async (id) => {
+    const res = await api('/watchlist/delete', { id });
+    if (res?.items) {
+      setWatchlistData({ items: res.items, counts: res.counts });
+    } else {
+      fetchWatchlist(false);
+    }
+  }, [fetchWatchlist]);
+
   const fetchCompliance = useCallback(async (showLoader = false, includeAlerts = true) => {
     const reqId = ++compReqRef.current;
     if (showLoader) setCompLoading(true);
@@ -7236,6 +8170,20 @@ function App() {
             ...prev,
             alerts: (prev.alerts || []).filter(a => a.id !== payload.id),
           } : prev);
+        } else if ((payload?.alert_type === 'watchlist_notify' || payload?.alert_type === 'watchlist_blocked') && payload?.id) {
+          const nextSt = payload.status === 'resolved' ? 'resolved' : 'cleared';
+          setWlLiveData(prev => prev ? {
+            ...prev,
+            events: (prev.events || []).map(a => a.id === payload.id ? { ...a, status: nextSt } : a),
+          } : prev);
+          setWlEventsData(prev => prev ? {
+            ...prev,
+            events: (prev.events || []).map(a => a.id === payload.id ? { ...a, status: nextSt } : a),
+          } : prev);
+          await api('/alerts/resolve', payload);
+          fetchWatchlistLive();
+          if (wlTab === 'history') fetchWatchlistHistory(false);
+          return;
         } else if ((payload?.alert_type === 'zone_violation' || payload?.alert_type === 'overspeed') && payload?.id) {
           const nextSt = payload.status === 'resolved' ? 'resolved' : 'cleared';
           setAlertsData(prev => prev ? {
@@ -7304,7 +8252,9 @@ function App() {
         });
 
       const tasks = [statePromise, fetchTodayKpis(), fetchOvercrowding(showLoaders)];
-      if (!isBgTick || (tick % 2 === 0)) tasks.push(fetchAlerts());
+      if (!isBgTick || (tick % 2 === 0)) tasks.push(fetchAlerts(), fetchWatchlistLive());
+      if (!isBgTick || (tick % 4 === 0)) tasks.push(fetchWatchlist(showLoaders));
+      if ((!isBgTick || (tick % 2 === 1)) && wlTab === 'history') tasks.push(fetchWatchlistHistory(showLoaders));
       if (!isBgTick || (!isJtVeryHeavy && !isJtMedHeavy && (tick % 2 === 0)) || (isJtMedHeavy && (tick % 4 === 0)) || (isJtVeryHeavy && (tick % 8 === 0))) {
         tasks.push(fetchAnalytics(showLoaders), fetchJourneys(showLoaders));
       }
@@ -7329,7 +8279,7 @@ function App() {
     } finally {
       if (isBgTick) pollInFlightRef.current = false;
     }
-  }, [fetchAlerts, fetchTodayKpis, fetchOvercrowding, fetchAnalytics, fetchJourneys, fetchVehicleCounts, fetchAmbulances, fetchCompliance, fetchAlertPage, complianceTab, timeFilter, vcRange, ambHours]);
+  }, [fetchAlerts, fetchWatchlist, fetchWatchlistLive, fetchWatchlistHistory, wlTab, fetchTodayKpis, fetchOvercrowding, fetchAnalytics, fetchJourneys, fetchVehicleCounts, fetchAmbulances, fetchCompliance, fetchAlertPage, complianceTab, timeFilter, vcRange, ambHours]);
 
   const loadState = useCallback(() => pollAll(false, true), [pollAll]);
 
@@ -7370,13 +8320,18 @@ function App() {
       document.getElementById('ambulance-registry-section')?.scrollIntoView({ behavior: 'smooth' });
       return;
     }
+    if (p.section === 'watchlist') {
+      setWlTab('history');
+      document.getElementById('vehicle-watchlist-section')?.scrollIntoView({ behavior: 'smooth' });
+      return;
+    }
     if (p.tabTarget) setComplianceTab(p.tabTarget);
     document.getElementById('compliance-alerts-section')?.scrollIntoView({ behavior: 'smooth' });
   }, []);
 
   useEffect(() => {
     if (feedSource && baselineReadyRef.current.mode && baselineReadyRef.current.mode !== feedSource) {
-      baselineReadyRef.current = { amb: false, alerts: false, longStay: false, crowd: false, mode: feedSource };
+      baselineReadyRef.current = { amb: false, alerts: false, longStay: false, crowd: false, watchlist: false, mode: feedSource };
       seenPopupKeysRef.current.clear();
     } else if (feedSource && !baselineReadyRef.current.mode) {
       baselineReadyRef.current.mode = feedSource;
@@ -7530,6 +8485,74 @@ function App() {
       });
     });
   }, [alertsData, rules, enqueuePopup]);
+
+  useEffect(() => {
+    const rows = wlLiveData?.events;
+    if (!Array.isArray(rows)) return;
+    const activeWlKeys = new Set(
+      rows
+        .filter(a => a.status === 'active')
+        .map(a => `wl:${a.id}`)
+    );
+    setPopups(prev => prev.filter(p => !String(p.key).startsWith('wl:') || activeWlKeys.has(p.key)));
+    if (!baselineReadyRef.current.watchlist) {
+      const freshCutoff = Date.now() - 2 * 60000;
+      rows.forEach(a => {
+        const trigTs = Number(a.triggered_at || a.started_at || 0);
+        if (a.status !== 'active' || !trigTs || trigTs < freshCutoff) {
+          seenPopupKeysRef.current.add(`wl:${a.id}`);
+        }
+      });
+      baselineReadyRef.current.watchlist = true;
+    }
+    let hasFreshHit = false;
+    const cutoff = Date.now() - 20 * 60000;
+    rows.forEach(a => {
+      if (a.status !== 'active') return;
+      const trigTs = Number(a.triggered_at || a.started_at || 0);
+      if (trigTs && trigTs < cutoff) return;
+      const popupKey = `wl:${a.id}`;
+      if (!seenPopupKeysRef.current.has(popupKey)) hasFreshHit = true;
+      const det = a.details || {};
+      const isBlk = a.alert_type === 'watchlist_blocked';
+      const person = String(det.person_name || '').trim();
+      const reason = String(det.reason || '').trim();
+      enqueuePopup({
+        key: popupKey,
+        severity: isBlk ? 'blocked' : 'vip',
+        badgeText: isBlk ? '🚫 BLOCKED / BANNED VEHICLE' : '⭐ VIP / PRIORITY ARRIVAL',
+        badgeBg: isBlk ? '#fef2f2' : '#ecfdf5',
+        badgeColor: isBlk ? '#b91c1c' : '#047857',
+        badgeBorder: isBlk ? '#fca5a5' : '#6ee7b7',
+        title: isBlk
+          ? `${a.plate || 'Vehicle'}${person ? ` — ${person}` : ' — Blocked Vehicle'}`
+          : `${a.plate || 'Vehicle'}${person ? ` — ${person}` : ' — Priority Notify'}`,
+        message: `${reason ? `${reason} • ` : ''}${isBlk ? 'Detected at' : 'Arrived at'} ${a.camera_name || a.stream}`,
+        plate: a.plate || '',
+        ts: trigTs || Date.now(),
+        section: 'watchlist',
+        photo_url: a.photo_url || null,
+        emailPayload: buildViolationDispatchPayload(a, rules),
+        resolvePayload: { id: a.id, alert_type: a.alert_type, status: 'resolved' },
+        resolveLabel: 'Acknowledge',
+        sightingModal: a.photo_url ? {
+          id: a.id,
+          source: 'alert',
+          stream: a.stream,
+          plate: a.plate || 'UNPLATED',
+          ts: a.triggered_at,
+          photo_url: a.photo_url,
+          plate_url: a.plate_url,
+          vehicle_type: a.vehicle_type,
+        } : null,
+        expiresAt: Date.now() + (isBlk ? 35000 : 30000),
+      });
+    });
+    if (hasFreshHit) {
+      fetchWatchlist(false);
+      if (wlTab === 'history') fetchWatchlistHistory(false);
+    }
+  }, [wlLiveData, rules, enqueuePopup, fetchWatchlist, fetchWatchlistHistory, wlTab]);
 
 
   useEffect(() => {
@@ -8334,6 +9357,39 @@ function App() {
           />
         </div>
       </div>
+
+      {/* ── Vehicle Watchlist: VIP Arrival Notify & Blocked Vehicles ── */}
+      <VehicleWatchlistCard
+        watchlistData={watchlistData}
+        eventsData={wlEventsData}
+        rules={rules}
+        activeTab={wlTab}
+        setActiveTab={setWlTab}
+        historyTypeFilter={wlHistType}
+        setHistoryTypeFilter={handleSetWlHistType}
+        historyStatusFilter={wlHistStatus}
+        setHistoryStatusFilter={handleSetWlHistStatus}
+        historyDays={wlHistDays}
+        setHistoryDays={handleSetWlHistDays}
+        historyPage={wlHistPage}
+        setHistoryPage={setWlHistPage}
+        historyPageSize={wlHistPageSize}
+        setHistoryPageSize={handleSetWlHistPageSize}
+        historySearch={wlHistSearch}
+        onHistorySearchChange={handleSetWlHistSearch}
+        loading={wlLoading || wlEventsLoading}
+        onSaveVehicle={handleSaveWatchlistVehicle}
+        onToggleVehicle={handleToggleWatchlistVehicle}
+        onDeleteVehicle={handleDeleteWatchlistVehicle}
+        onRefresh={() => {
+          fetchWatchlist(true);
+          fetchWatchlistLive();
+          fetchWatchlistHistory(true);
+        }}
+        onOpenPhoto={(info) => setSelectedSightingModal(info)}
+        onOpenDispatchEmail={(payload) => setDispatchAmbulance(payload)}
+        onResolve={handleResolveAlert}
+      />
 
       {/* ── Long-Stay, Standing & Speed Compliance Section ── */}
       <ComplianceAlertsCard

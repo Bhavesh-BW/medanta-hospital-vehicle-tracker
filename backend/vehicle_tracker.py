@@ -2863,11 +2863,12 @@ class Store:
         self._has_visits_fts = False
         self._max_visit_last_ts = 0
         self._cache_lock = threading.Lock()
-        self._versions = {'meta': 0, 'devices': 0, 'rules': 0, 'sightings': 0, 'vc': 0, 'amb': 0, 'alerts': 0, 'crowd': 0}
+        self._versions = {'meta': 0, 'devices': 0, 'rules': 0, 'sightings': 0, 'vc': 0, 'amb': 0, 'alerts': 0, 'crowd': 0, 'watchlist': 0}
         self._cache = {}
         self._inflight = {}
         self._devices_cache = None
         self._rules_cache = None
+        self._watchlist_cache = None
         self._sightings_cols = None
         self._devices_cols = None
 
@@ -2892,6 +2893,24 @@ class Store:
             self.config_db.executescript('''
                 CREATE TABLE IF NOT EXISTS devices(stream TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, anpr INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, url TEXT DEFAULT '', masks TEXT DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, gate_group TEXT DEFAULT '', count_enabled INTEGER NOT NULL DEFAULT 1, crowd_detection INTEGER NOT NULL DEFAULT 0, crowd_email_to TEXT DEFAULT '', long_stay_enabled INTEGER NOT NULL DEFAULT 0, long_stay_limit_min INTEGER DEFAULT NULL, standing_enabled INTEGER NOT NULL DEFAULT 0, standing_limit_min INTEGER DEFAULT NULL, standing_zone TEXT DEFAULT '', standing_email_to TEXT DEFAULT '', speed_enabled INTEGER NOT NULL DEFAULT 0, speed_limit_kmh REAL DEFAULT NULL, speed_calib TEXT DEFAULT '', speed_email_to TEXT DEFAULT '', reserved_zones TEXT DEFAULT '[]', master_zone_enabled INTEGER NOT NULL DEFAULT 0, master_zone TEXT DEFAULT '');
                 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS watchlist_vehicles(
+                    id TEXT PRIMARY KEY,
+                    plate TEXT NOT NULL,
+                    conf_key TEXT NOT NULL,
+                    list_type TEXT NOT NULL DEFAULT 'notify',
+                    person_name TEXT DEFAULT '',
+                    reason TEXT DEFAULT '',
+                    camera_scope TEXT NOT NULL DEFAULT 'all',
+                    email_to TEXT DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    hits_count INTEGER NOT NULL DEFAULT 0,
+                    last_seen_at INTEGER DEFAULT NULL,
+                    last_seen_camera TEXT DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS wl_conf_key ON watchlist_vehicles(conf_key);
+                CREATE INDEX IF NOT EXISTS wl_type_ts ON watchlist_vehicles(list_type, created_at DESC);
             ''')
             for col, col_def in [
                 ("url", "TEXT DEFAULT ''"),
@@ -3007,6 +3026,24 @@ class Store:
                 CREATE INDEX IF NOT EXISTS valerts_key ON vehicle_alerts(track_key, status);
                 CREATE INDEX IF NOT EXISTS valerts_trig_ts ON vehicle_alerts(triggered_at DESC);
                 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS watchlist_vehicles(
+                    id TEXT PRIMARY KEY,
+                    plate TEXT NOT NULL,
+                    conf_key TEXT NOT NULL,
+                    list_type TEXT NOT NULL DEFAULT 'notify',
+                    person_name TEXT DEFAULT '',
+                    reason TEXT DEFAULT '',
+                    camera_scope TEXT NOT NULL DEFAULT 'all',
+                    email_to TEXT DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    hits_count INTEGER NOT NULL DEFAULT 0,
+                    last_seen_at INTEGER DEFAULT NULL,
+                    last_seen_camera TEXT DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS wl_conf_key ON watchlist_vehicles(conf_key);
+                CREATE INDEX IF NOT EXISTS wl_type_ts ON watchlist_vehicles(list_type, created_at DESC);
             ''')
             try:
                 self.db.executescript('''
@@ -4322,7 +4359,11 @@ class Store:
         if to_ts is not None:
             clauses.append('triggered_at<=?')
             params.append(int(to_ts))
-        if alert_type and alert_type != 'all':
+        if not alert_type or alert_type == 'all':
+            clauses.append("alert_type NOT IN ('watchlist_notify','watchlist_blocked')")
+        elif str(alert_type).lower() == 'watchlist_all':
+            clauses.append("alert_type IN ('watchlist_notify','watchlist_blocked')")
+        else:
             clauses.append('alert_type=?')
             params.append(str(alert_type).lower())
         if status and status != 'all':
@@ -4358,7 +4399,156 @@ class Store:
             'standing_active': active_map.get('standing', 0),
             'overspeed_active': active_map.get('overspeed', 0),
             'zone_active': active_map.get('zone_violation', 0),
+            'watchlist_notify_active': active_map.get('watchlist_notify', 0),
+            'watchlist_blocked_active': active_map.get('watchlist_blocked', 0),
         }
+
+    # ── Vehicle Watchlist (VIP Notify & Blocked / Banned Vehicles in config.db) ──
+    def _load_watchlist_cached(self):
+        cached = self._watchlist_cache
+        if cached is not None:
+            return cached
+        with self.config_lock:
+            rows = self.config_db.execute(
+                'SELECT id, plate, conf_key, list_type, person_name, reason, camera_scope, email_to, '
+                'enabled, hits_count, last_seen_at, last_seen_camera, created_at, updated_at '
+                'FROM watchlist_vehicles ORDER BY created_at DESC'
+            ).fetchall()
+        items = [
+            {
+                'id': r[0],
+                'plate': r[1],
+                'conf_key': r[2],
+                'list_type': 'blocked' if str(r[3] or '').lower() == 'blocked' else 'notify',
+                'person_name': r[4] or '',
+                'reason': r[5] or '',
+                'camera_scope': 'entry' if str(r[6] or '').lower() == 'entry' else 'all',
+                'email_to': r[7] or '',
+                'enabled': bool(r[8]),
+                'hits_count': int(r[9] or 0),
+                'last_seen_at': int(r[10]) if r[10] is not None else None,
+                'last_seen_camera': r[11] or '',
+                'created_at': int(r[12] or 0),
+                'updated_at': int(r[13] or 0),
+            }
+            for r in rows
+        ]
+        self._watchlist_cache = items
+        return items
+
+    def watchlist_items(self, list_type=None):
+        items = [dict(x) for x in self._load_watchlist_cached()]
+        if list_type in ('notify', 'blocked'):
+            return [x for x in items if x['list_type'] == list_type]
+        return items
+
+    def save_watchlist_vehicle(self, data):
+        raw_plate = re.sub(r'[^A-Z0-9]', '', str((data or {}).get('plate') or '').upper())
+        if len(raw_plate) < 4 or len(raw_plate) > 14:
+            raise ValueError('Valid vehicle plate number (4-14 alphanumeric characters) is required.')
+        conf_k = _normalize_conf_key(raw_plate) or raw_plate
+        ltype = 'blocked' if str((data or {}).get('list_type') or '').lower() == 'blocked' else 'notify'
+        person = str((data or {}).get('person_name') or '').strip()[:120]
+        reason = str((data or {}).get('reason') or '').strip()[:240]
+        scope = 'entry' if str((data or {}).get('camera_scope') or '').lower() == 'entry' else 'all'
+        emails = ', '.join(_parse_email_list((data or {}).get('email_to')))
+        enabled = 1 if bool((data or {}).get('enabled', True)) else 0
+        wid = str((data or {}).get('id') or '').strip()
+        now_ms = int(time.time() * 1000)
+
+        with self.config_lock:
+            existing = None
+            if wid:
+                existing = self.config_db.execute('SELECT id FROM watchlist_vehicles WHERE id=?', (wid,)).fetchone()
+            if not existing:
+                dup = self.config_db.execute(
+                    'SELECT id FROM watchlist_vehicles WHERE plate=? AND list_type=? LIMIT 1',
+                    (raw_plate, ltype)
+                ).fetchone()
+                if dup:
+                    wid = dup[0]
+                    existing = dup
+            if existing:
+                self.config_db.execute(
+                    'UPDATE watchlist_vehicles SET plate=?, conf_key=?, list_type=?, person_name=?, reason=?, '
+                    'camera_scope=?, email_to=?, enabled=?, updated_at=? WHERE id=?',
+                    (raw_plate, conf_k, ltype, person, reason, scope, emails, enabled, now_ms, wid)
+                )
+            else:
+                wid = wid or uuid.uuid4().hex
+                self.config_db.execute(
+                    'INSERT INTO watchlist_vehicles(id, plate, conf_key, list_type, person_name, reason, camera_scope, '
+                    'email_to, enabled, hits_count, last_seen_at, last_seen_camera, created_at, updated_at) '
+                    'VALUES(?,?,?,?,?,?,?,?,?,0,NULL,\'\',?,?)',
+                    (wid, raw_plate, conf_k, ltype, person, reason, scope, emails, enabled, now_ms, now_ms)
+                )
+            self.config_db.commit()
+        self._watchlist_cache = None
+        self._bump_version('watchlist')
+        return next((x for x in self.watchlist_items() if x['id'] == wid), None)
+
+    def toggle_watchlist_vehicle(self, wid, enabled):
+        wid_s = str(wid or '').strip()
+        if not wid_s:
+            raise ValueError('Watchlist id is required')
+        now_ms = int(time.time() * 1000)
+        with self.config_lock:
+            self.config_db.execute(
+                'UPDATE watchlist_vehicles SET enabled=?, updated_at=? WHERE id=?',
+                (1 if enabled else 0, now_ms, wid_s)
+            )
+            self.config_db.commit()
+        self._watchlist_cache = None
+        self._bump_version('watchlist')
+        return self.watchlist_items()
+
+    def delete_watchlist_vehicle(self, wid):
+        wid_s = str(wid or '').strip()
+        if not wid_s:
+            raise ValueError('Watchlist id is required')
+        with self.config_lock:
+            self.config_db.execute('DELETE FROM watchlist_vehicles WHERE id=?', (wid_s,))
+            self.config_db.commit()
+        self._watchlist_cache = None
+        self._bump_version('watchlist')
+        return self.watchlist_items()
+
+    def match_watchlist_plate(self, plate, dev_role=''):
+        """Fast RAM-cached lookup matching an OCR plate against active VIP / Blocked watchlist entries."""
+        p_clean = re.sub(r'[^A-Z0-9]', '', str(plate or '').upper())
+        if len(p_clean) < 4:
+            return None
+        ck = _normalize_conf_key(p_clean) or p_clean
+        role_l = str(dev_role or '').lower()
+        items = self._load_watchlist_cached()
+        if not items:
+            return None
+        best_conf_match = None
+        for it in items:
+            if not it.get('enabled'):
+                continue
+            if it.get('camera_scope') == 'entry' and role_l != 'entry':
+                continue
+            if it['plate'] == p_clean:
+                if it['list_type'] == 'blocked':
+                    return it
+                best_conf_match = it
+            elif best_conf_match is None and it['conf_key'] == ck and len(p_clean) == len(it['plate']):
+                best_conf_match = it
+        return best_conf_match
+
+    def record_watchlist_hit(self, wid, ts_ms, camera_name=''):
+        if not wid:
+            return
+        ts_val = int(ts_ms or time.time() * 1000)
+        with self.config_lock:
+            self.config_db.execute(
+                'UPDATE watchlist_vehicles SET hits_count=COALESCE(hits_count,0)+1, last_seen_at=?, last_seen_camera=?, updated_at=? WHERE id=?',
+                (ts_val, str(camera_name or '')[:100], ts_val, str(wid))
+            )
+            self.config_db.commit()
+        self._watchlist_cache = None
+        self._bump_version('watchlist')
 
     def list_vehicle_alerts(self, alert_type=None, status=None, stream=None, since_ms=0, limit=300, offset=0, to_ts=None, search_q=None):
         clauses, params = self._build_alert_filters(
@@ -6387,6 +6577,10 @@ def build_violation_email_html(subject, alert_type, title, summary, metadata=Non
         badge_bg, badge_color, badge_border, badge_text, accent = '#fef2f2', '#b91c1c', '#fca5a5', 'RESERVED ZONE VIOLATION', '#dc2626'
     elif atype == 'overspeed':
         badge_bg, badge_color, badge_border, badge_text, accent = '#fee2e2', '#b91c1c', '#fca5a5', 'OVERSPEED ALERT', '#dc2626'
+    elif atype == 'watchlist_blocked':
+        badge_bg, badge_color, badge_border, badge_text, accent = '#fef2f2', '#b91c1c', '#fca5a5', 'BLOCKED / BANNED VEHICLE', '#dc2626'
+    elif atype == 'watchlist_notify':
+        badge_bg, badge_color, badge_border, badge_text, accent = '#ecfdf5', '#047857', '#6ee7b7', 'VIP / PRIORITY ARRIVAL', '#059669'
     elif atype == 'long_stay':
         badge_bg, badge_color, badge_border, badge_accent = '#fef3c7', '#b45309', '#fcd34d', '#d97706'
         badge_text, accent = 'LONG-STAY VEHICLE', badge_accent
@@ -6464,6 +6658,29 @@ def build_violation_email_content(alert_row, dev_cfg=None, note=''):
             'Measured Speed': f"{alert_row.get('measured_val', 0):.1f} km/h",
             'Configured Limit': f"{alert_row.get('limit_val', 0):.0f} km/h",
             'Time (IST)': to_ist_strftime((alert_row.get('triggered_at') or time.time() * 1000) / 1000),
+        }
+    elif atype in ('watchlist_blocked', 'watchlist_notify'):
+        is_blk = (atype == 'watchlist_blocked')
+        person = str(det.get('person_name') or '').strip()
+        reason = str(det.get('reason') or '').strip()
+        scope_lbl = 'Entry Gates Only' if str(det.get('camera_scope') or '').lower() == 'entry' else 'All Cameras'
+        if is_blk:
+            subj = f"🚫 Medanta Security Alert — Blocked Vehicle {plate_lbl} Detected ({cam_name})"
+            title = f"🚫 Blocked / Banned Vehicle Detected: {plate_lbl}"
+            summary = f"Flagged blocked vehicle {plate_lbl}{f' ({person})' if person else ''} was detected on {cam_name}.{f' Reason: {reason}' if reason else ''}"
+        else:
+            subj = f"⭐ Medanta VIP / Priority Arrival — {plate_lbl}{f' ({person})' if person else ''} at {cam_name}"
+            title = f"⭐ VIP / Priority Vehicle Detected: {plate_lbl}"
+            summary = f"Watchlist notify vehicle {plate_lbl}{f' ({person})' if person else ''} was detected on {cam_name}.{f' Note: {reason}' if reason else ''}"
+        meta = {
+            'Category': 'Blocked / Banned Vehicle' if is_blk else 'VIP / Priority Notify',
+            'License Plate': plate_lbl,
+            'Person / Label': person or '—',
+            'Reason / Note': reason or '—',
+            'Camera': cam_name,
+            'Vehicle Type': vtype_lbl,
+            'Trigger Scope': scope_lbl,
+            'Detected (IST)': to_ist_strftime((alert_row.get('triggered_at') or time.time() * 1000) / 1000),
         }
     elif atype == 'long_stay':
         dur_txt = format_duration_human((alert_row.get('measured_val') or 0) * 60000)
@@ -6547,6 +6764,8 @@ class Engine:
         self.detector_error = None
         self._email_cooldowns = {}
         self._email_lock = threading.Lock()
+        self._watchlist_cooldowns = {}
+        self._watchlist_lock = threading.Lock()
         self._db_queue = queue.Queue(maxsize=256)
         self._vc_alias = {}
         self._infer_sched_lock = threading.Lock()
@@ -8605,6 +8824,65 @@ class Engine:
             finally:
                 self._db_queue.task_done()
 
+    def _check_watchlist_sighting(self, plate, v_type, stream, dev_cfg, rules_cfg, ts_ms, ph_b, pl_b, sid=''):
+        """Match a saved sighting plate against VIP Notify / Blocked watchlist with 5-minute per-camera cooldown."""
+        if not plate or self.store is None:
+            return
+        dev_role = str((dev_cfg or {}).get('role') or '').lower()
+        wl = self.store.match_watchlist_plate(plate, dev_role=dev_role)
+        if not wl:
+            return
+        cooldown_s = 300.0  # 5-minute cooldown per watchlist entry + camera stream
+        ckey = (wl['id'], str(stream or ''))
+        now_m = time.monotonic()
+        with self._watchlist_lock:
+            prev_m = self._watchlist_cooldowns.get(ckey)
+            if prev_m is not None and (now_m - prev_m) < cooldown_s:
+                return
+            self._watchlist_cooldowns[ckey] = now_m
+            if len(self._watchlist_cooldowns) > 1000:
+                cutoff_m = now_m - cooldown_s
+                for kk in [k for k, tv in self._watchlist_cooldowns.items() if tv < cutoff_m]:
+                    self._watchlist_cooldowns.pop(kk, None)
+
+        cam_name = (dev_cfg or {}).get('name') or stream
+        is_blk = (wl.get('list_type') == 'blocked')
+        atype = 'watchlist_blocked' if is_blk else 'watchlist_notify'
+        ts_val = int(ts_ms or time.time() * 1000)
+        tkey = f"wl:{wl['id']}:{stream}:{ts_val}"
+        self.store.record_watchlist_hit(wl['id'], ts_val, cam_name)
+        ar = self.store.upsert_vehicle_alert(
+            alert_type=atype,
+            stream=stream,
+            camera_name=cam_name,
+            plate=plate,
+            vehicle_type=v_type or 'car',
+            track_key=tkey,
+            status='active',
+            measured_val=1.0,
+            limit_val=1.0,
+            peak_val=1.0,
+            started_at=ts_val,
+            triggered_at=ts_val,
+            updated_at=ts_val,
+            details={
+                'watchlist_id': wl['id'],
+                'list_type': wl['list_type'],
+                'registered_plate': wl['plate'],
+                'person_name': wl.get('person_name', ''),
+                'reason': wl.get('reason', ''),
+                'camera_scope': wl.get('camera_scope', 'all'),
+                'email_to': wl.get('email_to', ''),
+                'sighting_id': sid or '',
+                'camera_role': dev_role,
+            },
+            photo=ph_b,
+            plate_photo=pl_b,
+        )
+        self.store._bump_version('watchlist')
+        if ar.get('is_new'):
+            self._dispatch_violation_email_async(ar, dev_cfg, rules_cfg)
+
     def _execute_db_job(self, job):
         """Encode sighting/alert/crowd crops and persist all DB ops from a single scan job."""
         stream = job['stream']
@@ -8658,6 +8936,10 @@ class Engine:
                             conf = max(float(conf or 0.0), float(aw_c or 0.0))
                             awiros_plate_by_tid[tid] = plate
                     sid = self.store.save_sighting(stream, plate, conf, ts_ms, ph_b, pl_b, v_type, sid=pre_sid)
+                    try:
+                        self._check_watchlist_sighting(plate, v_type, stream, dev_cfg, rules_cfg, ts_ms, ph_b, pl_b, sid=sid)
+                    except Exception as wl_err:
+                        print(f"[Watchlist check error] {stream}/{plate}: {wl_err}", flush=True)
                     with self.lock:
                         self.stats['sightings'] += 1
                         w_cur = self.workers.get(stream, {})
@@ -8700,7 +8982,11 @@ class Engine:
                             )
                         elif aw_p:
                             conf = max(float(conf or 0.0), float(aw_c or 0.0))
-                    self.store.save_sighting(stream, plate, conf, ts_ms, ph_b, pl_b, v_type, sid=pre_sid)
+                    sid_o = self.store.save_sighting(stream, plate, conf, ts_ms, ph_b, pl_b, v_type, sid=pre_sid)
+                    try:
+                        self._check_watchlist_sighting(plate, v_type, stream, dev_cfg, rules_cfg, ts_ms, ph_b, pl_b, sid=sid_o)
+                    except Exception as wl_err:
+                        print(f"[Watchlist check error] {stream}/{plate}: {wl_err}", flush=True)
                     with self.lock:
                         self.stats['sightings'] += 1
 
@@ -9560,6 +9846,75 @@ class Handler(BaseHTTPRequestHandler):
                     is_heavy=is_heavy_win,
                     fresh=fresh,
                 )
+            if path_str == '/watchlist':
+                ltype_q = (query.get('list_type', [None])[0] or '').strip().lower() or None
+                fresh_w = query.get('fresh', ['0'])[0] == '1'
+                def _build_wl():
+                    all_items = self.store.watchlist_items()
+                    items = [x for x in all_items if x['list_type'] == ltype_q] if ltype_q in ('notify', 'blocked') else all_items
+                    n_cnt = sum(1 for x in all_items if x['list_type'] == 'notify')
+                    b_cnt = sum(1 for x in all_items if x['list_type'] == 'blocked')
+                    return _serialize_json_bundle({
+                        'items': items,
+                        'counts': {'notify': n_cnt, 'blocked': b_cnt, 'total': len(all_items)},
+                    })
+                return self.send_cached_json(
+                    ('http_watchlist', ltype_q or 'all'),
+                    ('watchlist',),
+                    _build_wl,
+                    fresh=fresh_w,
+                )
+            if path_str == '/watchlist/events':
+                ltype_ev = str(query.get('list_type', ['all'])[0] or 'all').lower()
+                if ltype_ev == 'notify':
+                    atype_ev = 'watchlist_notify'
+                elif ltype_ev == 'blocked':
+                    atype_ev = 'watchlist_blocked'
+                else:
+                    atype_ev = 'watchlist_all'
+                status_ev = query.get('status', ['all'])[0]
+                stream_ev = query.get('stream', ['all'])[0]
+                days_raw_ev = query.get('days', [None])[0]
+                if days_raw_ev not in (None, ''):
+                    days_ev = min(90.0, max(0.04, float(days_raw_ev)))
+                    hours_ev = days_ev * 24.0
+                else:
+                    hours_ev = min(2160.0, max(0.25, float(query.get('hours', ['168'])[0] or 168)))
+                    days_ev = round(hours_ev / 24.0, 2)
+                limit_ev = min(500, max(1, int(query.get('limit', ['15'])[0] or 15)))
+                page_ev = max(1, int(query.get('page', ['1'])[0] or 1))
+                offset_ev = (page_ev - 1) * limit_ev
+                search_ev = (query.get('q', [None])[0] or '').strip() or None
+                fresh_ev = query.get('fresh', ['0'])[0] == '1'
+                is_heavy_ev = bool(days_ev >= 14.0)
+                def _build_wl_events():
+                    since_ev = int(time.time() * 1000 - hours_ev * 3600000)
+                    cnts = self.store.count_vehicle_alerts(
+                        alert_type=atype_ev, status=status_ev, stream=stream_ev, since_ms=since_ev, search_q=search_ev
+                    )
+                    rows_ev = self.store.list_vehicle_alerts(
+                        alert_type=atype_ev, status=status_ev, stream=stream_ev, since_ms=since_ev,
+                        limit=limit_ev, offset=offset_ev, search_q=search_ev
+                    )
+                    tot_ev = cnts['total']
+                    return _serialize_json_bundle({
+                        'events': rows_ev,
+                        'pagination': {
+                            'page': page_ev,
+                            'limit': limit_ev,
+                            'offset': offset_ev,
+                            'total': tot_ev,
+                            'total_pages': max(1, math.ceil(tot_ev / max(1, limit_ev))),
+                            'days': days_ev,
+                        },
+                    }, heavy=is_heavy_ev)
+                return self.send_cached_json(
+                    ('http_wl_events', atype_ev, status_ev, stream_ev, round(hours_ev, 2), limit_ev, offset_ev, search_ev or ''),
+                    ('alerts', 'watchlist'),
+                    _build_wl_events,
+                    is_heavy=is_heavy_ev,
+                    fresh=fresh_ev,
+                )
             if path_str == '/alerts':
                 atype = query.get('type', ['all'])[0]
                 status_q = query.get('status', ['all'])[0]
@@ -9925,6 +10280,38 @@ class Handler(BaseHTTPRequestHandler):
                 self.store.remove_device(data.get('stream', ''))
                 self.engine.sync()
                 return self.send_json(200, {'devices': self.store.devices()})
+            if path_str == '/watchlist':
+                saved = self.store.save_watchlist_vehicle(data)
+                all_items = self.store.watchlist_items()
+                return self.send_json(200, {
+                    'item': saved,
+                    'items': all_items,
+                    'counts': {
+                        'notify': sum(1 for x in all_items if x['list_type'] == 'notify'),
+                        'blocked': sum(1 for x in all_items if x['list_type'] == 'blocked'),
+                        'total': len(all_items),
+                    },
+                })
+            if path_str == '/watchlist/toggle':
+                all_items = self.store.toggle_watchlist_vehicle(data.get('id'), bool(data.get('enabled', True)))
+                return self.send_json(200, {
+                    'items': all_items,
+                    'counts': {
+                        'notify': sum(1 for x in all_items if x['list_type'] == 'notify'),
+                        'blocked': sum(1 for x in all_items if x['list_type'] == 'blocked'),
+                        'total': len(all_items),
+                    },
+                })
+            if path_str == '/watchlist/delete':
+                all_items = self.store.delete_watchlist_vehicle(data.get('id'))
+                return self.send_json(200, {
+                    'items': all_items,
+                    'counts': {
+                        'notify': sum(1 for x in all_items if x['list_type'] == 'notify'),
+                        'blocked': sum(1 for x in all_items if x['list_type'] == 'blocked'),
+                        'total': len(all_items),
+                    },
+                })
             if path_str == '/rules':
                 return self.send_json(200, self.store.save_rules(data))
             if path_str == '/sightings':  # manual import (e.g. from anpr-gpu events replay)
