@@ -2656,7 +2656,6 @@ class Store:
                 CREATE INDEX IF NOT EXISTS idx_visits_vtype_entry ON visits(vehicle_type, entry_ts DESC);
                 CREATE INDEX IF NOT EXISTS idx_visits_open_p3 ON visits(p3, last_ts DESC) WHERE exit_confirmed = 0 AND auto_closed = 0;
                 CREATE INDEX IF NOT EXISTS idx_visits_open_s3 ON visits(s3, last_ts DESC) WHERE exit_confirmed = 0 AND auto_closed = 0;
-                CREATE INDEX IF NOT EXISTS idx_visits_open_entry ON visits(entry_ts DESC) WHERE exit_confirmed = 0 AND auto_closed = 0;
                 CREATE TABLE IF NOT EXISTS passages(id INTEGER PRIMARY KEY AUTOINCREMENT, stream TEXT NOT NULL, count INTEGER, ts INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS passage_ts ON passages(ts);
                 CREATE TABLE IF NOT EXISTS vehicle_counts(id TEXT PRIMARY KEY, stream TEXT NOT NULL, direction TEXT NOT NULL, vehicle_type TEXT NOT NULL, plate TEXT, track_id INTEGER, confidence REAL, ts INTEGER NOT NULL, gate_group TEXT DEFAULT '', merged_streams TEXT DEFAULT '', has_photo INTEGER NOT NULL DEFAULT 0, has_plate_photo INTEGER NOT NULL DEFAULT 0);
@@ -3268,31 +3267,9 @@ class Store:
         with self._cache_lock:
             for k in keys:
                 self._versions[k] = self._versions.get(k, 0) + 1
-            if 'meta' in keys or 'devices' in keys:
+            if 'meta' in keys:
                 self._devices_cache = None
-            if 'meta' in keys or 'rules' in keys:
                 self._rules_cache = None
-    def _schedule_rebuild_visits(self):
-        """Run rebuild_visits() on a single debounced background thread so HTTP saves never block or time out."""
-        with self._cache_lock:
-            if getattr(self, '_rebuild_running', False):
-                self._rebuild_pending = True
-                return
-            self._rebuild_running = True
-            self._rebuild_pending = False
-        def _bg():
-            while True:
-                try:
-                    self.rebuild_visits()
-                except Exception as exc:
-                    print(f"[Store] background rebuild_visits error: {exc}", flush=True)
-                with self._cache_lock:
-                    if getattr(self, '_rebuild_pending', False):
-                        self._rebuild_pending = False
-                        continue
-                    self._rebuild_running = False
-                    return
-        threading.Thread(target=_bg, daemon=True).start()
     def _ver_snapshot(self, *keys):
         with self._cache_lock:
             return tuple(self._versions.get(k, 0) for k in keys)
@@ -3464,7 +3441,7 @@ class Store:
         new_rules = self.rules()
         if (new_rules.get('visit_gap_min') != prev_rules.get('visit_gap_min')
                 or new_rules.get('exit_grace_min') != prev_rules.get('exit_grace_min')):
-            self._schedule_rebuild_visits()
+            self.rebuild_visits()
         return new_rules
     def devices(self):
         with self._cache_lock:
@@ -3540,8 +3517,6 @@ class Store:
         with self.lock:
             cols = self._devices_cols or [r[1] for r in self.db.execute('PRAGMA table_info(devices)').fetchall()]
             self._devices_cols = cols
-            prev_row = self.db.execute('SELECT role FROM devices WHERE stream=?', (stream,)).fetchone()
-            prev_role = prev_row[0] if prev_row else None
             data_map = {
                 'stream': stream,
                 'name': name,
@@ -3597,27 +3572,20 @@ class Store:
             values = [data_map[c] for c in active_cols]
             self.db.execute(sql, values)
             self.db.commit()
-        role_changed = (prev_role is not None and prev_role != role)
-        if role_changed or prev_role is None:
-            self._bump_version('meta', 'devices')
-        else:
-            # Non-role camera edits (zones, URL, name, ON/OFF, speed/standing/crowd/emails) do not alter
-            # historical journeys or analytics — avoid wiping heavy HTTP caches on save.
-            self._bump_version('devices')
-        if role_changed:
-            conn, rlock = self._read_conn()
-            with rlock:
-                has_sm = conn.execute('SELECT 1 FROM sightings_meta LIMIT 1').fetchone() is not None
-            if has_sm:
-                self._schedule_rebuild_visits()
+        self._bump_version('meta')
+        conn, rlock = self._read_conn()
+        with rlock:
+            has_sm = conn.execute('SELECT 1 FROM sightings_meta LIMIT 1').fetchone() is not None
+        if has_sm:
+            self.rebuild_visits()
         return [d for d in self.devices() if d['stream'] == stream][0]
     def remove_device(self, stream):
         with self.lock:
             if not self.db.execute('DELETE FROM devices WHERE stream=?', (stream,)).rowcount:
                 raise ValueError('Unknown device')
             self.db.commit()
-        self._bump_version('meta', 'devices')
-        self._schedule_rebuild_visits()
+        self._bump_version('meta')
+        self.rebuild_visits()
     def set_device_enabled(self, stream, enabled=True):
         stream = str(stream or '').strip()
         if not stream:
@@ -3628,7 +3596,7 @@ class Store:
             if not cur.rowcount:
                 raise ValueError('Unknown device')
             self.db.commit()
-        self._bump_version('devices')
+        self._bump_version('meta')
         return self.devices()
     def upsert_vehicle_alert(self, alert_type, stream, camera_name='', plate='', vehicle_type='car', track_key='',
                              status='active', measured_val=0.0, limit_val=0.0, peak_val=0.0, started_at=None,
@@ -4997,44 +4965,25 @@ def _compute_analytics_sql(store, win_spec):
     seconds_today_in_ist = (now_sec + IST_OFFSET_SEC) % 86400
     today_ms = (now_sec - seconds_today_in_ist) * 1000
 
+    clauses = []
+    params = []
     since_val = max(0, int(since_ms or 0))
-    to_clause = ' AND entry_ts<=?' if (has_to and to_ms is not None) else ''
-    to_param = [int(to_ms)] if (has_to and to_ms is not None) else []
+    if grace_ms > 0:
+        clauses.append('entry_ts>=?')
+        params.append(since_val)
+    else:
+        clauses.append('(entry_ts>=? OR last_ts>=? OR (exit_confirmed=0 AND auto_closed=0))')
+        params.extend([since_val, since_val])
+    if has_to and to_ms is not None:
+        clauses.append('entry_ts<=?')
+        params.append(int(to_ms))
 
     conn, rlock = store._read_conn()
     with rlock:
-        if grace_ms > 0:
-            rows = conn.execute(
-                f"SELECT visit_id, plate, entry_ts, last_ts, exit_confirmed, auto_closed, cameras_json "
-                f"FROM visits WHERE entry_ts>=?{to_clause}",
-                [since_val] + to_param
-            ).fetchall()
-        else:
-            # Split OR predicates into indexed queries so SQLite uses idx_visits_entry_ts, idx_visits_last_ts,
-            # and partial index idx_visits_open_entry instead of full-scanning 46k+ rows.
-            by_vid = {}
-            q_entry = conn.execute(
-                f"SELECT visit_id, plate, entry_ts, last_ts, exit_confirmed, auto_closed, cameras_json "
-                f"FROM visits WHERE entry_ts>=?{to_clause}",
-                [since_val] + to_param
-            ).fetchall()
-            for r in q_entry:
-                by_vid[r[0]] = r
-            q_last = conn.execute(
-                f"SELECT visit_id, plate, entry_ts, last_ts, exit_confirmed, auto_closed, cameras_json "
-                f"FROM visits WHERE last_ts>=? AND entry_ts<?{to_clause}",
-                [since_val, since_val] + to_param
-            ).fetchall()
-            for r in q_last:
-                by_vid[r[0]] = r
-            q_open = conn.execute(
-                f"SELECT visit_id, plate, entry_ts, last_ts, exit_confirmed, auto_closed, cameras_json "
-                f"FROM visits WHERE exit_confirmed=0 AND auto_closed=0 AND entry_ts<?{to_clause}",
-                [since_val] + to_param
-            ).fetchall()
-            for r in q_open:
-                by_vid[r[0]] = r
-            rows = list(by_vid.values())
+        rows = conn.execute(
+            f"SELECT plate, entry_ts, last_ts, exit_confirmed, auto_closed, cameras_json FROM visits WHERE {' AND '.join(clauses)}",
+            params
+        ).fetchall()
 
     dwell = []
     per_camera = collections.Counter()
@@ -5044,7 +4993,7 @@ def _compute_analytics_sql(store, win_spec):
     on_site = 0
     exited = 0
     bucket_ms = 3600000
-    for _vid, plate, entry_ts_r, last_ts_r, exit_conf, auto_closed, cams_json in rows:
+    for plate, entry_ts_r, last_ts_r, exit_conf, auto_closed, cams_json in rows:
         e_ts = int(entry_ts_r)
         l_ts = int(last_ts_r)
         unique_plates.add(plate)
