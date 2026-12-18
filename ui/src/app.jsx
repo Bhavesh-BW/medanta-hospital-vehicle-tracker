@@ -2817,13 +2817,16 @@ function GateAnalyticsCard({ analytics, devices, timeFilter, setTimeFilter, load
   // All internal devices: Porch, Basement, Parking, Checkpoint, Drop-off, etc.
   const internalDevices = (devices || []).filter(d => d.role !== 'entry' && d.role !== 'exit');
 
-  const totalEntries = entryDevices.reduce((sum, d) => sum + (perCamera[d.stream] || 0), 0) || (analytics?.vehicles_today || 0);
+  const entryGateReads = entryDevices.reduce((sum, d) => sum + (perCamera[d.stream] || 0), 0);
   const cameraExits = exitDevices.reduce((sum, d) => sum + (perCamera[d.stream] || 0), 0);
   const onSiteCount = analytics?.on_site ?? 0;
-  const totalExited = analytics?.exited ?? (totalEntries > onSiteCount ? totalEntries - onSiteCount : cameraExits);
+  const totalExited = analytics?.exited ?? (entryGateReads > onSiteCount ? entryGateReads - onSiteCount : cameraExits);
+  const totalInflow = (analytics && (analytics.exited != null || analytics.on_site != null))
+    ? (totalExited + onSiteCount)
+    : (entryGateReads || (analytics?.vehicles_today || 0));
   const inferredExits = Math.max(0, totalExited - cameraExits);
   const totalInternal = internalDevices.reduce((sum, d) => sum + (perCamera[d.stream] || 0), 0);
-  const clearanceRate = totalEntries > 0 ? Math.min(100, Math.round((totalExited / totalEntries) * 100)) : 0;
+  const clearanceRate = totalInflow > 0 ? Math.min(100, Math.round((totalExited / totalInflow) * 100)) : 0;
 
   return (
     <div className="card">
@@ -2877,13 +2880,13 @@ function GateAnalyticsCard({ analytics, devices, timeFilter, setTimeFilter, load
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 14, marginBottom: 20 }}>
           <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 10, padding: '12px 16px' }}>
             <div style={{ fontSize: 11, fontWeight: 700, color: '#166534', textTransform: 'uppercase', marginBottom: 4 }}>
-              🟢 Inflow (Entry Gates)
+              🟢 Total Inflow (All Cameras)
             </div>
             <div style={{ fontSize: 24, fontWeight: 900, color: '#14532d' }}>
-              {totalEntries.toLocaleString()}
+              {totalInflow.toLocaleString()}
             </div>
             <div style={{ fontSize: 11, color: '#15803d', marginTop: 2 }}>
-              Vehicles entered campus
+              All cameras • {entryGateReads.toLocaleString()} entry gate reads
             </div>
           </div>
 
@@ -2937,14 +2940,14 @@ function GateAnalyticsCard({ analytics, devices, timeFilter, setTimeFilter, load
                 <span style={{ fontWeight: 800, fontSize: 13, color: '#0f172a' }}>Entry Checkpoints</span>
               </div>
               <span className="badge" style={{ background: '#dcfce7', color: '#15803d', fontWeight: 700, fontSize: 11 }}>
-                {totalEntries.toLocaleString()} Total
+                {entryGateReads.toLocaleString()} Total
               </span>
             </div>
 
             <div style={{ display: 'grid', gap: 12 }}>
               {entryDevices.map(d => {
                 const count = perCamera[d.stream] || 0;
-                const pct = totalEntries > 0 ? Math.round((count / totalEntries) * 100) : 0;
+                const pct = entryGateReads > 0 ? Math.round((count / entryGateReads) * 100) : 0;
                 return (
                   <div key={d.stream} style={{ background: '#f8fafc', padding: '10px 14px', borderRadius: 8, border: '1px solid #f1f5f9' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
@@ -2982,7 +2985,7 @@ function GateAnalyticsCard({ analytics, devices, timeFilter, setTimeFilter, load
                 {internalDevices.map(d => {
                   const zone = getDeviceZone(d);
                   const count = perCamera[d.stream] || 0;
-                  const pct = totalEntries > 0 ? Math.round((count / totalEntries) * 100) : 0;
+                  const pct = totalInflow > 0 ? Math.round((count / totalInflow) * 100) : 0;
                   return (
                     <div key={d.stream} style={{ background: '#f8fafc', padding: '10px 14px', borderRadius: 8, border: '1px solid #f1f5f9' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
@@ -7719,7 +7722,7 @@ function App() {
 
       {/* ── KPI Cards (Always locked to Today's IST data regardless of section filters) ── */}
       <div className="kpis">
-        <KpiCard label="VEHICLES TODAY" value={todayAnalytics?.vehicles_today ?? '—'} sub="Today's unique entries" color="var(--teal)" />
+        <KpiCard label="VEHICLES TODAY" value={todayAnalytics?.vehicles_today ?? '—'} sub="Today's total visits" color="var(--teal)" />
         <KpiCard label="ON SITE NOW" value={todayAnalytics?.on_site ?? '—'} sub="Currently in premises" color="var(--blue)" />
         <BasementInKpiCard vehicleCounts={todayVehicleCounts} loading={!todayVehicleCounts} />
         <KpiCard label="UNIQUE PLATES" value={todayAnalytics?.unique_plates ?? '—'} sub="Today's unique plates" color="var(--purple)" />
