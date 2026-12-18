@@ -1996,6 +1996,8 @@ class Detector:
             'quality': round(quality, 4),
             'vehicle_bbox': v_used['bbox'] if v_used else [x_b, y_b, x_b + w_b, y_b + h_b],
             'vehicle_name': v_used['name'] if v_used else 'vehicle',
+            'amb_verified': bool(v_used.get('amb_verified')) if v_used else False,
+            'amb_has_text': bool(v_used.get('amb_has_text')) if v_used else False,
             'matched_v': (v_used is not None)
         })
         return True, m_idx
@@ -2114,8 +2116,9 @@ class Detector:
                     if cscore > best_text:
                         best_text = cscore
             else:
-                # Roof siren may sit slightly above the top edge of the vehicle box (up to +14% vh)
-                if (vx1 - 0.04 * vw) <= cx <= (vx2 + 0.04 * vw) and (vy1 - 0.14 * vh) <= cy <= (vy1 + 0.45 * vh):
+                # Roof siren sits on the top roof/lightbar band ONLY (top 22% of vehicle, centered away from side mirrors/tail-lights)
+                # Prevents rear SUV tail lights & mid-body brake lights from matching as ambulance_siren.
+                if (vx1 + 0.08 * vw) <= cx <= (vx2 - 0.08 * vw) and (vy1 - 0.14 * vh) <= cy <= (vy1 + 0.22 * vh):
                     if cscore > best_siren:
                         best_siren = cscore
         return best_text, best_siren
@@ -2148,13 +2151,14 @@ class Detector:
                     blue_green_f, yellow_f = VehicleDetector._inspect_body_colors(frame, v['bbox'])
                     aspect = bw / max(1.0, float(bh))
                     is_night = bool(getattr(getattr(self, '_tls', None), 'last_scan_night', getattr(self, 'last_scan_night', False)))
-                    is_blue_green_auto = (blue_green_f >= 0.16 and pure_white_f < 0.16)
-                    is_dark_non_white = (not is_night and v75 < 125.0 and white_f < 0.16 and yellow_f < 0.18 and not is_liv)
+                    # Protect wide white-roof mint-green Force Traveller ambulances (aspect >= 1.30 or pure_white >= 0.18)
+                    is_blue_green_auto = (blue_green_f >= 0.16 and pure_white_f < 0.18 and aspect < 1.30)
+                    is_dark_non_white = (v75 < 142.0 and white_f < 0.18 and pure_white_f < 0.14 and yellow_f < 0.18 and not is_liv)
 
                     def _demote_false_amb(prefer_auto=False):
                         auto_prev = float(cs.get('auto', 0.0))
                         car_prev = float(cs.get('car', 0.0))
-                        to_auto = bool(prefer_auto or (auto_prev >= car_prev and (auto_prev >= 0.08 or aspect < 1.18)))
+                        to_auto = bool(prefer_auto or (auto_prev >= car_prev and auto_prev >= 0.20 and aspect < 1.25))
                         new_cid = 2 if to_auto else 0
                         new_name = 'auto' if to_auto else 'car'
                         base_sc = auto_prev if to_auto else car_prev
@@ -2162,6 +2166,7 @@ class Detector:
                         v['cls'] = new_cid
                         v['name'] = new_name
                         v['amb_verified'] = False
+                        v['amb_has_text'] = False
                         v['score'] = new_sc
                         cs[new_name] = max(base_sc, new_sc)
                         cs['ambulance'] = 0.0
@@ -2174,23 +2179,35 @@ class Detector:
                         v['name'] = 'ambulance'
                         v['score'] = round(promo, 3)
                         v['amb_verified'] = True
+                        v['amb_has_text'] = True
                         cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
                         v['cls_scores'] = cs
-                    # 2. Roof siren cue without ambulance_text -> check police OCR & block blue/green auto shapes
+                    # 2. Roof siren cue without ambulance_text -> Brake-Light & Police Guard!
+                    #    Require OCR ambulance keyword OR strong second proof (high siren + high raw_amb + ambulance body color)
                     elif has_siren:
                         has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
+                        has_strong_body_proof = (
+                            siren_sc >= 0.45
+                            and raw_amb >= 0.78
+                            and (is_liv or white_f >= 0.24 or pure_white_f >= 0.18 or yellow_f >= 0.20)
+                            and (not is_dark_non_white)
+                        )
                         if (has_ocr_pol and not has_ocr_amb) or (is_blue_green_auto and not has_ocr_amb):
                             _demote_false_amb(prefer_auto=(is_blue_green_auto and aspect < 1.25))
-                        else:
-                            promo = max(float(v.get('score', 0.0)), raw_amb, 0.75 if has_ocr_amb else 0.68)
+                        elif has_ocr_amb or has_strong_body_proof:
+                            promo = max(float(v.get('score', 0.0)), raw_amb, 0.78 if has_ocr_amb else 0.72)
                             v['cls'] = 4
                             v['name'] = 'ambulance'
                             v['score'] = round(promo, 3)
                             v['amb_verified'] = True
+                            v['amb_has_text'] = bool(has_ocr_amb)
                             cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
                             v['cls_scores'] = cs
+                        else:
+                            # Likely a car/SUV third brake light or red glow with no AMBULANCE text/livery -> demote
+                            _demote_false_amb(prefer_auto=(aspect < 1.12 and not is_liv))
                     # 3. Body-only ambulance (NO ambulance_text, NO ambulance_siren):
-                    #    Require OCR keyword OR valid ambulance body color + high sustained confidence (never 1-frame verify!)
+                    #    Strict "No Proof, No Ambulance" rule — require readable OCR ambulance keyword, zero night/body-only bypass!
                     else:
                         has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
                         if has_ocr_amb and not has_ocr_pol:
@@ -2199,19 +2216,11 @@ class Detector:
                             v['name'] = 'ambulance'
                             v['score'] = round(promo, 3)
                             v['amb_verified'] = True
+                            v['amb_has_text'] = True
                             cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
                             v['cls_scores'] = cs
-                        elif has_ocr_pol or is_blue_green_auto or is_dark_non_white:
-                            _demote_false_amb(prefer_auto=(is_blue_green_auto and aspect < 1.25))
                         else:
-                            # Valid white / yellow / livery van with no text or siren visible from this angle:
-                            # Keep as UNVERIFIED ambulance only when raw_amb is strong (>=0.72) AND body looks white/yellow/livery
-                            # (requires >=3 sustained track hits in _resolve_track_type_from_track, never 1-frame spam!).
-                            has_amb_body_color = bool(is_liv or white_f >= 0.24 or yellow_f >= 0.20 or is_night)
-                            if raw_amb >= 0.72 and has_amb_body_color and aspect >= 1.10:
-                                v['amb_verified'] = False
-                            else:
-                                _demote_false_amb(prefer_auto=(aspect < 1.12 and not is_liv))
+                            _demote_false_amb(prefer_auto=(is_blue_green_auto or (aspect < 1.12 and not is_liv)))
                     continue
 
                 # vname == 'car' — check modified Omni / Eeco / Trax ambulance cues!
@@ -2222,27 +2231,29 @@ class Detector:
                     v['name'] = 'ambulance'
                     v['score'] = round(promo, 3)
                     v['amb_verified'] = True
+                    v['amb_has_text'] = True
                     cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
                     cs['car'] = min(float(cs.get('car', 0.0)), max(0.0, 1.0 - promo))
                     v['cls_scores'] = cs
                     continue
 
-                # 2. Siren-only on a 'car' (NO ambulance_text) -> Police Vehicle Guard!
-                if siren_sc >= 0.35:
+                # 2. Siren-only on a 'car' (NO ambulance_text) -> Strict Brake-Light & Police Vehicle Guard!
+                if siren_sc >= 0.45:
                     has_ocr_amb, has_ocr_pol = self._inspect_vehicle_ocr_keywords(frame, v['bbox'])
                     if has_ocr_pol and not has_ocr_amb:
                         # Explicitly Police / PCR vehicle — keep as car
                         cs['ambulance'] = 0.0
                         v['cls_scores'] = cs
                         continue
-                    is_liv = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])[0]
-                    # Only promote siren-only 'car' if OCR reads AMBULANCE OR model/livery supports ambulance body
-                    if has_ocr_amb or raw_amb >= 0.25 or is_liv:
+                    is_liv, white_f, _, _, _, _ = VehicleDetector._inspect_ambulance_livery(frame, v['bbox'])
+                    # Only promote siren-only 'car' if OCR reads AMBULANCE OR strong livery + white body + raw_amb >= 0.40
+                    if has_ocr_amb or (raw_amb >= 0.40 and is_liv and white_f >= 0.24):
                         promo = max(float(v.get('score', 0.0)), 0.80 if has_ocr_amb else 0.72)
                         v['cls'] = 4
                         v['name'] = 'ambulance'
                         v['score'] = round(promo, 3)
                         v['amb_verified'] = True
+                        v['amb_has_text'] = bool(has_ocr_amb)
                         cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
                         cs['car'] = min(float(cs.get('car', 0.0)), max(0.0, 1.0 - promo))
                         v['cls_scores'] = cs
@@ -2259,6 +2270,7 @@ class Detector:
                             v['name'] = 'ambulance'
                             v['score'] = round(promo, 3)
                             v['amb_verified'] = True
+                            v['amb_has_text'] = True
                             cs['ambulance'] = max(float(cs.get('ambulance', 0.0)), promo)
                             v['cls_scores'] = cs
             return
@@ -2446,6 +2458,50 @@ class Detector:
                         enh_tile, x0, y0, crop_w, crop_h, frame, v, vehicles, seen_quads, detections,
                         matched_v_indices, target_v_idx=v_idx, night_mode=True
                     )
+
+            # Step 2A-Amb: Dedicated lower-44% rear-bumper zoom pass for ambulances whose plate was missed
+            # (Force Traveller / Omni / Eeco rear yellow plates sit low on the bumper at ~50x20px on exit cams)
+            if not vehicle_plate_found and v.get('name') == 'ambulance' and crop_h >= 90:
+                b_amb = int(crop_h * 0.56)
+                bumper_tile = tile[b_amb:, :]
+                bumper_h = crop_h - b_amb
+                if bumper_h >= 28:
+                    vehicle_plate_found = self._run_yunet_on_roi(
+                        bumper_tile, x0, y0 + b_amb, crop_w, bumper_h, frame, v, vehicles, seen_quads,
+                        detections, matched_v_indices, target_v_idx=v_idx, night_mode=is_night_glare
+                    )
+                    if not vehicle_plate_found and is_night_glare and enh_tile is not None:
+                        vehicle_plate_found = self._run_yunet_on_roi(
+                            enh_tile[b_amb:, :], x0, y0 + b_amb, crop_w, bumper_h, frame, v, vehicles, seen_quads,
+                            detections, matched_v_indices, target_v_idx=v_idx, night_mode=True
+                        )
+                    if not vehicle_plate_found:
+                        db_bumper = enh_tile[b_amb:, :] if (is_night_glare and enh_tile is not None) else bumper_tile
+                        try:
+                            b_boxes, b_scores = self._detect_db_text(cv2.resize(db_bumper, (self.db_input_size, self.db_input_size)))
+                        except Exception:
+                            b_boxes, b_scores = None, None
+                        if b_boxes is not None:
+                            bsx = crop_w / float(self.db_input_size)
+                            bsy = bumper_h / float(self.db_input_size)
+                            for b_box, b_score in zip(b_boxes, b_scores):
+                                b_quad = np.array(b_box, dtype=np.float64).reshape(-1, 2)
+                                b_quad[:, 0] = b_quad[:, 0] * bsx + x0
+                                b_quad[:, 1] = b_quad[:, 1] * bsy + (y0 + b_amb)
+                                bx_r, by_r, bbw_r, bbh_r = cv2.boundingRect(b_quad.astype(np.int32))
+                                if bbw_r < 18 or bbh_r < 7 or bbw_r > 520 or bbh_r > 150:
+                                    continue
+                                br = bbw_r / max(bbh_r, 1.0)
+                                if br < 1.3 or br > 8.5:
+                                    continue
+                                ok_b, m_b = self._try_record_plate(
+                                    frame, b_quad, float(b_score), v, vehicles, seen_quads, detections, night_mode=is_night_glare
+                                )
+                                if ok_b:
+                                    vehicle_plate_found = True
+                                    if m_b is not None:
+                                        matched_v_indices.add(m_b)
+                                    break
 
             # Step 2B: Fallback to DBNet only if YuNet didn't read this vehicle's plate and scan budget remains
             if not vehicle_plate_found and dbnet_runs < dbnet_limit and vw >= 90 and vh >= 70 and (time.monotonic() - stage2_t0) < 0.22:
@@ -2658,6 +2714,8 @@ class Store:
                 self.photos_ro_db = None
 
         self._photo_queue = queue.Queue(maxsize=512)
+        self._plate_vtype_mem = {}
+        self._plate_vtype_lock = threading.Lock()
         self._photo_mem = collections.OrderedDict()
         self._photo_mem_lock = threading.Lock()
         self._photo_mem_max = 96
@@ -4260,6 +4318,66 @@ class Store:
             )
             self.db.commit()
         self._bump_version('alerts')
+    def remember_plate_identity(self, plate, vtype, role='', ts_ms=None):
+        """Cache a plate's recent vehicle_type & role for fast cross-camera entry<->exit reconciliation."""
+        ck = _normalize_conf_key(plate)
+        if not ck or len(ck) < 5:
+            return
+        vt = normalize_vehicle_type(vtype)
+        now_ms = int(ts_ms if ts_ms is not None else time.time() * 1000)
+        r_low = str(role or '').lower()
+        with self._plate_vtype_lock:
+            prev = self._plate_vtype_mem.get(ck)
+            # Preserve an earlier verified ambulance or entry-gate identity within 12h unless promoted to ambulance
+            if prev and prev[0] is not None and (now_ms - prev[2]) <= 12 * 3600000:
+                if prev[0] == 'ambulance' and vt != 'ambulance':
+                    self._plate_vtype_mem[ck] = ('ambulance', prev[1] or r_low, now_ms)
+                    return
+                if prev[1] == 'entry' and r_low != 'entry' and vt != 'ambulance':
+                    self._plate_vtype_mem[ck] = (prev[0], 'entry', now_ms)
+                    return
+            if len(self._plate_vtype_mem) > 4096:
+                cutoff = now_ms - 12 * 3600000
+                self._plate_vtype_mem = {k: v for k, v in self._plate_vtype_mem.items() if v[2] >= cutoff}
+            self._plate_vtype_mem[ck] = (vt, r_low, now_ms)
+
+    def get_recent_plate_identity(self, plate, max_age_ms=12 * 3600000):
+        """Return (vehicle_type, entry_role) for a plate seen recently, or (None, '') if unknown."""
+        ck = _normalize_conf_key(plate)
+        if not ck or len(ck) < 5:
+            return None, ''
+        now_ms = int(time.time() * 1000)
+        with self._plate_vtype_lock:
+            cached = self._plate_vtype_mem.get(ck)
+            if cached is not None:
+                c_vt, c_role, c_ts = cached
+                ttl = 60000 if c_vt is None else max_age_ms
+                if (now_ms - c_ts) <= ttl:
+                    return c_vt, c_role
+        since_ms = max(0, now_ms - int(max_age_ms))
+        row = None
+        try:
+            conn, rlock = self._read_conn()
+            with rlock:
+                row = conn.execute(
+                    'SELECT vehicle_type, entry_stream, last_ts FROM visits WHERE conf_key=? AND last_ts>=? ORDER BY last_ts DESC LIMIT 1',
+                    (ck, since_ms)
+                ).fetchone()
+        except Exception:
+            row = None
+        if row:
+            vt = normalize_vehicle_type(row[0])
+            ent_stream = row[1] or ''
+            d_info = self._devices_map_cached().get(ent_stream, {}) if hasattr(self, '_devices_map_cached') else {}
+            r_low = str(d_info.get('role') or ('entry' if ent_stream else '')).lower()
+            ts_val = int(row[2] or now_ms)
+            with self._plate_vtype_lock:
+                self._plate_vtype_mem[ck] = (vt, r_low, ts_val)
+            return vt, r_low
+        with self._plate_vtype_lock:
+            self._plate_vtype_mem[ck] = (None, '', now_ms)
+        return None, ''
+
     def save_sighting(self, stream, plate, confidence, ts, photo=None, plate_photo=None, vehicle_type='car', sid=None):
         sid = str(sid or uuid.uuid4().hex)
         vtype = normalize_vehicle_type(vehicle_type)
@@ -4282,6 +4400,11 @@ class Store:
             )
             self._append_sighting_to_visits_locked(sid, stream, plate_up, conf_key, confidence, ts_val, has_ph, has_pl, vtype)
             self.db.commit()
+        try:
+            d_role = str(self._devices_map_cached().get(stream, {}).get('role') or '').lower()
+        except Exception:
+            d_role = ''
+        self.remember_plate_identity(plate_up, vtype, role=d_role, ts_ms=ts_val)
         if photo is not None or plate_photo is not None:
             self._enqueue_photo('sighting', sid, ts_val, photo, plate_photo)
         self._bump_version('sightings')
@@ -6870,12 +6993,35 @@ class Engine:
         tr['types'][dv['vtype']] += 1
         if dv.get('amb_verified'):
             tr['amb_verified'] = True
+        if dv.get('amb_has_text'):
+            tr['amb_has_text'] = True
         if dv.get('amb_cls_prob') is not None:
             p_c = float(dv['amb_cls_prob'])
             tr['amb_cls_evals'] = int(tr.get('amb_cls_evals', 0)) + 1
             tr['amb_cls_max'] = max(float(tr.get('amb_cls_max', 0.0)), p_c)
             if dv.get('amb_verified') and dv['vtype'] == 'ambulance':
                 tr['amb_cls_hits'] = int(tr.get('amb_cls_hits', 0)) + 1
+
+    def _reconcile_plate_vtype(self, plate, v_type, dev_role='', amb_has_text=False, amb_verified=False):
+        """Cross-camera plate identity memory:
+        - Never let unverified orphan detections save as 'ambulance'.
+        - If a plate already entered as 'ambulance', keep it 'ambulance' on exit even if rear cues are hidden.
+        - If a plate already entered as 'car'/'auto'/'bike', block exit camera from flipping it to 'ambulance'
+          unless explicit AMBULANCE text/OCR is detected."""
+        vt = normalize_vehicle_type(v_type)
+        if vt == 'ambulance' and not amb_verified:
+            vt = 'car'
+        if not plate:
+            return vt
+        try:
+            prev_vt, _prev_role = self.store.get_recent_plate_identity(plate)
+        except Exception:
+            prev_vt = None
+        if prev_vt == 'ambulance' and vt != 'ambulance':
+            return 'ambulance'
+        if prev_vt in ('car', 'auto', 'bike') and vt == 'ambulance' and str(dev_role or '').lower() == 'exit' and not amb_has_text:
+            return prev_vt
+        return vt
 
     def _resolve_track_type_from_track(self, tr):
         type_scores = tr.get('type_scores')
@@ -6887,8 +7033,7 @@ class Engine:
         amb_w = float(type_scores.get('ambulance', 0.0))
         car_w = float(type_scores.get('car', 0.0))
         allow_amb = (
-            (bool(tr.get('amb_verified')) and amb_cnt >= 1 and amb_w >= max(0.55, car_w * 0.70))
-            or (amb_cnt >= 3 and amb_cnt > car_cnt and amb_w >= max(1.90, car_w * 1.35))
+            bool(tr.get('amb_verified')) and amb_cnt >= 1 and amb_w >= max(0.55, car_w * 0.70)
         )
         cls_evals = int(tr.get('amb_cls_evals', 0))
         cls_hits = int(tr.get('amb_cls_hits', 0))
@@ -7033,6 +7178,7 @@ class Engine:
                 'cls_scores': v.get('cls_scores'),
                 'raw_amb': v.get('raw_amb', 0.0),
                 'amb_verified': bool(v.get('amb_verified')),
+                'amb_has_text': bool(v.get('amb_has_text')),
                 'amb_cls_prob': v.get('amb_cls_prob'),
                 'diag': float(np.hypot(vw, vh)),
                 'matched_dets': []
@@ -7165,6 +7311,7 @@ class Engine:
                 'best_plate_q': 0.0,
                 'best_plate_offset': None,
                 'amb_verified': False,
+                'amb_has_text': False,
                 'amb_cls_evals': 0,
                 'amb_cls_hits': 0,
                 'amb_cls_max': 0.0,
@@ -7240,6 +7387,14 @@ class Engine:
                     continue
                 tr['type_confirmed'] = True
                 v_type = self._resolve_track_type_from_track(tr)
+                if tr.get('plate'):
+                    v_type = self._reconcile_plate_vtype(
+                        tr['plate'], v_type,
+                        dev_role=('exit' if direction in ('outgoing', 'basement_outgoing') else 'entry'),
+                        amb_has_text=bool(tr.get('amb_has_text')),
+                        amb_verified=bool(tr.get('amb_verified')),
+                    )
+                    tr['resolved_type'] = v_type
                 coactive = tuple(p for other_tid, p in visible_plates_by_tid.items() if other_tid != tid)
                 want_amb_photo = False
                 vbox_snap, pbox_snap, cur_q = None, None, 0.0
@@ -8700,7 +8855,13 @@ class Engine:
                         can_save_miss = (tr['misses'] == 0) or (tr['misses'] == 1 and tr.get('best_photo_jpeg') is not None)
                         if dev_anpr and tr.get('plate_confirmed') and tr.get('plate') and can_save_miss:
                             plate = tr['plate']
-                            v_type = tr.get('resolved_type', 'car')
+                            v_type = self._reconcile_plate_vtype(
+                                plate, tr.get('resolved_type', 'car'),
+                                dev_role=dev_role,
+                                amb_has_text=bool(tr.get('amb_has_text')),
+                                amb_verified=bool(tr.get('amb_verified')),
+                            )
+                            tr['resolved_type'] = v_type
                             coactive = {p for o_tid, p in visible_plates.items() if o_tid != tid}
                             best_det = tr.get('best_plate_det') or {}
                             det_score = float(best_det.get('score', tr['best_score']))
@@ -8756,7 +8917,13 @@ class Engine:
                             pre_sid_r = uuid.uuid4().hex
                             worker['seen'][r_plate] = now
                             rtr['sighting_id'] = pre_sid_r
-                            v_type_r = rtr.get('resolved_type', 'car')
+                            v_type_r = self._reconcile_plate_vtype(
+                                r_plate, rtr.get('resolved_type', 'car'),
+                                dev_role=dev_role,
+                                amb_has_text=bool(rtr.get('amb_has_text')),
+                                amb_verified=bool(rtr.get('amb_verified')),
+                            )
+                            rtr['resolved_type'] = v_type_r
                             rtr['sighting_plate'] = r_plate
                             rtr['sighting_vtype'] = v_type_r
                             sighting_ops.append((
@@ -8802,7 +8969,12 @@ class Engine:
                             continue
                         worker['seen'][can_plate] = now
                         pre_sid_o = uuid.uuid4().hex
-                        ov_type = normalize_vehicle_type(det.get('vehicle_name'))
+                        ov_type = self._reconcile_plate_vtype(
+                            can_plate, det.get('vehicle_name'),
+                            dev_role=dev_role,
+                            amb_has_text=bool(det.get('amb_has_text')),
+                            amb_verified=bool(det.get('amb_verified')),
+                        )
                         sighting_ops.append((
                             'insert_orphan', can_plate, det['score'], now_ms,
                             det.get('vehicle_bbox'), det['bbox'], ov_type, pre_sid_o
