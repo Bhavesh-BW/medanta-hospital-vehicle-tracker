@@ -1609,11 +1609,58 @@ class Detector:
             except Exception as e:
                 print(f"[Detector] PP-OCRv4 load error: {e}")
 
+        # 3B. Specialist Indian License Plate Recognizer (Awiros PP-OCRv5 SVTR_HGNet, 558k Indian 1-row & 2-row plates)
+        self.awiros_ort = None
+        self.awiros_in = None
+        self.awiros_out = None
+        self.awiros_chars = []
+        self._awiros_lock = threading.Lock()
+        aw_eng = 'None'
+        aw_onnx = next(
+            (p for p in (
+                MODELS / 'awiros_anpr_ocr_slim.onnx',
+                MODELS / 'awiros_anpr_ocr.onnx',
+                ROOT / 'awiros_anpr_ocr_slim.onnx',
+                ROOT / 'awiros_anpr_ocr.onnx',
+            ) if p.is_file()),
+            None,
+        )
+        aw_dict = next(
+            (p for p in (
+                MODELS / 'awiros_en_dict.txt',
+                ROOT / 'awiros_en_dict.txt',
+            ) if p.is_file()),
+            None,
+        )
+        if ort is not None and aw_onnx is not None and aw_dict is not None:
+            try:
+                with open(aw_dict, 'r', encoding='utf-8') as f:
+                    aw_lines = [line.strip('\r\n') for line in f.readlines() if line.strip('\r\n')]
+                self.awiros_chars = ['blank'] + aw_lines + [' ']
+                aw_opts = ort.SessionOptions()
+                aw_opts.log_severity_level = 3
+                aw_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                avail_p = ort.get_available_providers()
+                aw_provs = []
+                if 'CUDAExecutionProvider' in avail_p:
+                    # Use cudnn_conv_algo_search='DEFAULT' for exact Blackwell/Ampere numerical parity
+                    aw_provs.append(('CUDAExecutionProvider', {'cudnn_conv_algo_search': 'DEFAULT'}))
+                aw_provs.append('CPUExecutionProvider')
+                aw_sess = ort.InferenceSession(str(aw_onnx), aw_opts, providers=aw_provs)
+                self.awiros_in = aw_sess.get_inputs()[0].name
+                self.awiros_out = aw_sess.get_outputs()[0].name
+                aw_sess.run([self.awiros_out], {self.awiros_in: np.zeros((1, 3, 48, 320), dtype=np.float32)})
+                self.awiros_ort = aw_sess
+                aw_eng = f"ONNXRuntime ({aw_sess.get_providers()[0]})"
+                print(f"[Detector] Successfully loaded Awiros Indian ANPR-OCR engine ({aw_onnx.name}, Engine: {aw_eng})", flush=True)
+            except Exception as e:
+                print(f"[Detector] Awiros Indian ANPR-OCR load error: {e}", flush=True)
+
         # Fallback CRNN recognizer
         crnn_path = MODELS / 'text_recognition_CRNN_EN_2023feb_fp16.onnx'
         self.recognizer_crnn = cv2.dnn.readNet(str(crnn_path)) if crnn_path.is_file() else None
         veh_mode = f"{self.vehicle_detector.num_classes}-class" if self.vehicle_detector.is_custom else "COCO"
-        print(f"[Detector] Engines Summary -> Veh: {veh_mode} | DBNet: {db_eng} | YuNet: {yn_eng} | PP-OCRv4: {ocr_eng}", flush=True)
+        print(f"[Detector] Engines Summary -> Veh: {veh_mode} | DBNet: {db_eng} | YuNet: {yn_eng} | PP-OCRv4: {ocr_eng} | Awiros-IN: {aw_eng}", flush=True)
 
         # Precomputed night/glare recovery lookup tables & CLAHE (zero per-frame alloc cost)
         self._lut_dark = np.array([min(255, int(((i / 255.0) ** 1.75) * 255.0)) for i in range(256)], dtype=np.uint8)
@@ -1889,6 +1936,129 @@ class Detector:
         crop = self._warp_plate_crop(image, quad)
         return self._ocr_crop_detail(crop)
 
+    @staticmethod
+    def _deskew_plate_crop(bgr):
+        """Straighten perspective-tilted plate crops (1.5-28 deg) and trim dark bumper borders."""
+        if bgr is None or bgr.size == 0:
+            return bgr, 0.0
+        h, w = bgr.shape[:2]
+        if h < 14 or w < 32:
+            return bgr, 0.0
+        try:
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+            eq = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4)).apply(gray)
+            _, th = cv2.threshold(eq, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            cnts, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not cnts:
+                return bgr, 0.0
+            c = max(cnts, key=cv2.contourArea)
+            if cv2.contourArea(c) < 0.18 * w * h:
+                return bgr, 0.0
+            (cx, cy), (rw, rh), angle = cv2.minAreaRect(c)
+            if rw < rh:
+                rw, rh = rh, rw
+                angle += 90.0
+            if angle > 45.0:
+                angle -= 90.0
+            if angle < -45.0:
+                angle += 90.0
+            if abs(angle) < 1.5 or abs(angle) > 28.0:
+                return bgr, 0.0
+            M = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
+            rot = cv2.warpAffine(bgr, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+            x1 = max(0, int(cx - rw * 0.52))
+            y1 = max(0, int(cy - rh * 0.55))
+            x2 = min(w, int(cx + rw * 0.52))
+            y2 = min(h, int(cy + rh * 0.55))
+            crop = rot[y1:y2, x1:x2]
+            if crop.size > 0 and crop.shape[0] >= 10 and crop.shape[1] >= 24:
+                return crop, float(angle)
+        except Exception:
+            pass
+        return bgr, 0.0
+
+    def _infer_awiros_plate(self, bgr):
+        """Run Awiros Indian ANPR-OCR (native 1-row & 2-row) with zero-post-norm gray padding."""
+        if self.awiros_ort is None or bgr is None or bgr.size == 0:
+            return '', 0.0
+        ih, iw = bgr.shape[:2]
+        if ih < 6 or iw < 12:
+            return '', 0.0
+        h, w = 48, 320
+        nw = max(1, min(int(iw * (h / float(ih))), w))
+        rsz = cv2.resize(bgr, (nw, h))
+        x = (rsz.astype(np.float32) / 255.0 - 0.5) / 0.5
+        if nw < w:
+            pad = np.zeros((h, w, 3), dtype=np.float32)
+            pad[:, :nw, :] = x
+            x = pad
+        blob = np.ascontiguousarray(x.transpose(2, 0, 1)[None, ...])
+        with self._awiros_lock:
+            out = self.awiros_ort.run([self.awiros_out], {self.awiros_in: blob})[0]
+        preds = out[0]
+        idxs = preds.argmax(axis=-1)
+        probs = preds.max(axis=-1)
+        chars_l = self.awiros_chars
+        res, confs = [], []
+        for i, idx in enumerate(idxs):
+            if idx > 0 and (i == 0 or idx != idxs[i - 1]) and idx < len(chars_l):
+                ch = chars_l[idx]
+                if ch.strip():
+                    res.append(ch)
+                    confs.append(float(probs[i]))
+        if not res:
+            return '', 0.0
+        return ''.join(res).upper(), float(np.mean(confs))
+
+    def verify_indian_plate(self, plate_img_or_jpeg, fallback_plate, fallback_conf=0.0):
+        """Refine a detected plate using Awiros Indian ANPR-OCR + auto-deskew (runs off camera thread)."""
+        fb_plate = str(fallback_plate or '').upper()
+        fb_conf = float(fallback_conf or 0.0)
+        if self.awiros_ort is None or plate_img_or_jpeg is None:
+            return fb_plate, fb_conf
+        try:
+            if isinstance(plate_img_or_jpeg, (bytes, bytearray)):
+                bgr = cv2.imdecode(np.frombuffer(plate_img_or_jpeg, np.uint8), cv2.IMREAD_COLOR)
+            else:
+                bgr = plate_img_or_jpeg
+            if bgr is None or bgr.size == 0:
+                return fb_plate, fb_conf
+
+            ds_crop, ang = self._deskew_plate_crop(bgr)
+            best_norm, best_conf = None, 0.0
+            candidates = [ds_crop] if abs(ang) >= 1.5 else [bgr]
+            if abs(ang) >= 1.5:
+                candidates.append(bgr)
+
+            for ci, c_img in enumerate(candidates):
+                raw_t, raw_c = self._infer_awiros_plate(c_img)
+                if not raw_t or len(raw_t) < 4 or is_garbage_text(raw_t) or raw_c < 0.60:
+                    continue
+                norm_t = fix_plate(raw_t, ocr_conf=raw_c)
+                if norm_t:
+                    norm_up = norm_t.upper()
+                    is_strict = bool(STRICT_RE.match(norm_up.lower()))
+                    rank = raw_c + (0.06 if is_strict else 0.0)
+                    best_rank = best_conf + (0.06 if (best_norm and STRICT_RE.match(best_norm.lower())) else 0.0)
+                    if best_norm is None or rank > best_rank:
+                        best_norm, best_conf = norm_up, raw_c
+                    if ci == 0 and is_strict and raw_c >= 0.96:
+                        break
+
+            if not best_norm:
+                return fb_plate, fb_conf
+
+            fb_strict = bool(fb_plate and STRICT_RE.match(fb_plate.lower()))
+            aw_strict = bool(STRICT_RE.match(best_norm.lower()))
+            if best_norm == fb_plate:
+                return fb_plate, round(max(fb_conf, best_conf), 3)
+            # Accept Awiros correction when confident Indian format OR clearly stronger than PP-OCRv4
+            if (aw_strict and best_conf >= 0.85) or (aw_strict and not fb_strict and best_conf >= 0.72) or (best_conf >= fb_conf + 0.06 and best_conf >= 0.80):
+                return best_norm, round(max(best_conf, fb_conf), 3)
+        except Exception:
+            pass
+        return fb_plate, fb_conf
+
     def _ocr_multi_exposure_variants(self, crop):
         """Yield enhanced plate crop variants targeting headlight white-out, red taillight bloom, and shadows."""
         # 1. Darken overexposed white HSRP plates near headlights / plate LEDs
@@ -1950,6 +2120,16 @@ class Detector:
         normalized = fix_plate(raw_text, ocr_conf=ocr_conf) if (raw_text and len(raw_text) >= 4 and not is_garbage_text(raw_text)) else None
         best_norm = normalized if (normalized and ocr_conf >= 0.45) else None
         best_conf = ocr_conf if best_norm else 0.0
+
+        # Fast deskew retry on slanted/medium-confidence PP-OCRv4 reads (< 0.82)
+        if best_norm is None or best_conf < 0.82:
+            ds_crop, ds_ang = self._deskew_plate_crop(crop)
+            if abs(ds_ang) >= 1.5:
+                d_txt, d_conf = self._ocr_crop_detail(ds_crop)
+                if d_txt and len(d_txt) >= 4 and not is_garbage_text(d_txt) and d_conf >= 0.45:
+                    d_norm = fix_plate(d_txt, ocr_conf=d_conf)
+                    if d_norm and (best_norm is None or d_conf > best_conf):
+                        best_norm, best_conf = d_norm, d_conf
 
         # Multi-exposure recovery only on weak/failed crops during night, glare, or extreme contrast
         if best_norm is None or best_conf < 0.55:
@@ -8499,6 +8679,8 @@ class Engine:
                             tmap[tid]['best_photo_jpeg'] = ph_b
                             tmap[tid]['best_plate_jpeg'] = pl_b
 
+        awiros_plate_by_tid = {}
+        dev_role_job = str((dev_cfg or {}).get('role') or '').lower()
         for sop in job['sighting_ops']:
             if sop[0] == 'insert':
                 _, tid, plate, conf, ts_ms, vbox, pbox, ph_b, pl_b, v_type, pre_sid = sop
@@ -8507,23 +8689,63 @@ class Engine:
                 elif ph_b is None and pbox is not None and original is not None:
                     ph_b, pl_b = self._encode_sighting_crops(original, vbox, pbox)
                 if ph_b:
+                    aw_changed = False
+                    if pl_b and self.detector is not None and getattr(self.detector, 'awiros_ort', None) is not None:
+                        aw_p, aw_c = self.detector.verify_indian_plate(pl_b, plate, conf)
+                        if aw_p and aw_p != plate:
+                            plate, conf = aw_p, aw_c
+                            aw_changed = True
+                            awiros_plate_by_tid[tid] = plate
+                            v_type = self._reconcile_plate_vtype(
+                                plate, v_type, dev_role=dev_role_job,
+                                amb_has_text=False, amb_verified=(v_type == 'ambulance')
+                            )
+                        elif aw_p:
+                            conf = max(float(conf or 0.0), float(aw_c or 0.0))
+                            awiros_plate_by_tid[tid] = plate
                     sid = self.store.save_sighting(stream, plate, conf, ts_ms, ph_b, pl_b, v_type, sid=pre_sid)
                     with self.lock:
                         self.stats['sightings'] += 1
-                        tr_cur = self.workers.get(stream, {}).get('tracks', {}).get(tid)
+                        w_cur = self.workers.get(stream, {})
+                        if aw_changed:
+                            w_cur.setdefault('seen', {})[plate] = time.monotonic()
+                        tr_cur = w_cur.get('tracks', {}).get(tid)
                         if tr_cur:
                             tr_cur['sighting_id'] = sid
+                            if tid in awiros_plate_by_tid:
+                                tr_cur['awiros_verified'] = True
+                                if aw_changed:
+                                    tr_cur['plate'] = plate
+                                    tr_cur['sighting_plate'] = plate
+                                    tr_cur['saved_plate'] = plate
+                                    tr_cur['resolved_type'] = v_type
+                                    tr_cur['sighting_vtype'] = v_type
                             if pl_b:
                                 tr_cur['stand_best_plate_jpeg'] = pl_b
                             tr_cur['best_photo_jpeg'] = None
                             tr_cur['best_plate_jpeg'] = None
             elif sop[0] == 'update':
                 _, tid, sid, plate, v_type, conf = sop
+                with self.lock:
+                    tr_u = self.workers.get(stream, {}).get('tracks', {}).get(tid)
+                    aw_locked_plate = tr_u.get('sighting_plate') if (tr_u and tr_u.get('awiros_verified')) else None
+                if aw_locked_plate:
+                    plate = aw_locked_plate
                 self.store.update_sighting(sid, plate=plate, vehicle_type=v_type, confidence=conf)
             elif sop[0] == 'insert_orphan':
                 _, plate, conf, ts_ms, vbox, pbox, v_type, pre_sid = sop
                 ph_b, pl_b = self._encode_sighting_crops(original, vbox, pbox)
                 if ph_b:
+                    if pl_b and self.detector is not None and getattr(self.detector, 'awiros_ort', None) is not None:
+                        aw_p, aw_c = self.detector.verify_indian_plate(pl_b, plate, conf)
+                        if aw_p and aw_p != plate:
+                            plate, conf = aw_p, aw_c
+                            v_type = self._reconcile_plate_vtype(
+                                plate, v_type, dev_role=dev_role_job,
+                                amb_has_text=False, amb_verified=(v_type == 'ambulance')
+                            )
+                        elif aw_p:
+                            conf = max(float(conf or 0.0), float(aw_c or 0.0))
                     self.store.save_sighting(stream, plate, conf, ts_ms, ph_b, pl_b, v_type, sid=pre_sid)
                     with self.lock:
                         self.stats['sightings'] += 1
@@ -8532,6 +8754,8 @@ class Engine:
         for op in job['track_db_ops']:
             if op[0] == 'insert':
                 _, tid, direction, v_type, plate, conf, first_ts, coactive = op[:8]
+                if tid in awiros_plate_by_tid:
+                    plate = awiros_plate_by_tid[tid]
                 vbox_op, pbox_op = op[8:10] if len(op) >= 10 else (None, None)
                 pre_vc_id = op[10] if len(op) >= 11 else pre_vc_ids.get(tid)
                 ph_b, pl_b = self._encode_alert_crops(original, vbox_op, pbox_op) if vbox_op else (None, None)
@@ -8550,6 +8774,8 @@ class Engine:
                             tr_m['db_id'] = row_id
             elif op[0] == 'update':
                 _, tid, row_id, v_type, plate, conf, coactive = op[:7]
+                if tid in awiros_plate_by_tid:
+                    plate = awiros_plate_by_tid[tid]
                 vbox_op, pbox_op = op[7:9] if len(op) >= 9 else (None, None)
                 eff_id = self._vc_alias.get(row_id, row_id)
                 ph_b, pl_b = self._encode_alert_crops(original, vbox_op, pbox_op) if vbox_op else (None, None)
