@@ -2606,20 +2606,62 @@ class Store:
         pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db_path = str(path)
         self._is_memory = (self.db_path == ':memory:' or 'mode=memory' in self.db_path)
+        if self._is_memory:
+            self.config_db_path = ':memory:'
+            self.photos_db_path = ':memory:'
+        else:
+            p_obj = pathlib.Path(self.db_path)
+            suf = p_obj.suffix or '.db'
+            self.config_db_path = str(p_obj.with_name(f"{p_obj.stem}_config{suf}"))
+            self.photos_db_path = str(p_obj.with_name(f"{p_obj.stem}_photos{suf}"))
+
+        def _configure_sqlite(conn, cache_kb=-32768, mmap_bytes=268435456):
+            conn.execute('PRAGMA journal_mode=WAL')
+            for _pragma in (
+                'PRAGMA synchronous=NORMAL',
+                'PRAGMA temp_store=MEMORY',
+                f'PRAGMA cache_size={cache_kb}',
+                f'PRAGMA mmap_size={mmap_bytes}',
+                'PRAGMA busy_timeout=30000',
+            ):
+                try:
+                    conn.execute(_pragma)
+                except Exception:
+                    pass
+
+        # 1. Records DB (lightweight metadata: sightings_meta, visits, vehicle_counts, alerts, overcrowding)
         self.db = sqlite3.connect(path, check_same_thread=False)
-        self.db.execute('PRAGMA journal_mode=WAL')
-        for _pragma in (
-            'PRAGMA synchronous=NORMAL',
-            'PRAGMA temp_store=MEMORY',
-            'PRAGMA cache_size=-32768',
-            'PRAGMA mmap_size=268435456',
-            'PRAGMA busy_timeout=30000',
-        ):
-            try:
-                self.db.execute(_pragma)
-            except Exception:
-                pass
+        _configure_sqlite(self.db, cache_kb=-32768, mmap_bytes=268435456)
         self.lock = threading.RLock()
+
+        # 2. Config DB (tiny ~50KB dedicated DB: devices & settings/rules — zero lock contention with records!)
+        self.config_db = sqlite3.connect(self.config_db_path, check_same_thread=False)
+        _configure_sqlite(self.config_db, cache_kb=-4096, mmap_bytes=16777216)
+        self.config_lock = threading.RLock()
+
+        # 3. Photos DB (dedicated async JPEG BLOB store + RAM hot cache — never blocks records or config!)
+        self.photos_db = sqlite3.connect(self.photos_db_path, check_same_thread=False)
+        _configure_sqlite(self.photos_db, cache_kb=-16384, mmap_bytes=134217728)
+        self.photos_lock = threading.RLock()
+        self.photos_ro_lock = threading.RLock()
+        self.photos_ro_db = None
+        if not self._is_memory:
+            try:
+                p_uri = pathlib.Path(self.photos_db_path).resolve().as_uri() + '?mode=ro'
+                self.photos_ro_db = sqlite3.connect(p_uri, uri=True, check_same_thread=False)
+                for _pragma in ('PRAGMA temp_store=MEMORY', 'PRAGMA cache_size=-8192', 'PRAGMA busy_timeout=15000'):
+                    try:
+                        self.photos_ro_db.execute(_pragma)
+                    except Exception:
+                        pass
+            except Exception:
+                self.photos_ro_db = None
+
+        self._photo_queue = queue.Queue(maxsize=512)
+        self._photo_mem = collections.OrderedDict()
+        self._photo_mem_lock = threading.Lock()
+        self._photo_mem_max = 96
+
         self._ro_pool_max = 8
         self._ro_conns = []
         self._ro_rr = 0
@@ -2629,13 +2671,64 @@ class Store:
         self._has_visits_fts = False
         self._max_visit_last_ts = 0
         self._cache_lock = threading.Lock()
-        self._versions = {'meta': 0, 'sightings': 0, 'vc': 0, 'amb': 0, 'alerts': 0, 'crowd': 0}
+        self._versions = {'meta': 0, 'devices': 0, 'rules': 0, 'sightings': 0, 'vc': 0, 'amb': 0, 'alerts': 0, 'crowd': 0}
         self._cache = {}
         self._inflight = {}
         self._devices_cache = None
         self._rules_cache = None
         self._sightings_cols = None
         self._devices_cols = None
+
+        # Initialize Photos DB schema + start dedicated async photo-writer thread
+        with self.photos_lock:
+            self.photos_db.executescript('''
+                CREATE TABLE IF NOT EXISTS sighting_photos(id TEXT PRIMARY KEY, photo BLOB, plate_photo BLOB, ts INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS sp_ts ON sighting_photos(ts);
+                CREATE TABLE IF NOT EXISTS vc_photos(id TEXT PRIMARY KEY, photo BLOB, plate_photo BLOB, ts INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS vcp2_ts ON vc_photos(ts);
+                CREATE TABLE IF NOT EXISTS alert_photos(id TEXT PRIMARY KEY, photo BLOB, plate_photo BLOB, ts INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS ap_ts ON alert_photos(ts);
+                CREATE TABLE IF NOT EXISTS crowd_photos(id TEXT PRIMARY KEY, snapshot BLOB, ts INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS cp_ts ON crowd_photos(ts);
+            ''')
+            self.photos_db.commit()
+        self._photo_thread = threading.Thread(target=self._photo_writer_loop, daemon=True)
+        self._photo_thread.start()
+
+        # Initialize Config DB schema (devices + settings)
+        with self.config_lock:
+            self.config_db.executescript('''
+                CREATE TABLE IF NOT EXISTS devices(stream TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, anpr INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, url TEXT DEFAULT '', masks TEXT DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, gate_group TEXT DEFAULT '', count_enabled INTEGER NOT NULL DEFAULT 1, crowd_detection INTEGER NOT NULL DEFAULT 0, crowd_email_to TEXT DEFAULT '', long_stay_enabled INTEGER NOT NULL DEFAULT 0, long_stay_limit_min INTEGER DEFAULT NULL, standing_enabled INTEGER NOT NULL DEFAULT 0, standing_limit_min INTEGER DEFAULT NULL, standing_zone TEXT DEFAULT '', standing_email_to TEXT DEFAULT '', speed_enabled INTEGER NOT NULL DEFAULT 0, speed_limit_kmh REAL DEFAULT NULL, speed_calib TEXT DEFAULT '', speed_email_to TEXT DEFAULT '', reserved_zones TEXT DEFAULT '[]', master_zone_enabled INTEGER NOT NULL DEFAULT 0, master_zone TEXT DEFAULT '');
+                CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            ''')
+            for col, col_def in [
+                ("url", "TEXT DEFAULT ''"),
+                ("masks", "TEXT DEFAULT '[]'"),
+                ("enabled", "INTEGER NOT NULL DEFAULT 1"),
+                ("gate_group", "TEXT DEFAULT ''"),
+                ("count_enabled", "INTEGER NOT NULL DEFAULT 1"),
+                ("crowd_detection", "INTEGER NOT NULL DEFAULT 0"),
+                ("crowd_email_to", "TEXT DEFAULT ''"),
+                ("long_stay_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("long_stay_limit_min", "INTEGER DEFAULT NULL"),
+                ("standing_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("standing_limit_min", "INTEGER DEFAULT NULL"),
+                ("standing_zone", "TEXT DEFAULT ''"),
+                ("standing_email_to", "TEXT DEFAULT ''"),
+                ("speed_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("speed_limit_kmh", "REAL DEFAULT NULL"),
+                ("speed_calib", "TEXT DEFAULT ''"),
+                ("speed_email_to", "TEXT DEFAULT ''"),
+                ("reserved_zones", "TEXT DEFAULT '[]'"),
+                ("master_zone_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("master_zone", "TEXT DEFAULT ''"),
+            ]:
+                try:
+                    self.config_db.execute(f"ALTER TABLE devices ADD COLUMN {col} {col_def}")
+                except Exception:
+                    pass
+            self.config_db.commit()
+            self._devices_cols = [r[1] for r in self.config_db.execute('PRAGMA table_info(devices)').fetchall()]
         with self.lock:
             self.db.executescript('''
                 CREATE TABLE IF NOT EXISTS devices(stream TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, anpr INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, url TEXT DEFAULT '', masks TEXT DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, gate_group TEXT DEFAULT '', count_enabled INTEGER NOT NULL DEFAULT 1, crowd_detection INTEGER NOT NULL DEFAULT 0, crowd_email_to TEXT DEFAULT '', long_stay_enabled INTEGER NOT NULL DEFAULT 0, long_stay_limit_min INTEGER DEFAULT NULL, standing_enabled INTEGER NOT NULL DEFAULT 0, standing_limit_min INTEGER DEFAULT NULL, standing_zone TEXT DEFAULT '', standing_email_to TEXT DEFAULT '', speed_enabled INTEGER NOT NULL DEFAULT 0, speed_limit_kmh REAL DEFAULT NULL, speed_calib TEXT DEFAULT '', speed_email_to TEXT DEFAULT '', reserved_zones TEXT DEFAULT '[]', master_zone_enabled INTEGER NOT NULL DEFAULT 0, master_zone TEXT DEFAULT '');
@@ -2772,6 +2865,9 @@ class Store:
                 ("vehicle_counts", "merged_streams", "TEXT DEFAULT ''"),
                 ("vehicle_counts", "has_photo", "INTEGER NOT NULL DEFAULT 0"),
                 ("vehicle_counts", "has_plate_photo", "INTEGER NOT NULL DEFAULT 0"),
+                ("vehicle_alerts", "has_photo", "INTEGER NOT NULL DEFAULT 0"),
+                ("vehicle_alerts", "has_plate_photo", "INTEGER NOT NULL DEFAULT 0"),
+                ("overcrowding_events", "has_snapshot", "INTEGER NOT NULL DEFAULT 0"),
             ]:
                 try:
                     self.db.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {col_def}")
@@ -2787,7 +2883,6 @@ class Store:
                 )
             except Exception:
                 pass
-            self._devices_cols = [r[1] for r in self.db.execute('PRAGMA table_info(devices)').fetchall()]
             self._sightings_cols = [r[1] for r in self.db.execute('PRAGMA table_info(sightings)').fetchall()]
             # Clear any transient standing or overcrowding rows left over from an earlier process run
             try:
@@ -2803,24 +2898,46 @@ class Store:
                 self.db.commit()
             except Exception:
                 pass
+            # Auto-migrate existing devices & settings from legacy single DB into dedicated config.db (<5ms)
             try:
-                cur_dev = self.db.cursor()
-                cur_dev.execute("SELECT COUNT(*) FROM devices")
-                if cur_dev.fetchone()[0] == 0:
+                with self.config_lock:
+                    cfg_dev_cnt = self.config_db.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
+                    if cfg_dev_cnt == 0:
+                        leg_cols = [r[1] for r in self.db.execute('PRAGMA table_info(devices)').fetchall()]
+                        common_cols = [c for c in leg_cols if c in self._devices_cols]
+                        if common_cols:
+                            leg_rows = self.db.execute(f"SELECT {','.join(common_cols)} FROM devices").fetchall()
+                            if leg_rows:
+                                ph_d = ','.join(['?'] * len(common_cols))
+                                self.config_db.executemany(
+                                    f"INSERT OR IGNORE INTO devices({','.join(common_cols)}) VALUES({ph_d})",
+                                    leg_rows
+                                )
+                    cfg_set_cnt = self.config_db.execute("SELECT COUNT(*) FROM settings").fetchone()[0]
+                    if cfg_set_cnt == 0:
+                        leg_settings = self.db.execute("SELECT key, value FROM settings").fetchall()
+                        if leg_settings:
+                            self.config_db.executemany(
+                                "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)",
+                                leg_settings
+                            )
+                    self.config_db.commit()
+                    final_dev_cnt = self.config_db.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
+                if final_dev_cnt == 0:
                     for d in DEFAULT_VEHICLE_DEVICES:
                         self.add_device(d['stream'], d['name'], d['role'], d['anpr'], d['url'])
             except Exception as e:
-                print("Default devices seed note:", e)
+                print("Config DB migration/seed note:", e)
             self._sync_sightings_meta()
             sm_cnt = self.db.execute("SELECT COUNT(*) FROM sightings_meta").fetchone()[0]
             vis_cnt = self.db.execute("SELECT COUNT(*) FROM visits").fetchone()[0]
-            ver_row = self.db.execute("SELECT value FROM settings WHERE key='visits_schema_v'").fetchone()
-            schema_ver = ver_row[0] if ver_row else None
+            schema_ver = self.setting('visits_schema_v', None)
             if schema_ver != '1' or (sm_cnt > 0 and vis_cnt == 0):
                 self.rebuild_visits()
-                self.db.execute("INSERT INTO settings VALUES('visits_schema_v','1') ON CONFLICT(key) DO UPDATE SET value='1'")
-                self.db.commit()
+                self.set_setting('visits_schema_v', '1')
             self._max_visit_last_ts = int(self.db.execute("SELECT COALESCE(MAX(last_ts), 0) FROM visits").fetchone()[0] or 0)
+        if not self._is_memory:
+            print(f"[Store] 3-DB ready -> config={pathlib.Path(self.config_db_path).name} | records={pathlib.Path(self.db_path).name} | photos={pathlib.Path(self.photos_db_path).name} (async)", flush=True)
     def _read_conn(self):
         """Return a pooled read-only WAL connection and its per-connection RLock (bounded pool to prevent FD/RAM leaks under ThreadingHTTPServer)."""
         if self._is_memory or self._closed:
@@ -2868,8 +2985,193 @@ class Store:
             return slot
         except Exception:
             return self.db, self.lock
+    def _photo_writer_loop(self):
+        """Dedicated background writer for photos.db (batched commits so JPEG BLOBs never stall records.db or config.db)."""
+        while True:
+            try:
+                first = self._photo_queue.get()
+            except Exception:
+                return
+            if first is None:
+                self._photo_queue.task_done()
+                return
+            batch = [first]
+            while len(batch) < 16:
+                try:
+                    nxt = self._photo_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if nxt is None:
+                    self._photo_queue.task_done()
+                    # Commit accumulated batch then exit cleanly
+                    try:
+                        self._apply_photo_batch(batch)
+                    except Exception:
+                        pass
+                    for _ in batch:
+                        self._photo_queue.task_done()
+                    return
+                batch.append(nxt)
+            try:
+                self._apply_photo_batch(batch)
+            except Exception as exc:
+                print(f"[Store] async photo writer notice: {exc}", flush=True)
+            finally:
+                for _ in batch:
+                    self._photo_queue.task_done()
+
+    def _apply_photo_batch(self, batch):
+        with self.photos_lock:
+            if self._closed:
+                return
+            for op in batch:
+                action = op[0]
+                if action == 'sighting':
+                    _, sid, ts_val, photo, plate_photo = op
+                    ex = self.photos_db.execute('SELECT photo, plate_photo FROM sighting_photos WHERE id=?', (sid,)).fetchone()
+                    ph = photo if photo is not None else (ex[0] if ex else None)
+                    pl = plate_photo if plate_photo is not None else (ex[1] if ex else None)
+                    self.photos_db.execute(
+                        'INSERT OR REPLACE INTO sighting_photos(id, photo, plate_photo, ts) VALUES(?,?,?,?)',
+                        (sid, ph, pl, int(ts_val))
+                    )
+                elif action == 'vc':
+                    _, row_id, ts_val, photo, plate_photo, merge_larger = op
+                    ex = self.photos_db.execute('SELECT LENGTH(photo), photo, plate_photo FROM vc_photos WHERE id=?', (row_id,)).fetchone()
+                    ex_len = int(ex[0] or 0) if ex else 0
+                    ex_ph = ex[1] if ex else None
+                    ex_pl = ex[2] if ex else None
+                    if merge_larger:
+                        best_ph = photo if (photo and (ex_ph is None or len(photo) >= int(ex_len * 0.85))) else ex_ph
+                    else:
+                        best_ph = photo if photo is not None else ex_ph
+                    best_pl = plate_photo if plate_photo is not None else ex_pl
+                    if best_ph or best_pl:
+                        self.photos_db.execute(
+                            'INSERT OR REPLACE INTO vc_photos(id, photo, plate_photo, ts) VALUES(?,?,?,?)',
+                            (row_id, best_ph, best_pl, int(ts_val))
+                        )
+                elif action == 'vc_del':
+                    _, row_id = op
+                    self.photos_db.execute('DELETE FROM vc_photos WHERE id=?', (row_id,))
+                elif action == 'alert':
+                    _, aid, ts_val, photo, plate_photo = op
+                    ex = self.photos_db.execute('SELECT photo, plate_photo FROM alert_photos WHERE id=?', (aid,)).fetchone()
+                    ph = photo if photo is not None else (ex[0] if ex else None)
+                    pl = plate_photo if plate_photo is not None else (ex[1] if ex else None)
+                    if ph or pl:
+                        self.photos_db.execute(
+                            'INSERT OR REPLACE INTO alert_photos(id, photo, plate_photo, ts) VALUES(?,?,?,?)',
+                            (aid, ph, pl, int(ts_val))
+                        )
+                elif action == 'crowd':
+                    _, eid, ts_val, snapshot = op
+                    if snapshot is not None:
+                        self.photos_db.execute(
+                            'INSERT OR REPLACE INTO crowd_photos(id, snapshot, ts) VALUES(?,?,?)',
+                            (eid, snapshot, int(ts_val))
+                        )
+                elif action == 'crowd_clear':
+                    self.photos_db.execute('DELETE FROM crowd_photos')
+                elif action == 'prune':
+                    _, cutoff_30, cutoff_90 = op
+                    self.photos_db.execute('DELETE FROM sighting_photos WHERE ts<?', (cutoff_30,))
+                    self.photos_db.execute('DELETE FROM vc_photos WHERE ts<?', (cutoff_30,))
+                    self.photos_db.execute('DELETE FROM crowd_photos WHERE ts<?', (cutoff_30,))
+                    self.photos_db.execute('DELETE FROM alert_photos WHERE ts<?', (cutoff_90,))
+            self.photos_db.commit()
+
+    def _enqueue_photo(self, kind, row_id, ts_val, photo=None, plate_photo=None, merge_larger=False):
+        if not row_id or (photo is None and plate_photo is None):
+            return
+        mem_key = (kind, str(row_id))
+        with self._photo_mem_lock:
+            prev = self._photo_mem.get(mem_key) or (None, None)
+            if merge_larger and prev[0] is not None and photo is not None:
+                m_ph = photo if len(photo) >= int(len(prev[0]) * 0.85) else prev[0]
+            else:
+                m_ph = photo if photo is not None else prev[0]
+            m_pl = plate_photo if plate_photo is not None else prev[1]
+            self._photo_mem[mem_key] = (m_ph, m_pl)
+            self._photo_mem.move_to_end(mem_key)
+            while len(self._photo_mem) > self._photo_mem_max:
+                self._photo_mem.popitem(last=False)
+        if kind == 'sighting':
+            op = ('sighting', str(row_id), int(ts_val), photo, plate_photo)
+        elif kind == 'vc':
+            op = ('vc', str(row_id), int(ts_val), photo, plate_photo, bool(merge_larger))
+        elif kind == 'alert':
+            op = ('alert', str(row_id), int(ts_val), photo, plate_photo)
+        elif kind == 'crowd':
+            op = ('crowd', str(row_id), int(ts_val), photo)
+        else:
+            return
+        try:
+            self._photo_queue.put_nowait(op)
+        except queue.Full:
+            try:
+                self._apply_photo_batch([op])
+            except Exception:
+                pass
+
+    def _read_photo(self, kind, row_id, col='photo'):
+        if not row_id:
+            return None
+        rid = str(row_id)
+        with self._photo_mem_lock:
+            cached = self._photo_mem.get((kind, rid))
+            if cached is not None:
+                val = cached[1] if col == 'plate_photo' else cached[0]
+                if val is not None:
+                    return bytes(val)
+        tbl_map = {
+            'sighting': ('sighting_photos', 'plate_photo' if col == 'plate_photo' else 'photo'),
+            'vc': ('vc_photos', 'plate_photo' if col == 'plate_photo' else 'photo'),
+            'alert': ('alert_photos', 'plate_photo' if col == 'plate_photo' else 'photo'),
+            'crowd': ('crowd_photos', 'snapshot'),
+        }
+        if kind in tbl_map:
+            ptbl, pcol = tbl_map[kind]
+            pconn = self.photos_ro_db if (self.photos_ro_db is not None and not self._closed) else self.photos_db
+            plock = self.photos_ro_lock if (self.photos_ro_db is not None and not self._closed) else self.photos_lock
+            try:
+                with plock:
+                    prow = pconn.execute(f'SELECT {pcol} FROM {ptbl} WHERE id=?', (rid,)).fetchone()
+                if prow and prow[0]:
+                    return bytes(prow[0])
+            except Exception:
+                pass
+        return None
+
+    def flush_photos(self, timeout=5.0):
+        """Wait until all queued async photo writes have committed to photos.db."""
+        q = getattr(self, '_photo_queue', None)
+        if q is None:
+            return True
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with q.all_tasks_done:
+            while q.unfinished_tasks > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                q.all_tasks_done.wait(timeout=min(0.1, rem))
+        return True
+
     def close(self):
-        """Close all pooled read-only connections and the writer connection safely."""
+        """Flush async photos and close all 3 SQLite DB connections safely."""
+        try:
+            self.flush_photos(timeout=3.0)
+        except Exception:
+            pass
+        try:
+            self._photo_queue.put_nowait(None)
+        except Exception:
+            pass
+        if getattr(self, '_photo_thread', None) is not None:
+            try:
+                self._photo_thread.join(timeout=2.0)
+            except Exception:
+                pass
         self._closed = True
         with self._ro_list_lock:
             ro_list = list(self._ro_conns)
@@ -2882,6 +3184,22 @@ class Store:
                     c.close()
                 except Exception:
                     pass
+        if getattr(self, 'photos_ro_db', None) is not None:
+            with self.photos_ro_lock:
+                try:
+                    self.photos_ro_db.close()
+                except Exception:
+                    pass
+        with self.photos_lock:
+            try:
+                self.photos_db.close()
+            except Exception:
+                pass
+        with self.config_lock:
+            try:
+                self.config_db.close()
+            except Exception:
+                pass
         with self.lock:
             try:
                 self.db.close()
@@ -2934,6 +3252,7 @@ class Store:
             return False
         self._last_prune_mono = now_mono
         cutoff = int((now_ms if now_ms is not None else time.time() * 1000) - 30 * 86400000)
+        cutoff_90 = int((now_ms if now_ms is not None else time.time() * 1000) - 90 * 86400000)
         with self.lock:
             c1 = self.db.execute('DELETE FROM sightings WHERE ts<?', (cutoff,)).rowcount
             self.db.execute('DELETE FROM sightings_meta WHERE ts<?', (cutoff,))
@@ -2941,6 +3260,10 @@ class Store:
             self.db.execute('DELETE FROM passages WHERE ts<?', (cutoff,))
             self.db.execute('DELETE FROM vehicle_count_photos WHERE ts<?', (cutoff,))
             self.db.commit()
+        try:
+            self._photo_queue.put_nowait(('prune', cutoff, cutoff_90))
+        except Exception:
+            pass
         if c1 or c2:
             self._bump_version('sightings')
         return True
@@ -3295,9 +3618,31 @@ class Store:
         with self._cache_lock:
             for k in keys:
                 self._versions[k] = self._versions.get(k, 0) + 1
-            if 'meta' in keys:
+            if 'meta' in keys or 'devices' in keys:
                 self._devices_cache = None
+            if 'meta' in keys or 'rules' in keys:
                 self._rules_cache = None
+    def _schedule_rebuild_visits(self):
+        """Run rebuild_visits() asynchronously on a debounced background thread so config saves never block."""
+        with self._cache_lock:
+            if getattr(self, '_rebuild_running', False):
+                self._rebuild_pending = True
+                return
+            self._rebuild_running = True
+            self._rebuild_pending = False
+        def _bg():
+            while True:
+                try:
+                    self.rebuild_visits()
+                except Exception as exc:
+                    print(f"[Store] background rebuild_visits error: {exc}", flush=True)
+                with self._cache_lock:
+                    if getattr(self, '_rebuild_pending', False):
+                        self._rebuild_pending = False
+                        continue
+                    self._rebuild_running = False
+                    return
+        threading.Thread(target=_bg, daemon=True).start()
     def _ver_snapshot(self, *keys):
         with self._cache_lock:
             return tuple(self._versions.get(k, 0) for k in keys)
@@ -3385,15 +3730,14 @@ class Store:
                 self._inflight.pop(cache_key, None)
                 wait_ev.set()
     def setting(self, key, fallback=None):
-        conn, rlock = self._read_conn()
-        with rlock:
-            row = conn.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+        with self.config_lock:
+            row = self.config_db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
         return row[0] if row else fallback
     def set_setting(self, key, value):
-        with self.lock:
-            self.db.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, str(value)))
-            self.db.commit()
-        self._bump_version('meta')
+        with self.config_lock:
+            self.config_db.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, str(value)))
+            self.config_db.commit()
+        self._bump_version('rules')
     def rules(self):
         with self._cache_lock:
             if self._rules_cache is not None:
@@ -3469,17 +3813,17 @@ class Store:
         new_rules = self.rules()
         if (new_rules.get('visit_gap_min') != prev_rules.get('visit_gap_min')
                 or new_rules.get('exit_grace_min') != prev_rules.get('exit_grace_min')):
-            self.rebuild_visits()
+            self._bump_version('meta')
+            self._schedule_rebuild_visits()
         return new_rules
     def devices(self):
         with self._cache_lock:
             if self._devices_cache is not None:
                 return [dict(d) for d in self._devices_cache]
-        conn, rlock = self._read_conn()
-        with rlock:
-            cols = self._devices_cols or [r[1] for r in conn.execute('PRAGMA table_info(devices)').fetchall()]
+        with self.config_lock:
+            cols = self._devices_cols or [r[1] for r in self.config_db.execute('PRAGMA table_info(devices)').fetchall()]
             self._devices_cols = cols
-            rows = conn.execute(f"SELECT {','.join(cols)} FROM devices ORDER BY created_at").fetchall()
+            rows = self.config_db.execute(f"SELECT {','.join(cols)} FROM devices ORDER BY created_at").fetchall()
         result = []
         for r in rows:
             d = dict(zip(cols, r))
@@ -3542,9 +3886,11 @@ class Store:
         speed_mail = ', '.join(_parse_email_list(speed_email_to))[:240]
         rz_json = normalize_reserved_zones(reserved_zones)
         mz_json = normalize_master_zone(master_zone)
-        with self.lock:
-            cols = self._devices_cols or [r[1] for r in self.db.execute('PRAGMA table_info(devices)').fetchall()]
+        with self.config_lock:
+            cols = self._devices_cols or [r[1] for r in self.config_db.execute('PRAGMA table_info(devices)').fetchall()]
             self._devices_cols = cols
+            prev_row = self.config_db.execute('SELECT role FROM devices WHERE stream=?', (stream,)).fetchone()
+            prev_role = prev_row[0] if prev_row else None
             data_map = {
                 'stream': stream,
                 'name': name,
@@ -3598,33 +3944,39 @@ class Store:
             update_clauses = ','.join([f"{c}=excluded.{c}" for c in active_cols if c != 'stream'])
             sql = f"INSERT INTO devices({col_names}) VALUES({placeholders}) ON CONFLICT(stream) DO UPDATE SET {update_clauses}"
             values = [data_map[c] for c in active_cols]
-            self.db.execute(sql, values)
-            self.db.commit()
-        self._bump_version('meta')
-        conn, rlock = self._read_conn()
-        with rlock:
-            has_sm = conn.execute('SELECT 1 FROM sightings_meta LIMIT 1').fetchone() is not None
-        if has_sm:
-            self.rebuild_visits()
+            self.config_db.execute(sql, values)
+            self.config_db.commit()
+        role_changed = (prev_role is not None and prev_role != role)
+        if role_changed or prev_role is None:
+            self._bump_version('meta', 'devices')
+        else:
+            # Non-role edits live exclusively in config.db — zero lock wait on records.db and zero cache wipe
+            self._bump_version('devices')
+        if role_changed:
+            conn, rlock = self._read_conn()
+            with rlock:
+                has_sm = conn.execute('SELECT 1 FROM sightings_meta LIMIT 1').fetchone() is not None
+            if has_sm:
+                self._schedule_rebuild_visits()
         return [d for d in self.devices() if d['stream'] == stream][0]
     def remove_device(self, stream):
-        with self.lock:
-            if not self.db.execute('DELETE FROM devices WHERE stream=?', (stream,)).rowcount:
+        with self.config_lock:
+            if not self.config_db.execute('DELETE FROM devices WHERE stream=?', (stream,)).rowcount:
                 raise ValueError('Unknown device')
-            self.db.commit()
-        self._bump_version('meta')
-        self.rebuild_visits()
+            self.config_db.commit()
+        self._bump_version('meta', 'devices')
+        self._schedule_rebuild_visits()
     def set_device_enabled(self, stream, enabled=True):
         stream = str(stream or '').strip()
         if not stream:
             raise ValueError('Unknown device')
         val = 1 if enabled else 0
-        with self.lock:
-            cur = self.db.execute('UPDATE devices SET enabled=? WHERE stream=?', (val, stream))
+        with self.config_lock:
+            cur = self.config_db.execute('UPDATE devices SET enabled=? WHERE stream=?', (val, stream))
             if not cur.rowcount:
                 raise ValueError('Unknown device')
-            self.db.commit()
-        self._bump_version('meta')
+            self.config_db.commit()
+        self._bump_version('devices')
         return self.devices()
     def upsert_vehicle_alert(self, alert_type, stream, camera_name='', plate='', vehicle_type='car', track_key='',
                              status='active', measured_val=0.0, limit_val=0.0, peak_val=0.0, started_at=None,
@@ -3644,9 +3996,11 @@ class Store:
             row = None
             if tkey:
                 row = self.db.execute(
-                    "SELECT id, peak_val, plate, details, (photo IS NOT NULL), (plate_photo IS NOT NULL), status FROM vehicle_alerts WHERE alert_type=? AND track_key=? AND status='active' ORDER BY triggered_at DESC LIMIT 1",
+                    "SELECT id, peak_val, plate, details, (has_photo=1 OR photo IS NOT NULL), (has_plate_photo=1 OR plate_photo IS NOT NULL), status FROM vehicle_alerts WHERE alert_type=? AND track_key=? AND status='active' ORDER BY triggered_at DESC LIMIT 1",
                     (atype, tkey)
                 ).fetchone()
+            enq_ph = None
+            enq_pl = None
             if row is not None:
                 aid, prev_peak, prev_plate, prev_det, has_ph, has_pl, _ = row
                 new_peak = max(float(prev_peak or 0.0), float(peak_val or measured_val or 0.0))
@@ -3670,33 +4024,38 @@ class Store:
                     params.append(details_json)
                 elif prev_det:
                     details_json = prev_det
-                # Keep best vehicle photo unless none stored yet or overspeed hit higher peak
+                # Keep best vehicle photo in async photos.db (only tiny flag in records.db!)
                 if photo is not None and (not has_ph or (atype == 'overspeed' and float(measured_val or 0.0) >= float(prev_peak or 0.0))):
-                    updates.append('photo=?')
-                    params.append(photo)
+                    updates.append('has_photo=1')
+                    enq_ph = photo
                 if plate_photo is not None and (not has_pl or clean_plate):
-                    updates.append('plate_photo=?')
-                    params.append(plate_photo)
+                    updates.append('has_plate_photo=1')
+                    enq_pl = plate_photo
                 params.append(aid)
                 self.db.execute(f"UPDATE vehicle_alerts SET {','.join(updates)} WHERE id=?", params)
             else:
                 is_new = True
                 aid = uuid.uuid4().hex
                 init_peak = max(float(peak_val or 0.0), float(measured_val or 0.0))
+                enq_ph = photo
+                enq_pl = plate_photo
                 self.db.execute(
                     '''INSERT INTO vehicle_alerts(
                         id, alert_type, stream, camera_name, plate, vehicle_type, track_key, status,
                         measured_val, limit_val, peak_val, started_at, triggered_at, updated_at, ended_at,
-                        details, photo, plate_photo
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                        details, photo, plate_photo, has_photo, has_plate_photo
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?)''',
                     (
                         aid, atype, stream, str(camera_name or stream), clean_plate, vtype, tkey, status,
                         float(measured_val or 0.0), float(limit_val or 0.0), init_peak,
-                        st_ms, tr_ms, now_ms, ended_at, details_json, photo, plate_photo
+                        st_ms, tr_ms, now_ms, ended_at, details_json,
+                        1 if photo is not None else 0, 1 if plate_photo is not None else 0
                     )
                 )
             self.db.execute('DELETE FROM vehicle_alerts WHERE triggered_at<?', (now_ms - 90 * 86400000,))
             self.db.commit()
+        if enq_ph is not None or enq_pl is not None:
+            self._enqueue_photo('alert', aid, now_ms, enq_ph, enq_pl)
         self._bump_version('alerts')
         return {
             'id': aid, 'is_new': is_new, 'alert_type': atype, 'stream': stream,
@@ -3819,7 +4178,7 @@ class Store:
         sql = (
             'SELECT id,alert_type,stream,camera_name,plate,vehicle_type,track_key,status,'
             'measured_val,limit_val,peak_val,started_at,triggered_at,updated_at,ended_at,details,'
-            '(photo IS NOT NULL),(plate_photo IS NOT NULL) '
+            '(has_photo=1 OR photo IS NOT NULL),(has_plate_photo=1 OR plate_photo IS NOT NULL) '
             f"FROM vehicle_alerts WHERE {' AND '.join(clauses)} ORDER BY triggered_at DESC LIMIT ? OFFSET ?"
         )
         conn, rlock = self._read_conn()
@@ -3843,6 +4202,9 @@ class Store:
         return out
     def alert_photo(self, aid, kind='photo'):
         col = 'plate_photo' if kind == 'plate' else 'photo'
+        blob = self._read_photo('alert', aid, col)
+        if blob:
+            return blob
         conn, rlock = self._read_conn()
         with rlock:
             row = conn.execute(f'SELECT {col} FROM vehicle_alerts WHERE id=?', (aid,)).fetchone()
@@ -3853,7 +4215,7 @@ class Store:
             row = conn.execute(
                 'SELECT id,alert_type,stream,camera_name,plate,vehicle_type,track_key,status,'
                 'measured_val,limit_val,peak_val,started_at,triggered_at,updated_at,ended_at,details,'
-                '(photo IS NOT NULL),(plate_photo IS NOT NULL) '
+                '(has_photo=1 OR photo IS NOT NULL),(has_plate_photo=1 OR plate_photo IS NOT NULL) '
                 'FROM vehicle_alerts WHERE id=?',
                 (str(aid),)
             ).fetchone()
@@ -3909,7 +4271,8 @@ class Store:
         with self.lock:
             cols = self._sightings_cols or [r[1] for r in self.db.execute('PRAGMA table_info(sightings)').fetchall()]
             self._sightings_cols = cols
-            data_map = {'id': sid, 'stream': stream, 'plate': plate_up, 'confidence': confidence, 'ts': ts_val, 'photo': photo, 'plate_photo': plate_photo, 'verified': 0, 'vehicle_type': vtype}
+            # Keep records.db BLOB-free: store NULL for photo/plate_photo and offload JPEGs asynchronously to photos.db
+            data_map = {'id': sid, 'stream': stream, 'plate': plate_up, 'confidence': confidence, 'ts': ts_val, 'photo': None, 'plate_photo': None, 'verified': 0, 'vehicle_type': vtype}
             active_cols = [c for c in cols if c in data_map]
             placeholders = ','.join(['?'] * len(active_cols))
             self.db.execute(f"INSERT INTO sightings({','.join(active_cols)}) VALUES({placeholders})", [data_map[c] for c in active_cols])
@@ -3919,6 +4282,8 @@ class Store:
             )
             self._append_sighting_to_visits_locked(sid, stream, plate_up, conf_key, confidence, ts_val, has_ph, has_pl, vtype)
             self.db.commit()
+        if photo is not None or plate_photo is not None:
+            self._enqueue_photo('sighting', sid, ts_val, photo, plate_photo)
         self._bump_version('sightings')
         return sid
     def _update_visit_for_sighting_locked(self, sid, new_plate=None, new_vtype=None, new_conf=None):
@@ -4032,6 +4397,9 @@ class Store:
                  'vehicle_type': normalize_vehicle_type(r[7]) if r[7] else 'car'} for r in rows]
     def sighting_photo(self, sid, kind='photo'):
         column = 'plate_photo' if kind == 'plate' else 'photo'
+        blob = self._read_photo('sighting', sid, column)
+        if blob:
+            return blob
         conn, rlock = self._read_conn()
         with rlock:
             row = conn.execute(f'SELECT {column} FROM sightings WHERE id=?', (sid,)).fetchone()
@@ -4045,18 +4413,21 @@ class Store:
         with rlock:
             return [{'stream': r[0], 'count': r[1], 'ts': r[2]} for r in conn.execute('SELECT stream,count,ts FROM passages WHERE ts>=? ORDER BY ts', (since,)).fetchall()]
     def save_overcrowding_event(self, stream, camera_name, vehicle_count, threshold, duration_sec, breakdown, ts, snapshot=None, eid=None):
-        """Insert a newly triggered vehicle overcrowding event with optional JPEG snapshot."""
+        """Insert a newly triggered vehicle overcrowding event with optional JPEG snapshot (offloaded to photos.db)."""
         eid = str(eid or uuid.uuid4().hex)
         b_json = json.dumps(breakdown or {})
         cnt = int(vehicle_count)
+        has_snap = 1 if snapshot is not None else 0
         with self.lock:
             self.db.execute('''
                 INSERT INTO overcrowding_events
-                    (id, stream, camera_name, vehicle_count, peak_count, threshold, duration_sec, breakdown, status, ts, resolved_ts, snapshot)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, ?)
-            ''', (eid, stream, camera_name, cnt, cnt, int(threshold), round(float(duration_sec), 1), b_json, int(ts), snapshot))
+                    (id, stream, camera_name, vehicle_count, peak_count, threshold, duration_sec, breakdown, status, ts, resolved_ts, snapshot, has_snapshot)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, NULL, ?)
+            ''', (eid, stream, camera_name, cnt, cnt, int(threshold), round(float(duration_sec), 1), b_json, int(ts), has_snap))
             self.db.execute('DELETE FROM overcrowding_events WHERE ts<?', (int(ts) - 30 * 86400000,))
             self.db.commit()
+        if snapshot is not None:
+            self._enqueue_photo('crowd', eid, int(ts), snapshot)
         self._bump_version('crowd')
         return eid
     def update_overcrowding_event(self, eid, vehicle_count=None, peak_count=None, duration_sec=None, breakdown=None, resolved_ts=None, status=None, snapshot=None):
@@ -4089,20 +4460,21 @@ class Store:
             updates.append('status=?')
             params.append(str(status))
         if snapshot is not None:
-            updates.append('snapshot=?')
-            params.append(snapshot)
+            updates.append('has_snapshot=1')
         if not updates:
             return
         params.append(eid)
         with self.lock:
             self.db.execute(f"UPDATE overcrowding_events SET {','.join(updates)} WHERE id=?", params)
             self.db.commit()
+        if snapshot is not None:
+            self._enqueue_photo('crowd', eid, int(time.time() * 1000), snapshot)
         self._bump_version('crowd')
     def overcrowding_events(self, since=0, to_ts=None, stream=None, status=None, limit=200):
         """Query persisted overcrowding events ordered newest first."""
         query = '''
             SELECT id, stream, camera_name, vehicle_count, peak_count, threshold,
-                   duration_sec, breakdown, status, ts, resolved_ts, (snapshot IS NOT NULL)
+                   duration_sec, breakdown, status, ts, resolved_ts, (has_snapshot=1 OR snapshot IS NOT NULL)
             FROM overcrowding_events
             WHERE ts>=?
         '''
@@ -4156,6 +4528,9 @@ class Store:
             })
         return events
     def overcrowding_photo(self, eid):
+        blob = self._read_photo('crowd', eid, 'snapshot')
+        if blob:
+            return blob
         conn, rlock = self._read_conn()
         with rlock:
             row = conn.execute('SELECT snapshot FROM overcrowding_events WHERE id=?', (eid,)).fetchone()
@@ -4167,6 +4542,11 @@ class Store:
             else:
                 self.db.execute('DELETE FROM overcrowding_events')
             self.db.commit()
+        if not stream or stream == 'all':
+            try:
+                self._photo_queue.put_nowait(('crowd_clear',))
+            except Exception:
+                pass
         self._bump_version('crowd')
     def resolve_overcrowding_event(self, eid=None, stream=None, status='resolved', resolved_ts=None):
         """Immediately delete overcrowding event(s) from DB and return (count, affected_streams)."""
@@ -4224,30 +4604,20 @@ class Store:
     def _normalize_plate_set(plates):
         return {re.sub(r'[^A-Z0-9]', '', str(p).upper()) for p in (plates or ()) if p}
     def _upsert_vc_photo_locked(self, row_id, ts_val, photo=None, plate_photo=None):
-        """Store or upgrade vehicle/plate JPEG snapshot for a gate-count ambulance row (caller holds self.lock)."""
+        """Update lightweight photo flags in records.db and offload JPEG BLOB asynchronously to photos.db."""
         if not row_id or (not photo and not plate_photo):
             return False, False
-        existing = self.db.execute(
-            'SELECT LENGTH(photo), photo, plate_photo FROM vehicle_count_photos WHERE id=?',
+        cur_row = self.db.execute(
+            'SELECT has_photo, has_plate_photo FROM vehicle_counts WHERE id=?',
             (row_id,)
         ).fetchone()
-        ex_len = int(existing[0] or 0) if existing else 0
-        ex_ph = existing[1] if existing else None
-        ex_pl = existing[2] if existing else None
-        best_ph = photo if (photo and (ex_ph is None or len(photo) >= int(ex_len * 0.85))) else ex_ph
-        best_pl = plate_photo if plate_photo else ex_pl
-        if not best_ph and not best_pl:
-            return False, False
-        self.db.execute(
-            'INSERT OR REPLACE INTO vehicle_count_photos(id, photo, plate_photo, ts) VALUES(?,?,?,?)',
-            (row_id, best_ph, best_pl, int(ts_val or int(time.time() * 1000)))
-        )
-        has_ph = int(bool(best_ph))
-        has_pl = int(bool(best_pl))
+        has_ph = int(bool(photo) or (bool(cur_row[0]) if cur_row else False))
+        has_pl = int(bool(plate_photo) or (bool(cur_row[1]) if cur_row else False))
         self.db.execute(
             'UPDATE vehicle_counts SET has_photo=?, has_plate_photo=? WHERE id=?',
             (has_ph, has_pl, row_id)
         )
+        self._enqueue_photo('vc', row_id, int(ts_val or int(time.time() * 1000)), photo, plate_photo, merge_larger=True)
         return bool(has_ph), bool(has_pl)
 
     def save_vehicle_count_photo(self, row_id, ts, photo, plate_photo=None):
@@ -4268,10 +4638,13 @@ class Store:
         return changed
 
     def vehicle_count_photo(self, row_id, kind='photo'):
-        """Read persisted JPEG snapshot ('photo' or 'plate') for a gate-count event."""
+        """Read persisted JPEG snapshot ('photo' or 'plate') from photos.db (with legacy fallback)."""
         if not row_id:
             return None
         col = 'photo' if kind == 'photo' else 'plate_photo'
+        blob = self._read_photo('vc', row_id, col)
+        if blob:
+            return blob
         conn, rlock = self._read_conn()
         with rlock:
             row = conn.execute(f'SELECT {col} FROM vehicle_count_photos WHERE id=?', (row_id,)).fetchone()
@@ -4454,14 +4827,24 @@ class Store:
                         'UPDATE vehicle_counts SET vehicle_type=?, plate=?, confidence=?, merged_streams=? WHERE id=?',
                         (target_type, best_plate, best_conf, merged_union, other[0])
                     )
-                    src_ph_row = self.db.execute('SELECT photo, plate_photo FROM vehicle_count_photos WHERE id=?', (row_id,)).fetchone()
-                    old_ph = src_ph_row[0] if src_ph_row else None
-                    old_pl = src_ph_row[1] if src_ph_row else None
+                    old_ph = self._read_photo('vc', row_id, 'photo')
+                    old_pl = self._read_photo('vc', row_id, 'plate_photo')
+                    if old_ph is None or old_pl is None:
+                        src_ph_row = self.db.execute('SELECT photo, plate_photo FROM vehicle_count_photos WHERE id=?', (row_id,)).fetchone()
+                        if src_ph_row:
+                            if old_ph is None:
+                                old_ph = src_ph_row[0]
+                            if old_pl is None:
+                                old_pl = src_ph_row[1]
                     merged_ph = photo if (photo and (not old_ph or len(photo) >= len(old_ph))) else old_ph
                     merged_pl = plate_photo if plate_photo else old_pl
                     if merged_ph or merged_pl:
                         self._upsert_vc_photo_locked(other[0], int(cur_ts), merged_ph, merged_pl)
                     self.db.execute('DELETE FROM vehicle_count_photos WHERE id=?', (row_id,))
+                    try:
+                        self._photo_queue.put_nowait(('vc_del', str(row_id)))
+                    except Exception:
+                        pass
                     self.db.execute('DELETE FROM vehicle_counts WHERE id=?', (row_id,))
                     self.db.commit()
                     self._bump_version('vc', 'amb')
