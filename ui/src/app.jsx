@@ -7254,6 +7254,16 @@ function App() {
 
   const loadState = useCallback(() => pollAll(false, true), [pollAll]);
 
+  // Lightweight /state-only refresh for camera toggle/add/edit so UI updates in <50ms without triggering heavy analytics burst
+  const refreshEngineState = useCallback(async () => {
+    try {
+      const stateData = await api('/state', null, { priority: 'high', timeoutMs: 15000 });
+      if (stateData?.feed_mode) setFeedSource(stateData.feed_mode);
+      setState(stateData);
+      setError(null);
+    } catch { /* next periodic poll will reconcile */ }
+  }, []);
+
   const toggleAlertSound = useCallback(() => {
     setSoundEnabled(prev => {
       const next = !prev;
@@ -7571,11 +7581,11 @@ function App() {
       if (res?.devices) {
         setState(prev => (prev ? { ...prev, devices: res.devices } : prev));
       }
-      loadState();
+      refreshEngineState();
     } catch (err) {
       setError(err?.message || 'Failed to toggle camera stream');
     }
-  }, [loadState]);
+  }, [refreshEngineState]);
 
   // Download ONLY the filtered list matching current server filters
   const handleExportExcel = async () => {
@@ -8343,7 +8353,7 @@ function App() {
           if (res?.devices) {
             setState(prev => (prev ? { ...prev, devices: res.devices } : prev));
           }
-          loadState();
+          refreshEngineState();
         }}
       />
 
@@ -8358,14 +8368,14 @@ function App() {
             setState(prev => (prev ? { ...prev, devices: res.devices } : prev));
           }
           setEditDevice(null);
-          loadState();
+          refreshEngineState();
         }}
         onDelete={(res) => {
           if (res?.devices) {
             setState(prev => (prev ? { ...prev, devices: res.devices } : prev));
           }
           setEditDevice(null);
-          loadState();
+          refreshEngineState();
         }}
       />
 
